@@ -11,9 +11,11 @@ from openlifu_verification.setup_data import (
     CONSOLES,
     HYDROPHONES,
     TESTERS,
+    CONSOLE_SN,
     TXM_FREQUENCY_KHZ_BY_MODEL,
     TXM_SN,
     SetupData,
+    describe_lifu_sn,
     txm_frequency_kHz,
 )
 
@@ -26,12 +28,19 @@ def setup(tmp_path) -> SetupData:
 
 
 @pytest.mark.parametrize("fmt, good, bad", [
-    (TXM_SN, "WLM44Q00012", ["WLM44Q0001", "WLM44Q000123", "wlm44q00012",
-                              "WLM34Q00012"]),
-    (TXM_SN, "WLM24Q00012", ["WLM24W00012"]),
-    (CONSOLES.id_format, "WL134Q00007", ["WL134Q0007", "XWL134Q00007",
-                                        "WL134W00007", "WL124Q00007"]),
-    (CONSOLES.id_format, "WL114Q00007", ["WL114Q0007", "WL114W00007"]),
+    # TXM: W + LM2/LM4 + stage + year + month + 4 digits (Qisda naming rule)
+    (TXM_SN, "WLM44Q80012", ["WLM44Q8001", "WLM44Q800123", "wlm44q80012",
+                              "WLM34Q80012", "WLM4Q80012", "XWLM44Q80012",
+                              "WLM44Q8001A", "WLM4X5Q8001", "WLM44q80012"]),
+    (TXM_SN, "WLM24Q80002", ["WLM24Q8000", "WL024Q80002"]),
+    (TXM_SN, "WLM25R10001", []),       # PVT, 2027-01
+    (TXM_SN, "WLM46QA0123", []),       # MP, month code A
+    (CONSOLE_SN, "WL134Q80019", ["WL134Q8001", "XWL134Q80019", "WL154Q80019",
+                                 "WL104Q80019", "WLM44Q80012", "wl134q80019"]),
+    (CONSOLE_SN, "WL114Q00007", []),
+    (CONSOLE_SN, "WL124Q80001", []),
+    (CONSOLE_SN, "WL144Q80001", []),
+    (CONSOLE_SN, "WL015S30001", []),   # L01 = console in the naming rule
     (HYDROPHONES.id_format, "HYDRO2246", ["HYDRO224", "HYDRO22460", "2246"]),
     (TESTERS.id_format, "Jane Doe 7", [""]),
 ])
@@ -40,12 +49,36 @@ def test_id_formats(fmt, good, bad):
     assert not any(fmt.matches(b) for b in bad)
 
 
-def test_txm_frequency_from_model_code():
-    assert txm_frequency_kHz("WLM24Q00012") == 155.0
-    assert txm_frequency_kHz("WLM44Q00012") == 400.0
-    assert txm_frequency_kHz("WLM44Q0001") is None
+def test_consoles_registry_uses_console_format():
+    assert CONSOLES.id_format is CONSOLE_SN
+
+
+@pytest.mark.parametrize("sn, freq", [
+    ("WLM24Q80002", 155.0), ("WLM25Q80002", 155.0), ("WLM26T90002", 155.0),
+    ("WLM44Q80012", 400.0), ("WLM45R10012", 400.0), ("WLM46QB0012", 400.0),
+    ("WLM44Q8001", None), ("WLM34Q80012", None), ("WL134Q80019", None),
+])
+def test_txm_frequency_from_category(sn, freq):
+    """The frequency is the LM2 / LM4 category, not the stage digit
+    after it (DVT 4, PVT 5, MP 6)."""
+    assert txm_frequency_kHz(sn) == freq
+
+
+def test_frequency_codes_cover_supported_frequencies():
     assert sorted(TXM_FREQUENCY_KHZ_BY_MODEL.values()) \
         == sorted(SUPPORTED_FREQUENCIES_KHZ)
+
+
+@pytest.mark.parametrize("sn, text", [
+    ("WLM44Q80012", "400 kHz module, DVT, 2026-08"),
+    ("WLM25R10001", "155 kHz module, PVT, 2027-01"),
+    ("WLM46QB0123", "400 kHz module, MP, 2026 (month code B)"),
+    ("WLM47Q80001", "400 kHz module, stage 7, 2026-08"),
+    ("WL134Q80019", "Console, DVT, 2026-08"),
+    ("HYDRO2246", ""),
+])
+def test_describe_lifu_sn(sn, text):
+    assert describe_lifu_sn(sn) == text
 
 
 def test_initialize_copies_template_without_overwriting(tmp_path):
@@ -122,7 +155,7 @@ def test_bundled_template_matches_calibrations():
 
 
 def test_add_rejects_bad_format(setup):
-    with pytest.raises(ValueError, match="WL114Q/WL134Q#####"):
+    with pytest.raises(ValueError, match="not a valid console ID .WL01/WL11-WL14"):
         setup.add(CONSOLES, "WL134Q1", "abc")
     assert setup.load(CONSOLES) == {}
 

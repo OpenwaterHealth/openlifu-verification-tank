@@ -94,6 +94,14 @@ def test_txm_sn_sets_frequency(setup, tmp_path):
     dlg = _launcher(setup, tmp_path)
     _scan(dlg, dlg.txm_edit, "WLM24Q00012")
     assert dlg.freq_combo.currentData() == 155.0
+    assert dlg._txm.detail.text() == ""                    # no visible decode
+    assert dlg.txm_edit.toolTip() == "155 kHz module, DVT, 2026 (month code 0)"
+    _scan(dlg, dlg.txm_edit, "WLM45R10012")      # PVT, 2027: still 400 kHz
+    assert dlg.freq_combo.currentData() == 400.0
+    assert dlg._txm.valid
+    assert dlg.txm_edit.toolTip() == "400 kHz module, PVT, 2027-01"
+    dlg.txm_edit.setText("WLM45R1001")             # incomplete: tooltip cleared
+    assert dlg.txm_edit.toolTip() == ""
     dlg.txm_edit.setText("WLM24Q0001")
     assert dlg.freq_combo.currentData() is None
     _scan(dlg, dlg.txm_edit, "WLM44Q00012")
@@ -101,9 +109,9 @@ def test_txm_sn_sets_frequency(setup, tmp_path):
 
 
 @pytest.mark.parametrize("field, value, reason", [
-    ("txm_edit", "WLM34Q00012", "Expected WLM24Q/WLM44Q#####"),
+    ("txm_edit", "WLM34Q00012", "Expected WLM2/WLM4 + 7 characters, e.g. WLM44Q80012"),
     ("console_edit", "WL134Q00008", "Not in setup data"),
-    ("console_edit", "WL134W00007", "Expected WL114Q/WL134Q#####"),
+    ("console_edit", "WL154Q00007", "Expected WL01/WL11-WL14 + 7 characters, e.g. WL134Q80019"),
     ("hydrophone_edit", "HYDRO22", "Expected HYDRO####"),
     ("tester_edit", "T2", "Not in setup data"),
 ])

@@ -111,7 +111,7 @@ Existing files are never overwritten.
 | File | Contents |
 |---|---|
 | `testers\testers.json` | Registered testers: `{"<tester ID>": {"Name": "<name>"}}` |
-| `consoles\consoles.json` | Registered consoles: `{"WL134Q#####": {"HWID": "<hardware ID>"}}` |
+| `consoles\consoles.json` | Registered consoles: `{"<console S/N>": {"HWID": "<hardware ID>"}}` |
 | `hydrophone_calibrations\hydrophones.json` | Registered hydrophones: `{"HYDRO####": {"Calibration": "<file>"}}` |
 | `hydrophone_calibrations\*.txt` | Hydrophone calibration files (ONDA format) |
 | `transducers\openlifu_*x.json` | Transducer pinmaps |
@@ -161,9 +161,11 @@ scanner. Each scan ends with **Enter**, which checks the field and
 moves to the next empty one. A field turns **green** when it is
 accepted, and **red** with the reason on the right when it is not.
 
-1. **TXM S/N** — scan the S/N on the transmit module
-   (`WLM24Q#####` or `WLM44Q#####`). The **Frequency** is set from the
-   model code: `WLM24Q` = 155 kHz, `WLM44Q` = 400 kHz.
+1. **TXM S/N** — scan the S/N on the transmit module, e.g.
+   `WLM44Q80012`. The **Frequency** is set from the S/N: `WLM2…` = 155 kHz,
+   `WLM4…` = 400 kHz. Hover over an accepted S/N to see what it encodes
+   (frequency, build stage, manufacturing date); see
+   [S/N format](#serial-number-format) below.
 
    <img src="images/manual/launcher_txm.png" width="620" alt="TXM S/N scanned">
 
@@ -173,8 +175,8 @@ accepted, and **red** with the reason on the right when it is not.
    <img src="images/manual/launcher_tester_dropdown.png" width="620" alt="Tester list">
 
 3. **Console S/N** — normally already filled in (4.1). If it is
-   empty, scan the S/N on the console label (`WL114Q#####` or
-   `WL134Q#####`). An S/N you type or scan is never replaced.
+   empty, scan the S/N on the console label (e.g. `WL134Q80019`). An
+   S/N you type or scan is never replaced.
 
 4. **Hydrophone** — scan the barcode on the hydrophone case
    (`HYDRO####`), or pick it from the **▾** list. When it is accepted,
@@ -189,11 +191,29 @@ A red field shows what is wrong:
 
 | Message | Meaning / fix |
 |---|---|
-| `Expected WLM24Q/WLM44Q#####` (or another format) | Mis-scan or typo. Clear the field and scan again. |
+| `Expected WLM2/WLM4 + 7 characters, …` (or another format) | Mis-scan or typo. Clear the field and scan again. |
 | `Not in setup data` | Not registered. Check for a typo; otherwise register it ([section 9](#9-managing-testers-consoles-and-hydrophones)). With add-items mode the message says `(Enter to add)`. |
 | `Calibration file missing: …` | The hydrophone is registered but its calibration file is not in `hydrophone_calibrations`. |
 
 <img src="images/manual/launcher_hydrophone_unknown.png" width="620" alt="Hydrophone not registered">
+
+#### Serial number format
+
+Transmit module and console S/Ns follow the Qisda naming rule, 11
+characters, e.g. `WLM44Q80012`:
+
+| Characters | Meaning | Values |
+|---|---|---|
+| 1 | Openwater | `W` |
+| 2–4 | Product category | `LM2` 155 kHz module, `LM4` 400 kHz module; consoles `L01`, `L11`–`L14` |
+| 5 | Build stage | `4` DVT, `5` PVT, `6` MP |
+| 6 | Manufacturing year | `Q` 2026, `R` 2027, `S` 2028, … |
+| 7 | Manufacturing month | `1`–`9`, or a letter |
+| 8–11 | Manufacturing code + rolling number | 4 digits |
+
+The software checks the category (which sets the frequency) and that
+the rest has the right kind of character in each position; stage, year,
+month and number are not otherwise restricted.
 
 ### 4.3 Check the hydrophone calibration (optional)
 

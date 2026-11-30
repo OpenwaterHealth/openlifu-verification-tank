@@ -56,7 +56,7 @@ from openlifu_verification.simulated_hardware import (  # noqa: E402
     simulated_console_identity,
 )
 
-TXM_SN = "WLM44Q00012"       # 400 kHz module
+TXM_SN = "WLM44Q80012"       # 400 kHz module, DVT, 2026-08
 TESTER = ("JD01", "Jane Doe")
 HYDROPHONE = "HYDRO2585"
 
