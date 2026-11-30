@@ -60,6 +60,41 @@ HYDROPHONE_BASELINE_WARN_MV = 2.0
 #: ``calibration_path`` default: ``hydrophone.json`` in the setup data
 #: folder.
 SETUP_DATA_CALIBRATION = object()
+#: How long :meth:`VerificationTank.finish_rapid_capture` waits for a
+#: rapid block when the caller passes ``timeout_s=None``. Every trigger
+#: has already been sent by then, so a healthy block completes within
+#: one capture window; anything longer means the scope missed a trigger
+#: and would otherwise wait forever.
+RAPID_READY_TIMEOUT_S = 10.0
+
+
+class ScanAborted(BaseException):
+    """Raised inside a sweep when the tank's ``abort_event`` is set.
+
+    Derives from :class:`BaseException` (like ``KeyboardInterrupt``) so
+    the many ``except Exception`` fallbacks in the measurement phases
+    can't swallow an operator abort and carry on firing pulses.
+    :meth:`Characterization.run` turns it into ``RunAborted``.
+    """
+
+
+def _check_scan_abort(tank) -> None:
+    """Raise :class:`ScanAborted` if ``tank.abort_event`` is set."""
+    event = getattr(tank, "abort_event", None)
+    if event is not None and event.is_set():
+        logger.warning("Abort requested; stopping the scan in progress.")
+        raise ScanAborted("Scan aborted by operator.")
+
+
+def _abandon_rapid_capture(tank) -> None:
+    """Disarm the scope and leave it in single-segment mode after a
+    rapid block was interrupted before :meth:`finish_rapid_capture`."""
+    for name in ("stop", "reset_rapid_block"):
+        try:
+            getattr(tank.scope, name)()
+        except Exception as e:  # noqa: BLE001 - best effort cleanup
+            logger.warning("scope.%s() raised while abandoning a rapid "
+                           "block: %s", name, e)
 
 
 def remove_pre_emission_baseline(result, channel):
@@ -200,6 +235,11 @@ class VerificationTank:
     """
     A context manager to simplify OpenLIFU verification tasks.
     """
+
+    #: Optional ``threading.Event``. When set, sweeps and captures stop
+    #: before the next pulse (and a rapid-block wait returns at once),
+    #: raising :class:`ScanAborted`. Set by ``Characterization.run``.
+    abort_event = None
 
     # -- Pulse / drive defaults --------------------------------------
     # Class-level defaults consumed by :meth:`apply_pulse` when the
@@ -1164,10 +1204,16 @@ class VerificationTank:
         Args:
             plan: The dict returned by :meth:`configure_rapid_capture`.
             timeout_s: Max time to wait for all ``n_captures`` triggers.
-                ``None`` waits indefinitely.
+                ``None`` uses :data:`RAPID_READY_TIMEOUT_S` (a missed
+                trigger must not hang the run); pass ``float("inf")``
+                to wait indefinitely.
             reset: If True (default), reset the scope back to
                 single-segment mode after retrieval so subsequent
                 ``run_capture`` calls work normally.
+
+        Raises:
+            ScanAborted: ``self.abort_event`` was set while waiting.
+                The scope is stopped (and reset when ``reset``).
 
         Returns:
             Dict with:
@@ -1179,11 +1225,16 @@ class VerificationTank:
         """
         if not self.scope:
             raise ValueError("No Picoscope Connected")
+        if timeout_s is None:
+            timeout_s = RAPID_READY_TIMEOUT_S
+        abort_event = getattr(self, "abort_event", None)
+        wait_kw = {} if abort_event is None else {"stop_event": abort_event}
         try:
-            if not self.scope.wait_ready(timeout_s=timeout_s):
+            if not self.scope.wait_ready(timeout_s=timeout_s, **wait_kw):
                 # GetNoOfCaptures is only defined once the run has
                 # completed or been stopped, so stop first.
                 self.scope.stop()
+                _check_scan_abort(self)
                 try:
                     got = self.scope.get_no_of_captures()
                 except Exception:  # noqa: BLE001 - diagnostic only
@@ -1512,6 +1563,7 @@ class VerificationTank:
             for chunk_index, chunk_start in enumerate(range(0, n_points, chunk_size)):
                 chunk = points[chunk_start:chunk_start + chunk_size]
                 n_captures = len(chunk)
+                _check_scan_abort(self)
 
                 t_arm_start = time.perf_counter()
                 plan = self.configure_rapid_capture(
@@ -1524,33 +1576,44 @@ class VerificationTank:
                 t_arm = time.perf_counter() - t_arm_start
 
                 per_point_timings = []
-                for point in chunk:
-                    t_iter_start = time.perf_counter()
+                try:
+                    for point in chunk:
+                        _check_scan_abort(self)
+                        t_iter_start = time.perf_counter()
 
-                    t0 = time.perf_counter()
-                    apply_point(point)
-                    t_apply = time.perf_counter() - t0
+                        t0 = time.perf_counter()
+                        apply_point(point)
+                        t_apply = time.perf_counter() - t0
 
-                    t0 = time.perf_counter()
-                    self.trigger_once()
-                    t_trigger = time.perf_counter() - t0
+                        # Re-check: apply_point can take a while (delay
+                        # registers, HV changes); don't fire after an abort.
+                        _check_scan_abort(self)
+                        t0 = time.perf_counter()
+                        self.trigger_once()
+                        t_trigger = time.perf_counter() - t0
 
-                    t_iter_total = time.perf_counter() - t_iter_start
-                    per_point_timings.append({
-                        "apply_s": t_apply,
-                        "trigger_s": t_trigger,
-                        "iter_total_s": t_iter_total,
-                    })
-                    # Tick the bar as each trigger fires so the user sees
-                    # real-time progress. Doing this after finish_rapid_capture
-                    # would make the bar sit at 0 for the whole chunk and
-                    # then zip to 100 % during the fast output-unpack loop.
-                    if bar is not None:
-                        bar.set_postfix_str(
-                            f"apply={t_apply:.3f}s trigger={t_trigger:.3f}s",
-                            refresh=False,
-                        )
-                        bar.update(1)
+                        t_iter_total = time.perf_counter() - t_iter_start
+                        per_point_timings.append({
+                            "apply_s": t_apply,
+                            "trigger_s": t_trigger,
+                            "iter_total_s": t_iter_total,
+                        })
+                        # Tick the bar as each trigger fires so the user sees
+                        # real-time progress. Doing this after finish_rapid_capture
+                        # would make the bar sit at 0 for the whole chunk and
+                        # then zip to 100 % during the fast output-unpack loop.
+                        if bar is not None:
+                            bar.set_postfix_str(
+                                f"apply={t_apply:.3f}s trigger={t_trigger:.3f}s",
+                                refresh=False,
+                            )
+                            bar.update(1)
+                except BaseException:
+                    # Abort (or a device error) mid-chunk: the scope is
+                    # still armed in rapid-block mode waiting for
+                    # triggers that will never come.
+                    _abandon_rapid_capture(self)
+                    raise
 
                 t_xfer_start = time.perf_counter()
                 bulk = self.finish_rapid_capture(plan, timeout_s=timeout_s)
@@ -1663,6 +1726,7 @@ class VerificationTank:
         """
         if not self.scope:
             raise ValueError("No Picoscope Connected")
+        _check_scan_abort(self)
         logger.debug("Sending Single Trigger...")
         self.scope.run_block(pre_trigger_samples=pre_trigger_samples, post_trigger_samples=post_trigger_samples, timebase=timebase)
         # Give the scope a moment to fully arm before firing the TX pulse.

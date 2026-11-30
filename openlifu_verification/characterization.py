@@ -40,15 +40,17 @@ from .operator_prefs import OperatorPrefs
 from .pnp import clean_pnp_window_us, emitted_duration_us, scan_window_pnp, windowed_pnp
 from .scan_config import PICOSCOPE_RANGES_MV, ScanConfig, choose_range_mv
 from .scan_results import ScanResult
-from .verificationtank import DEPTH_CAL_MIN_SNR, DepthNotFound, VerificationTank
+from .verificationtank import (
+    DEPTH_CAL_MIN_SNR, DepthNotFound, ScanAborted, VerificationTank,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class RunAborted(Exception):
     """Raised by :meth:`Characterization.run` when the caller's abort
-    event is set. Checked between phases, so the phase in progress
-    always completes before the run stops."""
+    event is set. Checked between phases and, through the tank's
+    ``abort_event``, before every pulse inside a phase."""
 
 
 class OperatorStoppedRun(RunAborted):
@@ -1902,9 +1904,11 @@ class Characterization:
             ) -> TestReport:
         """Run every phase in order and grade.
 
-        If ``abort_event`` is given, it is checked between phases (and
-        between the individual beam scans); once set, the current
-        phase finishes and :class:`RunAborted` is raised.
+        If ``abort_event`` is given, it is checked between phases and
+        handed to the tank (``ver.abort_event``), so a sweep or capture
+        in progress stops before its next pulse and a rapid-block wait
+        returns at once; :class:`RunAborted` is then raised. HV is
+        switched off by the tank's ``__exit__`` as the caller unwinds.
 
         Raises :class:`FirmwareOutOfDate` (before any measurement) if
         the TXM or console firmware is older than the acceptance
@@ -1921,6 +1925,23 @@ class Characterization:
         halts (:class:`RunHalted`).
         """
         self._abort_event = abort_event
+        prev_tank_event = getattr(self.ver, "abort_event", None)
+        self.ver.abort_event = abort_event
+        try:
+            return self._run_phases(skip_2d=skip_2d,
+                                    skip_frequency=skip_frequency,
+                                    skip_voltage=skip_voltage,
+                                    on_setup_failure=on_setup_failure)
+        except ScanAborted as e:
+            raise RunAborted("Characterization aborted by operator.") from e
+        finally:
+            self.ver.abort_event = prev_tank_event
+
+    def _run_phases(self, *, skip_2d: bool, skip_frequency: bool,
+                    skip_voltage: bool,
+                    on_setup_failure: Optional[SetupFailureHandler],
+                    ) -> TestReport:
+        """Body of :meth:`run` (see there)."""
         self._check_abort()
         info = self.collect_test_info()
         # Older firmware can't run the test: stop before measuring.

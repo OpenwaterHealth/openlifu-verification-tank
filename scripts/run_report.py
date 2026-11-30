@@ -327,8 +327,8 @@ def run(args: argparse.Namespace, *,
     ``RunResult.passed`` to build a completion dialog.
 
     Args:
-        abort_event: When set, the characterization stops after the
-            phase in progress and the result comes back with
+        abort_event: When set, the characterization stops before its
+            next pulse and the result comes back with
             ``aborted=True`` (no report is written).
         on_complete: Called after the report is written, while the
             hardware is still connected (HV is switched off first).

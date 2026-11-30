@@ -611,7 +611,8 @@ class Picoscope:
         except Exception as e:
             raise PicoscopeError(f"Failed to start block capture: {e}")
             
-    def wait_ready(self, timeout_s: Optional[float] = None, poll_interval_s: float = 0.005) -> bool:
+    def wait_ready(self, timeout_s: Optional[float] = None, poll_interval_s: float = 0.005,
+                   stop_event=None) -> bool:
         """
         Wait for data capture to complete.
 
@@ -622,10 +623,12 @@ class Picoscope:
                 auto-trigger before this timeout expires, and this method
                 will return True on the auto-triggered capture.
             poll_interval_s: Delay between ``ps5000aIsReady`` polls.
+            stop_event: Optional ``threading.Event``; once set, stop
+                waiting and return False (e.g. the operator aborted).
 
         Returns:
             True if the capture completed before the timeout, False if
-            *timeout_s* elapsed first.
+            *timeout_s* elapsed or *stop_event* was set first.
 
         Raises:
             PicoscopeError: If ready check fails.
@@ -643,6 +646,9 @@ class Picoscope:
                 assert_pico_ok(self.status["isReady"])
                 if ready.value != check.value:
                     break
+                if stop_event is not None and stop_event.is_set():
+                    logger.debug("Picoscope wait_ready stopped by stop_event")
+                    return False
                 if deadline is not None and time.monotonic() >= deadline:
                     logger.warning("Picoscope wait_ready timed out after %.3f s", timeout_s)
                     return False
