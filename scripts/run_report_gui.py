@@ -123,6 +123,7 @@ from openlifu_verification.setup_data import (
     TXM_SN,
     IdFormat,
     Registry,
+    describe_lifu_sn,
     SetupData,
     txm_frequency_kHz,
 )
@@ -1596,6 +1597,10 @@ class LauncherDialog(QDialog):
         """Record ``f``'s validation state (``None``: not checked yet)
         and color the field and its status text."""
         f.valid, f.meta, f.missing = bool(valid), meta, missing
+        if f is getattr(self, "_txm", None):
+            # Hover over an accepted TXM S/N to see what it encodes.
+            f.edit.setToolTip(describe_lifu_sn(f.edit.text().strip())
+                              if valid else "")
         state = "" if valid is None else ("yes" if valid else "no")
         for widget in (f.edit, f.detail):
             widget.setProperty("valid", state)

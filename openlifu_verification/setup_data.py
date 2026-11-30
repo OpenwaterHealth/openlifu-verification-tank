@@ -46,19 +46,61 @@ class IdFormat:
         return self.pattern.fullmatch(value) is not None
 
 
-#: TXM serial numbers are format-checked only (no registry).
-TXM_SN = IdFormat(re.compile(r"WLM(24|44)Q\d{5}"), "WLM24Q/WLM44Q#####")
+# LIFU serial numbers (Qisda serial number naming rule), 11 characters:
+#   W        Openwater (fixed)
+#   L..      product category, 3 characters: LM2 / LM4 transmit module
+#            (155 / 400 kHz), L01 console, L11 top level, L02-L08
+#            enclosures
+#   4        product stage: 4 DVT, 5 PVT, 6 MP
+#   Q        manufacturing year: Q = 2026, R = 2027, ...
+#   8        manufacturing month
+#   0001     Qisda manufacturing code + 3-digit rolling number
+# Stage, year, month and the last 4 digits are treated as serialization:
+# only their character classes are checked.
+_LIFU_TAIL = r"(\d)([A-Z])([0-9A-Z])(\d{4})"   # stage, year, month, number
 
-#: Model code in a TXM S/N ("WLM<code>Q...") -> nominal frequency.
-TXM_FREQUENCY_KHZ_BY_MODEL = {"24": 155.0, "44": 400.0}
+#: Transmit module S/N: category LM2 (155 kHz) or LM4 (400 kHz). TXM
+#: serial numbers are format-checked only (no registry).
+TXM_SN = IdFormat(re.compile(r"WLM([24])" + _LIFU_TAIL),
+                  "WLM2/WLM4 + 7 characters, e.g. WLM44Q80012")
+
+#: Frequency digit of the TXM category ("LM<digit>") -> nominal frequency.
+TXM_FREQUENCY_KHZ_BY_MODEL = {"2": 155.0, "4": 400.0}
+
+#: Console S/N categories: L01 per the naming rule, L11-L14 on the
+#: consoles' labels.
+CONSOLE_SN = IdFormat(re.compile(r"WL(01|1[1-4])" + _LIFU_TAIL),
+                      "WL01/WL11-WL14 + 7 characters, e.g. WL134Q80019")
+
+_LIFU_STAGES = {"4": "DVT", "5": "PVT", "6": "MP"}
+_LIFU_YEAR_Q = 2026   # year letter Q
 
 
 def txm_frequency_kHz(txm_sn: str) -> Optional[float]:
     """Nominal drive frequency encoded in ``txm_sn`` (``None`` if the
     S/N isn't a valid TXM S/N)."""
-    if not TXM_SN.matches(txm_sn):
-        return None
-    return TXM_FREQUENCY_KHZ_BY_MODEL[txm_sn[3:5]]
+    m = TXM_SN.pattern.fullmatch(txm_sn)
+    return TXM_FREQUENCY_KHZ_BY_MODEL[m.group(1)] if m else None
+
+
+def describe_lifu_sn(sn: str) -> str:
+    """Short summary of a TXM or console S/N, e.g. "400 kHz module, DVT,
+    2026-08" (manufacturing year-month; "" if it is neither)."""
+    m = TXM_SN.pattern.fullmatch(sn)
+    if m:
+        what = f"{TXM_FREQUENCY_KHZ_BY_MODEL[m.group(1)]:g} kHz module"
+        stage, year, month = m.group(2), m.group(3), m.group(4)
+    else:
+        m = CONSOLE_SN.pattern.fullmatch(sn)
+        if not m:
+            return ""
+        what = "Console"
+        stage, year, month = m.group(2), m.group(3), m.group(4)
+    parts = [what, _LIFU_STAGES.get(stage, f"stage {stage}")]
+    yr = _LIFU_YEAR_Q + ord(year) - ord("Q")
+    parts.append(f"{yr}-{int(month):02d}" if month.isdigit() and month != "0"
+                 else f"{yr} (month code {month})")
+    return ", ".join(parts)
 
 
 @dataclass(frozen=True)
@@ -82,8 +124,7 @@ class Registry:
 TESTERS = Registry("tester", "testers", "testers.json", "Name",
                    IdFormat(re.compile(r".+"), "any text"))
 CONSOLES = Registry("console", "consoles", "consoles.json", "HWID",
-                    IdFormat(re.compile(r"WL1(1|3)4Q\d{5}"),
-                             "WL114Q/WL134Q#####"))
+                    CONSOLE_SN)
 HYDROPHONES = Registry("hydrophone", "hydrophone_calibrations",
                        "hydrophones.json", "Calibration",
                        IdFormat(re.compile(r"HYDRO\d{4}"), "HYDRO####"))
