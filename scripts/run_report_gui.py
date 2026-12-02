@@ -15,7 +15,7 @@ Start runs the
 same pipeline as :mod:`run_report` on a background thread while a
 Running dialog shows a live progress bar, the current phase label,
 and a mini terminal that mirrors the INFO log stream. The Running
-dialog's Abort button stops the run after the step in progress and
+dialog's Abort button stops the run before the next pulse and
 returns to the launcher. If the plane-wave hydrophone depth
 calibration or the peak search fails, a dialog offers to continue at
 the nominal depth / focus (that step graded FAIL, the rest measured
@@ -2337,8 +2337,8 @@ class RunningDialog(QDialog):
     """Modal progress dialog shown while the pipeline runs.
 
     The dialog can't be dismissed by the operator (Esc / close are
-    ignored); the Abort button asks the worker to stop after the step
-    in progress. The caller closes the dialog via ``done()`` once the
+    ignored); the Abort button asks the worker to stop before the next
+    pulse. The caller closes the dialog via ``done()`` once the
     worker signals ``finished``, ``aborted``, or ``failed``.
     """
 
@@ -2421,7 +2421,7 @@ class RunningDialog(QDialog):
         self._aborting = False
         self.abort_button = QPushButton("Abort")
         self.abort_button.setToolTip(
-            "Stop the scan after the current step and return to the "
+            "Stop the scan before the next pulse and return to the "
             "start screen."
         )
         self.abort_button.clicked.connect(self._on_abort_clicked)
@@ -2454,7 +2454,7 @@ class RunningDialog(QDialog):
         self.abort_button.setEnabled(False)
         self.abort_button.setText("Aborting\u2026")
         self.section_label.setText(
-            "Abort requested \u2013 stopping after the current step\u2026"
+            "Abort requested \u2013 stopping\u2026"
         )
         self.abort_requested.emit()
 
