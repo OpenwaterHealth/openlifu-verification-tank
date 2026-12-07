@@ -1,0 +1,177 @@
+"""Clean one SONIQ-digitized hydrophone record with the verification-tank method.
+
+A shot is one record taken by SONIQ's scope after a single transmit pulse
+(see :func:`openlifu_verification.soniq_client.capture_shot`). This module
+turns its raw volts into pressure and reports:
+
+* the baseline (DC offset), from the samples before emission, or, when the
+  record starts after emission, from the quiet tail after ring-down;
+* PNP and PPP as the medians of the per-cycle peaks inside the clean window
+  (:func:`openlifu_verification.pnp.clean_pnp_window_us`): after
+  transmission has stopped on every element and before the arrival ends,
+  so free of transmit pickup;
+* pulse-average intensity from peak pressure, PNP^2 / (2 rho c);
+* SONIQ's own whole-record values and the same values recomputed here from
+  the transferred record, so a mismatch in the data path shows up;
+* flags: clipping, a large baseline, a clean window under 3 cycles.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Optional
+
+import numpy as np
+
+from .pnp import clean_pnp_window_us, windowed_pnp
+from .soniq_client import PARAM_PNP, PARAM_PPP, Waveform
+
+RHO_C_WATER = 1.48e6  # Pa s / m (rayl), water near 22 C
+PRE_EMISSION_GUARD_US = 0.5
+MIN_BASELINE_SAMPLES = 16
+TAIL_GUARD_US = 30.0
+BASELINE_WARN_KPA = 20.0  # Rev D template, section G
+MIN_WINDOW_CYCLES = 3.0
+CLIP_FRACTION = 0.98
+
+
+@dataclass
+class ShotTiming:
+    """Emission-frame timing of the arrival at the hydrophone (us)."""
+    duration_us: float
+    first_arrival_us: float
+    last_arrival_us: float
+    max_delay_us: float
+
+
+@dataclass
+class ShotResult:
+    pnp_mpa: float = float("nan")
+    ppp_mpa: float = float("nan")
+    isppa_w_cm2: float = float("nan")
+    n_neg_peaks: int = 0
+    window_us: Optional[tuple] = None
+    window_cycles: float = 0.0
+    baseline_v: float = float("nan")
+    baseline_kpa: float = float("nan")
+    baseline_source: str = "none"
+    soniq_pnp_mpa: float = float("nan")
+    soniq_ppp_mpa: float = float("nan")
+    whole_record_pnp_mpa: float = float("nan")
+    whole_record_pnp_meansub_mpa: float = float("nan")
+    whole_record_ppp_mpa: float = float("nan")
+    data_path_ratio: float = float("nan")
+    clipped: bool = False
+    flags: list = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def _as_float(v) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def emission_time_us(wf: Waveform, transmit_delay_us: float) -> np.ndarray:
+    """Sample times relative to the start of emission."""
+    return wf.time_from_trigger_us() - float(transmit_delay_us)
+
+
+def analyze_shot(wf: Waveform, timing: ShotTiming, *, transmit_delay_us: float,
+                 frequency_kHz: float, v_per_mpa: float, rho_c: float = RHO_C_WATER,
+                 start_margin_us: float = 3.0, end_margin_us: float = 3.0) -> tuple[ShotResult, dict]:
+    """Clean one record. Returns the result and the arrays used, for plotting."""
+    r = ShotResult()
+    v = np.asarray(wf.volts, dtype=float)
+    t = emission_time_us(wf, transmit_delay_us)
+
+    # SONIQ's own numbers, and the same whole-record numbers from the transferred data.
+    r.soniq_pnp_mpa = _as_float(wf.soniq_params.get(PARAM_PNP))
+    r.soniq_ppp_mpa = _as_float(wf.soniq_params.get(PARAM_PPP))
+    r.whole_record_pnp_mpa = float(-v.min() / v_per_mpa)
+    r.whole_record_ppp_mpa = float(v.max() / v_per_mpa)
+    r.whole_record_pnp_meansub_mpa = float(-(v - v.mean()).min() / v_per_mpa)
+    if np.isfinite(r.soniq_pnp_mpa) and r.soniq_pnp_mpa:
+        # SONIQ subtracts the record mean only if the Config/Options box is ticked;
+        # compare with whichever recomputation is closer and report the ratio.
+        cands = [r.whole_record_pnp_mpa, r.whole_record_pnp_meansub_mpa]
+        best = min(cands, key=lambda c: abs(c / r.soniq_pnp_mpa - 1))
+        r.data_path_ratio = float(best / r.soniq_pnp_mpa)
+
+    fs = wf.full_scale_v()
+    if np.any(np.abs(v) >= CLIP_FRACTION * fs):
+        r.clipped = True
+        r.flags.append(f"clipped: |v| reached {CLIP_FRACTION:.0%} of {fs:.3g} V full scale")
+
+    # Baseline: before emission if the record has it, else the quiet tail.
+    pre = t < -PRE_EMISSION_GUARD_US
+    tail = t > timing.last_arrival_us + timing.duration_us + TAIL_GUARD_US
+    if pre.sum() >= MIN_BASELINE_SAMPLES:
+        r.baseline_v, r.baseline_source = float(v[pre].mean()), "pre-emission"
+    elif tail.sum() >= MIN_BASELINE_SAMPLES:
+        r.baseline_v, r.baseline_source = float(v[tail].mean()), "post-ring-down tail"
+    else:
+        r.baseline_v = 0.0
+        r.flags.append("no baseline: record has no pre-emission or quiet-tail samples")
+    r.baseline_kpa = r.baseline_v / v_per_mpa * 1e3
+    if abs(r.baseline_kpa) > BASELINE_WARN_KPA:
+        r.flags.append(f"baseline {r.baseline_kpa:.1f} kPa exceeds {BASELINE_WARN_KPA:g} kPa")
+
+    p_mpa = (v - r.baseline_v) / v_per_mpa
+    arrays = {"t_us": t, "p_mpa": p_mpa}
+
+    try:
+        lo, hi = clean_pnp_window_us(
+            duration_us=timing.duration_us, arrival_us=timing.first_arrival_us,
+            last_arrival_us=timing.last_arrival_us, max_delay_us=timing.max_delay_us,
+            start_margin_us=start_margin_us, end_margin_us=end_margin_us)
+    except ValueError as e:
+        r.flags.append(f"no clean window: {e}")
+        return r, arrays
+    r.window_us = (lo, hi)
+    r.window_cycles = (hi - lo) * frequency_kHz / 1000.0
+    if r.window_cycles < MIN_WINDOW_CYCLES:
+        r.flags.append(f"clean window holds {r.window_cycles:.1f} cycles (< {MIN_WINDOW_CYCLES:g})")
+    if lo < t[0] or hi > t[-1]:
+        r.flags.append(f"clean window {lo:.1f}..{hi:.1f} us is outside the record "
+                       f"{t[0]:.1f}..{t[-1]:.1f} us: adjust delay/timebase")
+        return r, arrays
+    try:
+        neg = windowed_pnp(t, p_mpa, (lo, hi), frequency_kHz=frequency_kHz)
+        pos = windowed_pnp(t, -p_mpa, (lo, hi), frequency_kHz=frequency_kHz)
+    except ValueError as e:
+        r.flags.append(str(e))
+        return r, arrays
+    r.pnp_mpa, r.ppp_mpa, r.n_neg_peaks = neg["median"], pos["median"], neg["n_peaks"]
+    r.isppa_w_cm2 = (r.pnp_mpa * 1e6) ** 2 / (2 * rho_c) / 1e4
+    arrays["neg_peaks"] = (neg["peak_t_us"], -neg["peak_values"])
+    arrays["pos_peaks"] = (pos["peak_t_us"], pos["peak_values"])
+    return r, arrays
+
+
+def plot_shot(arrays: dict, result: ShotResult, path, title: str = "") -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axs = plt.subplots(2, 1, figsize=(10, 6), constrained_layout=True)
+    for ax, zoom in zip(axs, (False, True)):
+        ax.plot(arrays["t_us"], arrays["p_mpa"], lw=0.6, color="0.3")
+        if result.window_us:
+            ax.axvspan(*result.window_us, color="tab:green", alpha=0.15, label="clean window")
+            if zoom:
+                lo, hi = result.window_us
+                pad = max(5.0, 0.3 * (hi - lo))
+                ax.set_xlim(lo - pad, hi + pad)
+        for key, colour in (("neg_peaks", "tab:blue"), ("pos_peaks", "tab:red")):
+            if key in arrays:
+                ax.plot(*arrays[key], "o", ms=3, color=colour)
+        ax.set_xlabel("time from emission (us)")
+        ax.set_ylabel("pressure (MPa)")
+    axs[0].set_title(f"{title}  PNP {result.pnp_mpa:.4g} MPa  PPP {result.ppp_mpa:.4g} MPa  "
+                     f"SONIQ PNP {result.soniq_pnp_mpa:.4g}  baseline {result.baseline_kpa:.2g} kPa")
+    axs[0].legend(loc="upper right")
+    fig.savefig(path, dpi=110)
+    plt.close(fig)

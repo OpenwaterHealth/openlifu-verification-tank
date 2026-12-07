@@ -1,0 +1,322 @@
+# SONIQ dry run: control, capture and analyze through SONIQ
+
+`scripts/soniq_dryrun.py` checks whether the AIMS III tank can be run by a
+script the way the verification tank is. In that setup:
+
+- **SONIQ** keeps the positioner, the PicoScope, the hydrophone calibration
+  and the file format.
+- **The script** fires the Valdara array one pulse at a time through the
+  SDK, has SONIQ capture each pulse, and cleans the record with the
+  mini-tank method: pre-emission baseline, clean window, median of
+  per-cycle peaks.
+
+This is a prototype bench check, not a DV procedure. Each step answers one
+question and writes a folder of evidence. Run the steps in order the first
+time and stop at the first one that fails.
+
+## 1. What you need
+
+| Item | Detail |
+|---|---|
+| AIMS III PC | SONIQ **5.3 or later** (Help / About). The scripting DLL ships with it: `SoniqClient64.dll`, usually in the SONIQ program folder. If the script can't find it, pass `--dll "<full path>"`. |
+| Hydrophone | HNR-500, with its Onda calibration `.txt` loaded in SONIQ: Setup / Measurement Setup → Hydrophone → **Load Text…**. |
+| Array and console | A Valdara console and array, connected by USB to **the same PC**. |
+| Trigger cable | Console trigger output → the SONIQ scope trigger input. The script assumes SONIQ's **External** trigger. If you use channel B instead, add `--trigger-source Channel2`. |
+| Python | 64-bit Python 3.12. |
+| Not needed | The PicoSDK. SONIQ owns the scope and the script never opens it. |
+
+### Firmware: load the research images
+
+The script programs the array directly: it writes delays, pulse and trigger
+settings. The **clinical** images refuse host writes by design: transmitter
+`FDA_MODE` rejects them with `OW_FDA_REFUSED`. You need the **research**
+images, which are the ones published as GitHub releases:
+
+| Board | Version | Release asset |
+|---|---|---|
+| Transmitter | **2.1.0** | `openlifu-transmitter-fw-signed.bin` from https://github.com/OpenwaterHealth/openlifu-transmitter-fw/releases/tag/2.1.0 |
+| Console | **1.3.1** | `openlifu-console-fw-signed.bin` from https://github.com/OpenwaterHealth/openlifu-console-fw/releases/tag/1.3.1 |
+
+Flash them with your usual firmware updater. The verification-tank code
+needs at least transmitter 2.0.8 and console 1.2.7. The diathermy
+application's research context pins `2.1.0-rc.7` / `1.3.0-rc.4`, but
+`2.1.0-rc.7` no longer has a GitHub release, so use the pair above for this
+dry run. The `arm` step logs the firmware versions it finds, and
+`info.json` records them in every capture step.
+
+Close the diathermy application, the operator interface and the
+verification-tank app before you start. Each of them holds the console's
+USB port.
+
+### Install the script
+
+The prototype is on branch `feature/soniq-client-prototype` of
+OpenLIFU-verification-tank. Install it on the AIMS PC from a clone of that
+branch:
+
+```powershell
+git clone -b feature/soniq-client-prototype https://github.com/OpenwaterHealth/OpenLIFU-verification-tank C:\soniq-dryrun
+```
+
+```powershell
+cd C:\soniq-dryrun; py -3.12 -m venv .venv; .\.venv\Scripts\python -m pip install -e .
+```
+
+Every command below runs from `C:\soniq-dryrun` and writes its results under
+`runs\soniq_dryrun\<date-time>_<step>\`.
+
+### Rehearse without hardware (optional)
+
+Add `--fake` to any step to run it against a simulated SONIQ and array. It
+is a good way to see what each step prints before the tank is wet.
+
+```powershell
+.\.venv\Scripts\python scripts\soniq_dryrun.py shot --fake
+```
+
+## 2. Hydrophone safety
+
+- **Default output:** every step defaults to **10 V, 50 µs, one pulse per
+  record**.
+- **Full-drive guard:** anything above 20 V or 1 ms is refused unless you
+  add `--allow-full-drive`. Don't add it until the HNR-500 exposure limit
+  is known (VER-14 Q14-20).
+- **Plane-wave pulses:** the `depth` step fires 8 µs plane-wave pulses at
+  the same 10 V.
+- **Stopping:** the console stops after each single pulse. If the script
+  is stopped mid-step, its exit handler turns HV off.
+
+## 3. Before the first step, in SONIQ
+
+1. **Water:** fill and degas the tank as usual. Mount the array face down
+   with the face in water.
+2. **Hydrophone:** Setup / Measurement Setup → Hydrophone: check that the
+   serial matches, then **Load Text…** the Onda file.
+3. **Temperature:** Setup / Tank Setup → Medium: enter the water
+   temperature. SONIQ then computes the speed of sound, which the `depth`
+   step uses.
+4. **Rough position:** move the hydrophone near the array axis at about
+   33 mm from the face.
+5. **Fine alignment:** run `align` (below). While it runs, use SONIQ's own
+   Search / Align Beam, then Position → **Apply 0, 0** at the peak.
+
+```powershell
+.\.venv\Scripts\python scripts\soniq_dryrun.py align --focus-z 33
+```
+
+This runs the array continuously at 10 V, 50 µs every 20 ms, focused at
+(0, 0, 33 mm). SONIQ stays usable because the script doesn't connect to it
+in this step. Press Enter in the PowerShell window to stop the output.
+
+If your x/y origin isn't on the array axis, pass `--x0` and `--y0` (SONIQ
+mm) to every later step.
+
+## 4. The steps
+
+For each step: run the command, read the last lines it prints, and keep the
+folder. While the script is connected, SONIQ's window is locked, which is
+normal. It unlocks when the step ends.
+
+### Step 1: `info`: can we connect and read SONIQ's setup?
+
+No motion and no output.
+
+```powershell
+.\.venv\Scripts\python scripts\soniq_dryrun.py info
+```
+
+**Pass:** it prints the following and ends with `info: OK`, or lists
+`CHECK:` items:
+- SONIQ and DLL versions
+- positioner and axes
+- scope model (PS5244A)
+- hydrophone model, serial and calibration file
+- sensitivity in V/MPa
+- current position
+- the current scope settings
+
+**If it fails:**
+- `SoniqClient64.dll not found`: pass `--dll`.
+- `OpenSoniqConnection failed`: SONIQ isn't running, or another client is
+  connected.
+
+`Inverted is ON` is fixed by the next step.
+
+### Step 2: `config`: does SONIQ take our scope settings?
+
+No motion and no output.
+
+```powershell
+.\.venv\Scripts\python scripts\soniq_dryrun.py config
+```
+
+It sets:
+- DC 1M coupling
+- Inverted off (scope and hydrophone)
+- bandwidth limit off
+- External trigger, Normal mode
+- distance tracking off
+- averaging off
+- frequency 0.4 MHz, PRF 50 Hz
+
+It then reads every setting back and saves `scope_readback.json` and
+SONIQ's own `scope_settings.txt`.
+
+**Pass:** `config: OK; sensitivity at 0.400 MHz = … V/MPa`. Any
+`MISMATCH` line names a setting SONIQ didn't keep. Rounding of the
+timebase or points is fine; a coupling or trigger name is not.
+
+### Step 3: `move`: can we move the hydrophone and read it back?
+
+Motion only. The hydrophone moves ±0.5 mm on x, y and z, then returns.
+
+```powershell
+.\.venv\Scripts\python scripts\soniq_dryrun.py move
+```
+
+**Pass:** `move: return error 0.0000 mm -> OK` (0.02 mm or less). Check
+that each axis moved the way SONIQ's Position window says it should.
+
+### Step 4: `arm`: does arm-then-fire catch exactly one pulse?
+
+Output: 10 V plane-wave pulses.
+
+```powershell
+.\.venv\Scripts\python scripts\soniq_dryrun.py arm --repeats 3
+```
+
+SONIQ's `DigitizeWaveform` waits for a trigger. The script starts it,
+waits an "arm delay", then fires one pulse. If no record arrives, it fires
+again, up to 3 times. The step tries arm delays of 0.02 to 0.4 s.
+
+**Pass:** `arm: shortest delay with one fire per record: <s>`. Use about
+twice that value as `--arm-delay-s` from here on (the default is 0.2 s).
+The log also shows the transmitter and console firmware versions.
+
+### Step 5: `depth`: does the plane-wave arrival give the depth?
+
+Output: 8 µs plane-wave pulses at 10 V.
+
+```powershell
+.\.venv\Scripts\python scripts\soniq_dryrun.py depth --repeats 16
+```
+
+The step:
+1. Fires 16 pulses.
+2. Removes each record's pre-emission baseline.
+3. Aligns the records and averages them.
+4. Picks the first arrival with the tank's picker.
+5. Multiplies the arrival time by SONIQ's speed of sound.
+
+**Pass:** `depth: arrival … us x … m/s = … mm; SONIQ z … mm; offset …
+mm`. Look at `depth.png`: the red line should sit on the onset of the
+arrival, right after the grey transmit zone.
+
+The offset is the test of the time axis and the 114.3 µs
+trigger-to-emission delay:
+- **About 1–3 mm:** fine. That's the touch-off or tape-measure error of
+  the SONIQ z origin.
+- **Larger:** the delay or the scope's "offset to first division" is
+  wrong. Note the value. `--transmit-delay-us` can be adjusted.
+
+Add `--apply` to relabel SONIQ's z to the measured depth (no motion), the
+same as Position / Apply.
+
+### Step 6: `shot`: do our cleaned values agree with SONIQ on the same data?
+
+Output: focused pulses at 10 V, 50 µs.
+
+```powershell
+.\.venv\Scripts\python scripts\soniq_dryrun.py shot --focus-z 33 --repeats 10
+```
+
+Each record is cleaned. `results.csv` gets one row per pulse, and
+`shot.png` shows the waveform, the green clean window and the picked
+peaks.
+
+**Pass** has three checks:
+- `data path (recomputed vs SONIQ whole-record PNP) worst … % -> OK`
+  (1 % or less). This proves the transferred volts, the time axis and the
+  calibration are SONIQ's own.
+- `pnp_mpa` spread over 10 pulses is a few percent or less.
+- `baseline_kpa` is the DC offset SONIQ would have folded into its
+  number. Over 20 kPa is flagged.
+
+Expect `soniq_pnp_mpa` to differ from `pnp_mpa`. That difference is what
+the cleaning removes.
+
+### Step 7: `foci`: can we fire the 16 foci one pulse each?
+
+Output: 16 foci at 10 V, 50 µs.
+
+```powershell
+.\.venv\Scripts\python scripts\soniq_dryrun.py foci --focus-z 33 --repeats 3
+```
+
+With the hydrophone fixed on axis, the step steps the focus through the
+centre plus 15 foci on a 2.96 mm ring at 33 mm, and captures each one.
+
+**Pass:** 16 lines `focus NN at (x, y, z): PNP … MPa`. The centre focus
+should be highest and the ring roughly even; `foci.png` shows the bars.
+
+The delays here come from geometry: the tank's `set_focus`, with all
+elements on. They are not the released preset's delays and apodization,
+so treat the numbers as a control check, not a result.
+
+### Step 8: `line`: does a scripted line agree with SONIQ's own 1D scan?
+
+Motion and output.
+
+```powershell
+.\.venv\Scripts\python scripts\soniq_dryrun.py line --focus-z 33 --half-width-mm 4 --step-mm 0.5 --repeats 3 --soniq-native
+```
+
+The step runs in two parts:
+1. **Scripted line.** The hydrophone moves along x through the focus, with
+   single pulses at each point.
+2. **SONIQ's own scan.** With `--soniq-native`, the array is put into
+   continuous output (every 20 ms) and SONIQ runs its own 1D scan over
+   the same points. That scan's file is saved as `soniq_native_1d.snq`.
+
+**Pass:** `line.png` shows four curves:
+- the scripted whole-record PNP, the SONIQ-method value from the same
+  pulses, and SONIQ's 1D scan should lie on top of each other;
+- the cleaned PNP is the fourth curve.
+
+The log prints the worst difference between the scripted whole-record PNP
+and SONIQ's scan.
+
+### Step 9: `analyze`: re-run the cleaning offline
+
+Needs no hardware. It re-reads `shots.npz` from any capture folder and
+writes a `<date-time>_reanalysis` folder inside it. Use it to try other
+margins, for example `--start-margin-us 2`.
+
+```powershell
+.\.venv\Scripts\python scripts\soniq_dryrun.py analyze --folder runs\soniq_dryrun\<folder>
+```
+
+## 5. What to send back
+
+Zip `runs\soniq_dryrun` and send it, with:
+- the SONIQ version
+- the trigger wiring you used
+- any step that failed, with its last lines
+
+Each folder holds:
+- `log.txt`
+- `args.json`
+- `info.json`: SONIQ, scope, hydrophone and firmware details
+- `results.csv`
+- `shots.npz`: the raw volts and settings of every record
+- the plots
+
+## 6. What this does not yet cover
+
+- **Released delays:** the released preset's delays and apodization. The
+  `foci` step uses geometric delays.
+- **Full drive:** full voltage and 50 ms pulses. These are held back by
+  `--allow-full-drive` until the HNR-500 limit is known.
+- **The 11 mm plane:** a second method there, where the clean window is
+  under 3 cycles. Such records are flagged.
+- **Validation:** formal validation of the script as test software.

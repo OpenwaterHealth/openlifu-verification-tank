@@ -1,0 +1,145 @@
+"""SONIQ client prototype: time axis, shot cleaning, arm-then-fire, and the
+dry-run steps end to end against the simulated SONIQ (--fake)."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import threading
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from openlifu_verification.soniq_client import (
+    PARAM_PNP, FakeSoniq, SoniqClient, SoniqError, Waveform, capture_shot)
+from openlifu_verification.soniq_shot import ShotTiming, analyze_shot
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_script():
+    spec = importlib.util.spec_from_file_location("soniq_dryrun", ROOT / "scripts" / "soniq_dryrun.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _burst_wf(*, pnp=0.5, offset_v=0.003, v_per_mpa=0.05, td=114.3, arrival=22.0, dur=50.0,
+              pickup_v=0.004, vdiv=0.02):
+    tb, n = 15.0, 15000
+    wf = Waveform(volts=np.zeros(n), timebase_us=tb, delay_us=td - 20.0 + tb, volts_per_div=vdiv)
+    t = wf.time_from_trigger_us() - td
+    env = np.clip((t - arrival) / 4, 0, 1) * np.clip((arrival + dur - t) / 4, 0, 1)
+    v = pnp * v_per_mpa * env * np.sin(2 * np.pi * 0.4 * (t - arrival))
+    v += ((t >= 0) & (t <= dur)) * pickup_v * np.sin(2 * np.pi * 2.0 * t) + offset_v
+    wf.volts = v
+    wf.soniq_params = {PARAM_PNP: float(-v.min() / v_per_mpa)}
+    return wf, ShotTiming(dur, arrival, arrival, 0.0)
+
+
+def test_time_axis_follows_manual_formula():
+    wf = Waveform(volts=np.zeros(1000), timebase_us=10.0, delay_us=120.0, volts_per_div=0.01)
+    t = wf.time_from_trigger_us()
+    # Tactual = Twf + total delay - TB + OS, record spans 10 divisions.
+    assert t[0] == pytest.approx(110.0)
+    assert t[1] - t[0] == pytest.approx(0.1)
+    assert t[-1] == pytest.approx(110.0 + 99.9)
+
+
+def test_clean_window_removes_offset_and_pickup():
+    wf, timing = _burst_wf(pnp=0.5, offset_v=0.003)
+    res, _ = analyze_shot(wf, timing, transmit_delay_us=114.3, frequency_kHz=400, v_per_mpa=0.05)
+    assert res.pnp_mpa == pytest.approx(0.5, rel=0.01)
+    assert res.ppp_mpa == pytest.approx(0.5, rel=0.01)
+    assert res.baseline_kpa == pytest.approx(60.0, rel=0.02)
+    assert res.baseline_source == "pre-emission"
+    # The whole-record minimum carries the pickup (+80 kPa where it overlaps the
+    # arrival) and the offset (-60 kPa): (0.025 + 0.004 - 0.003) V -> 0.52 MPa.
+    assert res.whole_record_pnp_mpa == pytest.approx(0.52, rel=0.01)
+    assert res.data_path_ratio == pytest.approx(1.0, abs=1e-9)
+    assert any("baseline" in f for f in res.flags)
+    assert res.isppa_w_cm2 == pytest.approx((0.5e6) ** 2 / (2 * 1.48e6) / 1e4, rel=0.03)
+
+
+def test_clipping_and_short_window_are_flagged():
+    wf, timing = _burst_wf(pnp=2.5, vdiv=0.02)  # 0.125 V peak against 0.1 V full scale
+    wf.volts = np.clip(wf.volts, -0.1, 0.1)
+    res, _ = analyze_shot(wf, timing, transmit_delay_us=114.3, frequency_kHz=400, v_per_mpa=0.05)
+    assert res.clipped
+    near, t2 = _burst_wf(arrival=7.4)  # 11 mm plane: under 3 cycles after the margins
+    res2, _ = analyze_shot(near, t2, transmit_delay_us=114.3, frequency_kHz=400, v_per_mpa=0.05)
+    assert any("cycles" in f or "no clean window" in f for f in res2.flags)
+
+
+def test_capture_refires_when_pulse_beats_the_arm():
+    fake = FakeSoniq(lambda t, pos: np.zeros_like(t), arm_latency_s=0.15)
+    with SoniqClient(fake) as s:
+        wf, cap = capture_shot(s, fake.fire, arm_delay_s=0.0, refire_after_s=0.2, max_fires=3)
+    assert cap["fires"] == 2
+    assert wf.volts.size == fake.scope["points"]
+
+
+def test_capture_gives_up_after_max_fires():
+    fake = FakeSoniq(lambda t, pos: np.zeros_like(t), arm_latency_s=0.05)
+    with SoniqClient(fake) as s:
+        with pytest.raises(SoniqError):
+            capture_shot(s, lambda: None, arm_delay_s=0.0, refire_after_s=0.05, max_fires=2,
+                         timeout_s=0.5)
+
+
+def test_set_record_places_window():
+    mod = _load_script()
+    fake = FakeSoniq(lambda t, pos: np.zeros_like(t))
+    with SoniqClient(fake) as s:
+        got = mod.set_record(s, start_em_us=-20.0, stop_em_us=130.0, transmit_delay_us=114.3,
+                             freq_kHz=400.0)
+        wf = Waveform(volts=np.zeros(got["points"]), timebase_us=got["timebase_us"],
+                      delay_us=got["delay_us"], volts_per_div=0.02)
+    t = wf.time_from_trigger_us() - 114.3
+    assert t[0] == pytest.approx(-20.0)
+    assert t[-1] + wf.dt_us == pytest.approx(130.0)
+
+
+@pytest.mark.parametrize("step,extra", [
+    ("info", []), ("config", []), ("move", []),
+    ("depth", ["--repeats", "4"]),
+    ("shot", ["--repeats", "2"]),
+    ("foci", ["--repeats", "1", "--n-ring", "3"]),
+    ("line", ["--repeats", "1", "--half-width-mm", "1", "--step-mm", "1", "--soniq-native"]),
+])
+def test_fake_steps_run(tmp_path, step, extra, monkeypatch):
+    monkeypatch.setenv("MPLBACKEND", "Agg")
+    mod = _load_script()
+    mod.main([step, "--fake", "--out", str(tmp_path), "--arm-delay-s", "0.06", *extra])
+    (folder,) = [p for p in tmp_path.iterdir() if p.name.endswith("_fake")]
+    assert (folder / "log.txt").is_file()
+    if step in ("depth", "shot", "foci", "line"):
+        assert (folder / "shots.npz").is_file()
+        info = json.loads((folder / "info.json").read_text())
+        assert info["v_per_mpa"] == pytest.approx(0.05)
+    if step == "depth":
+        rows = (folder / "results.csv").read_text().splitlines()
+        z = float(dict(zip(rows[0].split(","), rows[1].split(",")))["offset_mm"])
+        assert abs(z) < 0.1
+    if step == "shot":
+        mod.main(["analyze", "--folder", str(folder)])
+        assert any(p.name.endswith("_reanalysis") for p in folder.iterdir())
+
+
+def test_fire_only_counts_when_armed():
+    fake = FakeSoniq(lambda t, pos: np.ones_like(t) * 0.01)
+    done = threading.Event()
+
+    def arm():
+        fake.DigitizeWaveform()
+        done.set()
+
+    th = threading.Thread(target=arm)
+    fake.fire()  # before arming: ignored
+    th.start()
+    assert not done.wait(0.02)
+    import time
+    time.sleep(0.1)
+    fake.fire()
+    assert done.wait(1.0)
+    th.join()

@@ -1,0 +1,735 @@
+"""Drive an Onda AIMS III tank through SONIQ's external-control DLL.
+
+SONIQ (5.3 and later) can be run by another program through
+``SoniqClient64.dll`` (or the 32-bit ``SoniqClient.dll``), which talks to a
+running ``Soniq.exe`` over TCP port 49999 (SONIQ 5.3 manual, chapter 13).
+While a client is connected the SONIQ window is locked. Only one client
+may connect at a time.
+
+SONIQ stays the instrument of record: its positioner, its oscilloscope, its
+hydrophone calibration and its file format. This module only issues the
+calls a person would make with the buttons, reads the settings back, and
+transfers the raw waveform so the verification-tank processing
+(:mod:`openlifu_verification.pnp`, :mod:`openlifu_verification.arrival_time`)
+can run on it.
+
+The manual says the DLL's functions block until done and must not be
+called from more than one thread. :class:`SoniqClient` therefore makes
+every DLL call on one private worker thread. :meth:`SoniqClient.digitize_async`
+returns a future, so the caller's thread can fire the transmitter while the
+scope waits for its trigger.
+
+:class:`FakeSoniq` stands in for the DLL in tests and dry runs.
+"""
+from __future__ import annotations
+
+import ctypes
+import logging
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_DLL_DIRS = (
+    r"C:\Program Files (x86)\Onda\Soniq",
+    r"C:\Program Files\Onda\Soniq",
+    r"C:\Soniq",
+)
+
+#: Result codes of SONIQ functions that start acquisitions, scans or dialogs
+#: (manual 13, p. 184).
+RESULT_CODES = {
+    1: "Okay", 2: "Cancel", 7: "No", 32: "Busy", 33: "Invalid",
+    34: "OutsideLimits", 35: "ReachedLimitSwitch", 36: "ScopeTimedOut",
+    37: "NoPositioner", 38: "PositionerPanic", 39: "CommunicationError",
+    40: "InvalidIncrement", 41: "ReProcess", 42: "ExceededVoltageLimit",
+}
+
+# Waveform parameter names as SONIQ lists them (manual 5.14, p. 52).
+PARAM_PNP = "Peak Negative Pressure"
+PARAM_PPP = "Peak Positive Pressure"
+PARAM_PULSE_AVERAGE = "Pulse Average"
+
+_STR_BUF = 1024
+
+# name -> (restype, argtypes). "s_out" marks a pansichar the DLL writes into.
+_D, _I, _B, _S = ctypes.c_double, ctypes.c_int32, ctypes.c_int32, ctypes.c_char_p
+_PD = ctypes.POINTER(ctypes.c_double)
+_SIGNATURES: dict[str, tuple] = {
+    # connection
+    "SoniqRunning": (_B, []),
+    "OpenSoniqConnection": (_B, [_S]),
+    "Connected": (_B, []),
+    "CloseSoniqConnection": (_B, []),
+    "GetSoniqClientVersion": (None, ["s_out"]),
+    "GetSoniqVersion": (None, ["s_out"]),
+    "GetSoniqSerialNumber": (None, ["s_out"]),
+    # positioner
+    "GetPositionerModel": (None, ["s_out"]),
+    "GetPositionerSerial": (None, ["s_out"]),
+    "GetPositionerAxisCount": (_I, []),
+    "GetPositionerAxisName": (None, [_I, "s_out"]),
+    "GetPositionerUnits": (None, [_I, "s_out"]),
+    "GetPositionerLowLimit": (_D, [_I]),
+    "GetPositionerHighLimit": (_D, [_I]),
+    "GetOrientationXAxis": (_I, []),
+    "GetOrientationYAxis": (_I, []),
+    "GetOrientationZAxis": (_I, []),
+    "GetUseMachineCoordinates": (_B, []),
+    "GetPosition": (_D, [_I]),
+    "SetPosition": (None, [_I, _D]),
+    "PositionerMoveAbs": (None, [_I, _D]),
+    "PositionerMoveRel": (None, [_I, _D]),
+    # oscilloscope
+    "GetScopeModel": (None, ["s_out"]),
+    "GetScopeSerial": (None, ["s_out"]),
+    "GetScopeConnected": (_B, []),
+    "SetScopeSensitivity": (None, [_I, _D]),
+    "GetScopeSensitivity": (_D, [_I]),
+    "SetScopeOffset": (None, [_I, _D]),
+    "GetScopeOffset": (_D, [_I]),
+    "SetScopeCoupling": (None, [_I, _S]),
+    "GetScopeCoupling": (None, [_I, "s_out"]),
+    "SetScopeBWLimited": (None, [_I, _B]),
+    "GetScopeBWLimited": (_B, [_I]),
+    "SetScopeInverted": (None, [_I, _B]),
+    "GetScopeInverted": (_B, [_I]),
+    "SetScopeTimebase": (None, [_D]),
+    "GetScopeTimebase": (_D, []),
+    "SetScopeDelay": (None, [_D]),
+    "GetScopeDelay": (_D, []),
+    "SetScopePoints": (None, [_I]),
+    "GetScopePoints": (_I, []),
+    "GetScopeMaxPoints": (_I, []),
+    "SetScopeWFSource": (None, [_I]),
+    "GetScopeWFSource": (_I, []),
+    "SetScopeWFAveraging": (None, [_I]),
+    "GetScopeWFAveraging": (_I, []),
+    "SetScopeWFAverage": (None, [_B]),
+    "GetScopeWFAverage": (_B, []),
+    "SetScopeMedianWF": (None, [_B]),
+    "GetScopeMedianWF": (_B, []),
+    "SetScopeUseCorrelation": (None, [_B]),
+    "GetScopeUseCorrelation": (_B, []),
+    "SetScopeTriggerSource": (None, [_S]),
+    "GetScopeTriggerSource": (None, ["s_out"]),
+    "SetScopeTriggerMode": (None, [_S]),
+    "GetScopeTriggerMode": (None, ["s_out"]),
+    "SetScopeTriggerSlope": (None, [_B]),
+    "GetScopeTriggerSlope": (_B, []),
+    "SetScopeTriggerLevel": (None, [_D]),
+    "GetScopeTriggerLevel": (_D, []),
+    "SaveScopeSettings": (_B, [_S]),
+    "LoadScopeSettings": (_B, [_S]),
+    # measurement setup
+    "SetXdcrFreqMHz": (None, [_D]),
+    "GetXdcrFreqMHz": (_D, []),
+    "SetXdcrPRFHz": (None, [_D]),
+    "GetXdcrPRFHz": (_D, []),
+    "GetHydrophoneModel": (None, ["s_out"]),
+    "GetHydrophoneSerial": (None, ["s_out"]),
+    "GetPreampModel": (None, ["s_out"]),
+    "GetHydrophoneFileName": (None, ["s_out"]),
+    "GetHydrophoneTabDataValid": (_B, []),
+    "GetHydrophoneVperMPa": (_D, []),
+    "GetHydrophoneInverted": (_B, []),
+    "SetHydrophoneInverted": (None, [_B]),
+    "HydrophoneReadTXT": (None, [_S]),
+    "GetHydrophoneCalDate": (_D, []),
+    # tank
+    "GetTemperature": (_D, []),
+    "GetVelocity": (_D, []),
+    "GetDistanceTrackingEnabled": (_B, []),
+    "SetDistanceTrackingEnabled": (None, [_B]),
+    # waveform
+    "SetWaveformAutoscale": (None, [_B]),
+    "GetWaveformAutoscale": (_B, []),
+    "ClearWaveform": (None, []),
+    "DigitizeWaveform": (None, []),
+    "GetWaveformPoints": (_I, []),
+    "GetWaveformData": (None, [_PD, _I]),
+    "WaveformCalculate": (_D, [_S]),
+    "GetDataValid": (_B, []),
+    "GetDataType": (None, ["s_out"]),
+    # 1D scan
+    "Set1DScanAxis": (None, [_I]),
+    "Set1DScanPoints": (None, [_I]),
+    "Set1DScanStart": (None, [_D]),
+    "Set1DScanEnd": (None, [_D]),
+    "Set1DScanPause": (None, [_I]),
+    "Set1DScanAfterScan": (None, [_S]),
+    "Set1DScanAutoScale": (None, [_B]),
+    "Set1DScanRealTimePlotting": (None, [_B]),
+    "Set1DScanRecordWaveforms": (None, [_B]),
+    "Clear1DScanParameters": (None, []),
+    "Add1DScanParameter": (None, [_S]),
+    "Set1DScanSelected": (None, [_I]),
+    "Start1DScan": (_I, []),
+    "Get1DScanPoints": (_I, []),
+    "Get1DScanDataPoint": (_D, [_I]),
+    "Get1DScanPosition": (_D, [_I]),
+    # files
+    "SaveFileAs": (_I, [_S]),
+    "AddComment": (None, [_S]),
+}
+
+
+class SoniqError(RuntimeError):
+    """A SONIQ call failed or returned a result other than Okay."""
+
+
+def _find_dll(path: Optional[str]) -> Path:
+    name = "SoniqClient64.dll" if ctypes.sizeof(ctypes.c_void_p) == 8 else "SoniqClient.dll"
+    candidates = [Path(path)] if path else [Path(d) / name for d in DEFAULT_DLL_DIRS]
+    for c in candidates:
+        if c.is_file():
+            return c
+    raise FileNotFoundError(
+        f"{name} not found (looked in: {', '.join(str(c) for c in candidates)}). "
+        "Pass --dll with its full path; it ships with SONIQ 5.3 and later.")
+
+
+class _DllBinding:
+    """ctypes view of the DLL with the declared prototypes (stdcall)."""
+
+    def __init__(self, dll_path: Path):
+        self._dll = ctypes.WinDLL(str(dll_path))  # stdcall per the manual
+        self._fns: dict[str, Callable] = {}
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name not in self._fns:
+            restype, argtypes = _SIGNATURES[name]
+            fn = getattr(self._dll, name)
+            fn.restype = restype
+            fn.argtypes = [_S if a == "s_out" else a for a in argtypes]
+            s_out = [i for i, a in enumerate(argtypes) if a == "s_out"]
+
+            if s_out:
+                def call(*args, _fn=fn, _i=s_out[0]):
+                    buf = ctypes.create_string_buffer(_STR_BUF)
+                    full = list(args)
+                    full.insert(_i, buf)
+                    _fn(*full)
+                    return buf.value.decode("latin-1")
+            else:
+                def call(*args, _fn=fn):
+                    return _fn(*[a.encode("latin-1") if isinstance(a, str) else a for a in args])
+            self._fns[name] = call
+        return self._fns[name]
+
+
+@dataclass
+class Axes:
+    """SONIQ axis indices (0-5) for the tank's X, Y and Z."""
+    x: int
+    y: int
+    z: int
+
+    def index(self, name: str) -> int:
+        return {"x": self.x, "y": self.y, "z": self.z}[name.lower()]
+
+
+@dataclass
+class ScopeConfig:
+    """Scope settings this prototype applies and reads back."""
+    channel: int = 1
+    coupling: str = "DC 1M"
+    volts_per_div: float = 0.02
+    inverted: bool = False
+    bw_limited: bool = False
+    timebase_us: float = 20.0
+    delay_us: float = 0.0
+    points: int = 10000
+    trigger_source: str = "External"
+    trigger_mode: str = "Normal"
+    trigger_rising: bool = True
+    trigger_level_v: float = 1.0
+    averaging: int = 1
+    median: bool = False
+    correlation: bool = False
+
+
+@dataclass
+class Waveform:
+    """One digitized record, raw volts, with the settings it was taken at."""
+    volts: np.ndarray
+    timebase_us: float
+    delay_us: float
+    volts_per_div: float
+    offset_to_first_div_us: float = 0.0
+    soniq_params: dict = field(default_factory=dict)
+
+    @property
+    def dt_us(self) -> float:
+        # SONIQ labels the record 0 .. 10 x timebase (manual 5.7, p. 47).
+        return 10.0 * self.timebase_us / len(self.volts)
+
+    def time_from_trigger_us(self) -> np.ndarray:
+        """Tactual = Twf + total delay - TB + OS (manual 5.7, p. 47)."""
+        t_wf = np.arange(len(self.volts)) * self.dt_us
+        return t_wf + self.delay_us - self.timebase_us + self.offset_to_first_div_us
+
+    def full_scale_v(self) -> float:
+        return 5.0 * self.volts_per_div
+
+
+class SoniqClient:
+    """Typed wrapper around the SONIQ DLL; every call runs on one worker thread."""
+
+    def __init__(self, dll=None, *, dll_path: Optional[str] = None, host: str = "localhost"):
+        self._host = host
+        self._exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="soniq")
+        if dll is None:
+            path = _find_dll(dll_path)
+            logger.info("Loading %s", path)
+            dll = self._exec.submit(_DllBinding, path).result()
+        self.dll = dll
+        self.axes: Optional[Axes] = None
+        self.offset_to_first_div_us = 0.0
+
+    # -- plumbing ---------------------------------------------------
+    def call(self, name: str, *args):
+        return self._exec.submit(lambda: getattr(self.dll, name)(*args)).result()
+
+    def __enter__(self):
+        if not self.call("OpenSoniqConnection", self._host):
+            raise SoniqError(f"OpenSoniqConnection({self._host!r}) failed: is Soniq.exe running "
+                             "and no other client connected?")
+        self.axes = Axes(self.call("GetOrientationXAxis"), self.call("GetOrientationYAxis"),
+                         self.call("GetOrientationZAxis"))
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self.call("CloseSoniqConnection")
+        finally:
+            self._exec.shutdown(wait=True)
+
+    @staticmethod
+    def check(result: int, what: str) -> None:
+        if int(result) != 1:
+            raise SoniqError(f"{what} returned {result} ({RESULT_CODES.get(int(result), '?')})")
+
+    # -- information ------------------------------------------------
+    def info(self) -> dict:
+        c = self.call
+        axes = self.axes
+        out = {
+            "client_version": c("GetSoniqClientVersion"),
+            "soniq_version": c("GetSoniqVersion"),
+            "soniq_serial": c("GetSoniqSerialNumber"),
+            "positioner_model": c("GetPositionerModel"),
+            "positioner_serial": c("GetPositionerSerial"),
+            "axis_count": c("GetPositionerAxisCount"),
+            "axes": {"x": axes.x, "y": axes.y, "z": axes.z} if axes else None,
+            "use_machine_coordinates": bool(c("GetUseMachineCoordinates")),
+            "scope_model": c("GetScopeModel"),
+            "scope_serial": c("GetScopeSerial"),
+            "scope_connected": bool(c("GetScopeConnected")),
+            "hydrophone_model": c("GetHydrophoneModel"),
+            "hydrophone_serial": c("GetHydrophoneSerial"),
+            "preamp_model": c("GetPreampModel"),
+            "hydrophone_file": c("GetHydrophoneFileName"),
+            "hydrophone_table_valid": bool(c("GetHydrophoneTabDataValid")),
+            "hydrophone_inverted": bool(c("GetHydrophoneInverted")),
+            "xdcr_freq_MHz": c("GetXdcrFreqMHz"),
+            "hydrophone_V_per_MPa": c("GetHydrophoneVperMPa"),
+            "temperature_C": c("GetTemperature"),
+            "velocity_m_per_s": c("GetVelocity"),
+            "distance_tracking": bool(c("GetDistanceTrackingEnabled")),
+        }
+        if axes:
+            out["axis_names"] = {k: c("GetPositionerAxisName", i) for k, i in out["axes"].items()}
+            out["position_mm"] = self.position()
+            out["limits_mm"] = {k: (c("GetPositionerLowLimit", i), c("GetPositionerHighLimit", i))
+                                for k, i in out["axes"].items()}
+        out["scope"] = self.read_scope()
+        return out
+
+    def read_scope(self, channel: int = 1) -> dict:
+        c = self.call
+        return {
+            "coupling": c("GetScopeCoupling", channel),
+            "volts_per_div": c("GetScopeSensitivity", channel),
+            "offset_v": c("GetScopeOffset", channel),
+            "inverted": bool(c("GetScopeInverted", channel)),
+            "bw_limited": bool(c("GetScopeBWLimited", channel)),
+            "timebase_us": c("GetScopeTimebase"),
+            "delay_us": c("GetScopeDelay"),
+            "points": c("GetScopePoints"),
+            "max_points": c("GetScopeMaxPoints"),
+            "wf_source": c("GetScopeWFSource"),
+            "averaging": c("GetScopeWFAveraging"),
+            "average_on": bool(c("GetScopeWFAverage")),
+            "median": bool(c("GetScopeMedianWF")),
+            "correlation": bool(c("GetScopeUseCorrelation")),
+            "trigger_source": c("GetScopeTriggerSource"),
+            "trigger_mode": c("GetScopeTriggerMode"),
+            "trigger_rising": bool(c("GetScopeTriggerSlope")),
+            "trigger_level_v": c("GetScopeTriggerLevel"),
+            "autoscale": bool(c("GetWaveformAutoscale")),
+        }
+
+    # -- configuration ---------------------------------------------
+    def configure(self, cfg: ScopeConfig, *, freq_MHz: float, prf_Hz: float) -> dict:
+        """Apply ``cfg`` and the measurement setup, then read everything back.
+
+        Returns the read-back dict and a list of mismatches under
+        ``"mismatches"`` (empty when SONIQ took every setting).
+        """
+        c, ch = self.call, cfg.channel
+        c("SetDistanceTrackingEnabled", False)
+        c("SetHydrophoneInverted", False)
+        c("SetXdcrFreqMHz", freq_MHz)
+        c("SetXdcrPRFHz", prf_Hz)
+        c("SetScopeWFSource", ch)
+        c("SetScopeCoupling", ch, cfg.coupling)
+        c("SetScopeSensitivity", ch, cfg.volts_per_div)
+        c("SetScopeOffset", ch, 0.0)
+        c("SetScopeInverted", ch, cfg.inverted)
+        c("SetScopeBWLimited", ch, cfg.bw_limited)
+        c("SetScopeTimebase", cfg.timebase_us)
+        c("SetScopeDelay", cfg.delay_us)
+        c("SetScopePoints", cfg.points)
+        c("SetScopeTriggerSource", cfg.trigger_source)
+        c("SetScopeTriggerMode", cfg.trigger_mode)
+        c("SetScopeTriggerSlope", cfg.trigger_rising)
+        c("SetScopeTriggerLevel", cfg.trigger_level_v)
+        c("SetScopeWFAverage", cfg.averaging > 1)
+        c("SetScopeWFAveraging", max(1, cfg.averaging))
+        c("SetScopeMedianWF", cfg.median)
+        c("SetScopeUseCorrelation", cfg.correlation)
+        c("SetWaveformAutoscale", False)
+        rb = self.read_scope(ch)
+        rb["hydrophone_inverted"] = bool(c("GetHydrophoneInverted"))
+        rb["distance_tracking"] = bool(c("GetDistanceTrackingEnabled"))
+        rb["xdcr_freq_MHz"] = c("GetXdcrFreqMHz")
+        rb["hydrophone_V_per_MPa"] = c("GetHydrophoneVperMPa")
+        want = {
+            "coupling": cfg.coupling, "inverted": cfg.inverted, "bw_limited": cfg.bw_limited,
+            "trigger_source": cfg.trigger_source, "trigger_mode": cfg.trigger_mode,
+            "hydrophone_inverted": False, "distance_tracking": False,
+        }
+        mism = [f"{k}: wanted {v!r}, SONIQ has {rb[k]!r}" for k, v in want.items()
+                if str(rb[k]).lower() != str(v).lower()]
+        for k, v, tol in (("timebase_us", cfg.timebase_us, 0.01), ("delay_us", cfg.delay_us, 0.01),
+                          ("volts_per_div", cfg.volts_per_div, 0.01), ("xdcr_freq_MHz", freq_MHz, 1e-6)):
+            if abs(rb[k] - v) > tol * max(1.0, abs(v)):
+                mism.append(f"{k}: wanted {v!r}, SONIQ has {rb[k]!r} (scope may round)")
+        if rb["points"] != cfg.points:
+            mism.append(f"points: wanted {cfg.points}, SONIQ has {rb['points']}")
+        rb["mismatches"] = mism
+        return rb
+
+    # -- motion -----------------------------------------------------
+    def position(self) -> dict:
+        a = self.axes
+        return {k: self.call("GetPosition", i) for k, i in (("x", a.x), ("y", a.y), ("z", a.z))}
+
+    def move_abs(self, **target_mm: float) -> dict:
+        for k, v in target_mm.items():
+            self.call("PositionerMoveAbs", self.axes.index(k), float(v))
+        return self.position()
+
+    def move_rel(self, **delta_mm: float) -> dict:
+        for k, v in delta_mm.items():
+            self.call("PositionerMoveRel", self.axes.index(k), float(v))
+        return self.position()
+
+    def set_position_label(self, axis: str, value_mm: float) -> None:
+        """Relabel the current position on ``axis`` (no motion), like Position / Apply."""
+        self.call("SetPosition", self.axes.index(axis), float(value_mm))
+
+    # -- acquisition ------------------------------------------------
+    def digitize_async(self) -> Future:
+        """Start DigitizeWaveform on the worker thread; it returns when the scope triggers."""
+        return self._exec.submit(self.dll.DigitizeWaveform)
+
+    def fetch_waveform(self, *, soniq_params=(PARAM_PNP, PARAM_PPP)) -> Waveform:
+        def work():
+            n = self.dll.GetWaveformPoints()
+            buf = (ctypes.c_double * n)()
+            self.dll.GetWaveformData(buf, n)
+            params = {}
+            for p in soniq_params:
+                try:
+                    params[p] = float(self.dll.WaveformCalculate(p))
+                except Exception as e:  # noqa: BLE001 - report, keep the data
+                    params[p] = f"error: {e}"
+            return Waveform(
+                volts=np.frombuffer(buf, dtype=np.float64).copy(),
+                timebase_us=self.dll.GetScopeTimebase(),
+                delay_us=self.dll.GetScopeDelay(),
+                volts_per_div=self.dll.GetScopeSensitivity(self.dll.GetScopeWFSource()),
+                offset_to_first_div_us=self.offset_to_first_div_us,
+                soniq_params=params,
+            )
+        return self._exec.submit(work).result()
+
+    def save_as(self, path: str) -> None:
+        self.check(self.call("SaveFileAs", str(path)), f"SaveFileAs({path})")
+
+    def scan_1d(self, *, axis: str, start_mm: float, end_mm: float, points: int,
+                params=(PARAM_PNP, PARAM_PPP), record_waveforms: bool = True,
+                pause_ms: int = 0) -> dict:
+        """Run SONIQ's own 1D scan and return its parameter columns."""
+        def work():
+            d = self.dll
+            d.Set1DScanAxis(self.axes.index(axis))
+            d.Set1DScanPoints(int(points))
+            d.Set1DScanStart(float(start_mm))
+            d.Set1DScanEnd(float(end_mm))
+            d.Set1DScanPause(int(pause_ms))
+            d.Set1DScanAfterScan("GoBack")
+            d.Set1DScanAutoScale(False)
+            d.Set1DScanRealTimePlotting(True)
+            d.Set1DScanRecordWaveforms(bool(record_waveforms))
+            d.Clear1DScanParameters()
+            for p in params:
+                d.Add1DScanParameter(p)
+            result = d.Start1DScan()
+            n = d.Get1DScanPoints()
+            pos = np.array([d.Get1DScanPosition(i) for i in range(n)])
+            cols = {}
+            for k, p in enumerate(params):
+                d.Set1DScanSelected(k)
+                cols[p] = np.array([d.Get1DScanDataPoint(i) for i in range(n)])
+            return result, pos, cols
+        result, pos, cols = self._exec.submit(work).result()
+        self.check(result, "Start1DScan")
+        return {"position_mm": pos, "columns": cols}
+
+
+def capture_shot(soniq: SoniqClient, fire: Callable[[], None], *, arm_delay_s: float = 0.2,
+                 refire_after_s: float = 0.5, max_fires: int = 3, timeout_s: float = 10.0) -> tuple[Waveform, dict]:
+    """Arm the scope, fire the transmitter, and fetch the record.
+
+    DigitizeWaveform blocks until the scope triggers, so it runs on the
+    SONIQ worker thread while this thread waits ``arm_delay_s`` and fires.
+    If the record has not arrived ``refire_after_s`` after a fire (the
+    pulse came before the scope was armed), it fires again, up to
+    ``max_fires`` pulses. Returns the waveform and timing details,
+    including how many pulses were fired for this record.
+    """
+    import time
+
+    t0 = time.perf_counter()
+    fut = soniq.digitize_async()
+    time.sleep(arm_delay_s)
+    fire_times = []
+    while not fut.done() and len(fire_times) < max_fires:
+        fire()
+        fire_times.append(time.perf_counter() - t0)
+        try:
+            fut.result(timeout=refire_after_s)
+        except TimeoutError:
+            pass
+    try:
+        fut.result(timeout=max(0.0, timeout_s - (time.perf_counter() - t0)))
+    except TimeoutError as e:
+        raise SoniqError(f"no record after {len(fire_times)} fires") from e
+    fires = len(fire_times)
+    wf = soniq.fetch_waveform()
+    return wf, {"fires": fires, "fire_times_s": fire_times,
+                "record_s": time.perf_counter() - t0, "arm_delay_s": arm_delay_s}
+
+
+class FakeSoniq:
+    """Python stand-in for the DLL: a 3-axis positioner and a scope that
+    returns a synthetic burst once :meth:`fire` is called after arming.
+
+    ``signal_fn(t_from_trigger_us, position_mm) -> volts`` supplies the record.
+    """
+
+    def __init__(self, signal_fn: Callable[[np.ndarray, dict], np.ndarray], *,
+                 v_per_mpa: float = 0.05, arm_latency_s: float = 0.05):
+        self.signal_fn = signal_fn
+        self.v_per_mpa = v_per_mpa
+        self.arm_latency_s = arm_latency_s
+        self.pos = {0: 0.0, 1: 0.0, 2: 50.0}
+        self.scope = dict(coupling="DC 1M", vdiv=0.02, inverted=False, bw=False, tb=20.0, delay=0.0,
+                          points=10000, src=1, avg=1, avg_on=False, median=False, corr=False,
+                          tsrc="External", tmode="Normal", slope=True, level=1.0)
+        self.hyd_inverted = True
+        self.dist_track = True
+        self.freq = 1.0
+        self.prf = 0.0
+        self._armed = threading.Event()
+        self._fired = threading.Event()
+        self._record = None
+        self.connected = False
+
+    # trigger side, called by the fake transmitter
+    def fire(self):
+        if self._armed.is_set():
+            self._fired.set()
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name not in _SIGNATURES:
+            raise AttributeError(f"FakeSoniq has no {name}")
+        raise AttributeError(f"FakeSoniq does not implement {name}")
+
+    def _record_now(self):
+        s = self.scope
+        n = s["points"]
+        t = np.arange(n) * (10 * s["tb"] / n) + s["delay"] - s["tb"]
+        v = self.signal_fn(t, {"x": self.pos[0], "y": self.pos[1], "z": self.pos[2]})
+        if s["inverted"]:
+            v = -v
+        return np.clip(v, -5 * s["vdiv"], 5 * s["vdiv"])
+
+    # connection
+    def OpenSoniqConnection(self, host): self.connected = True; return True
+    def CloseSoniqConnection(self): self.connected = False; return True
+    def GetSoniqClientVersion(self): return "fake"
+    def GetSoniqVersion(self): return "5.3-fake"
+    def GetSoniqSerialNumber(self): return "0"
+    # positioner
+    def GetPositionerModel(self): return "fake"
+    def GetPositionerSerial(self): return "0"
+    def GetPositionerAxisCount(self): return 3
+    def GetPositionerAxisName(self, i): return "xyz"[i]
+    def GetPositionerLowLimit(self, i): return -100.0
+    def GetPositionerHighLimit(self, i): return 100.0
+    def GetOrientationXAxis(self): return 0
+    def GetOrientationYAxis(self): return 1
+    def GetOrientationZAxis(self): return 2
+    def GetUseMachineCoordinates(self): return True
+    def GetPosition(self, i): return self.pos[i]
+    def SetPosition(self, i, v): self.pos[i] = v
+    def PositionerMoveAbs(self, i, v): self.pos[i] = v
+    def PositionerMoveRel(self, i, v): self.pos[i] += v
+    # scope
+    def GetScopeModel(self): return "PS5244A-fake"
+    def GetScopeSerial(self): return "0"
+    def GetScopeConnected(self): return True
+    def SetScopeSensitivity(self, ch, v): self.scope["vdiv"] = v
+    def GetScopeSensitivity(self, ch): return self.scope["vdiv"]
+    def SetScopeOffset(self, ch, v): pass
+    def GetScopeOffset(self, ch): return 0.0
+    def SetScopeCoupling(self, ch, v): self.scope["coupling"] = v
+    def GetScopeCoupling(self, ch): return self.scope["coupling"]
+    def SetScopeBWLimited(self, ch, v): self.scope["bw"] = bool(v)
+    def GetScopeBWLimited(self, ch): return self.scope["bw"]
+    def SetScopeInverted(self, ch, v): self.scope["inverted"] = bool(v)
+    def GetScopeInverted(self, ch): return self.scope["inverted"]
+    def SetScopeTimebase(self, v): self.scope["tb"] = v
+    def GetScopeTimebase(self): return self.scope["tb"]
+    def SetScopeDelay(self, v): self.scope["delay"] = v
+    def GetScopeDelay(self): return self.scope["delay"]
+    def SetScopePoints(self, v): self.scope["points"] = int(v)
+    def GetScopePoints(self): return self.scope["points"]
+    def GetScopeMaxPoints(self): return 1_000_000
+    def SetScopeWFSource(self, v): self.scope["src"] = v
+    def GetScopeWFSource(self): return self.scope["src"]
+    def SetScopeWFAveraging(self, v): self.scope["avg"] = v
+    def GetScopeWFAveraging(self): return self.scope["avg"]
+    def SetScopeWFAverage(self, v): self.scope["avg_on"] = bool(v)
+    def GetScopeWFAverage(self): return self.scope["avg_on"]
+    def SetScopeMedianWF(self, v): self.scope["median"] = bool(v)
+    def GetScopeMedianWF(self): return self.scope["median"]
+    def SetScopeUseCorrelation(self, v): self.scope["corr"] = bool(v)
+    def GetScopeUseCorrelation(self): return self.scope["corr"]
+    def SetScopeTriggerSource(self, v): self.scope["tsrc"] = v
+    def GetScopeTriggerSource(self): return self.scope["tsrc"]
+    def SetScopeTriggerMode(self, v): self.scope["tmode"] = v
+    def GetScopeTriggerMode(self): return self.scope["tmode"]
+    def SetScopeTriggerSlope(self, v): self.scope["slope"] = bool(v)
+    def GetScopeTriggerSlope(self): return self.scope["slope"]
+    def SetScopeTriggerLevel(self, v): self.scope["level"] = v
+    def GetScopeTriggerLevel(self): return self.scope["level"]
+    def SaveScopeSettings(self, p): return True
+    def LoadScopeSettings(self, p): return True
+    # setup
+    def SetXdcrFreqMHz(self, v): self.freq = v
+    def GetXdcrFreqMHz(self): return self.freq
+    def SetXdcrPRFHz(self, v): self.prf = v
+    def GetXdcrPRFHz(self): return self.prf
+    def GetHydrophoneModel(self): return "HNR-0500-fake"
+    def GetHydrophoneSerial(self): return "0000"
+    def GetPreampModel(self): return ""
+    def GetHydrophoneFileName(self): return "fake.txt"
+    def GetHydrophoneTabDataValid(self): return True
+    def GetHydrophoneVperMPa(self): return self.v_per_mpa
+    def GetHydrophoneInverted(self): return self.hyd_inverted
+    def SetHydrophoneInverted(self, v): self.hyd_inverted = bool(v)
+    def HydrophoneReadTXT(self, p): pass
+    def GetHydrophoneCalDate(self): return 0.0
+    def GetTemperature(self): return 22.0
+    def GetVelocity(self): return 1488.3
+    def GetDistanceTrackingEnabled(self): return self.dist_track
+    def SetDistanceTrackingEnabled(self, v): self.dist_track = bool(v)
+    # waveform
+    def SetWaveformAutoscale(self, v): pass
+    def GetWaveformAutoscale(self): return False
+    def ClearWaveform(self): self._record = None
+    def GetDataValid(self): return self._record is not None
+    def GetDataType(self): return "Waveform"
+
+    def DigitizeWaveform(self):
+        import time
+        self._fired.clear()
+        time.sleep(self.arm_latency_s)
+        self._armed.set()
+        ok = self._fired.wait(timeout=5.0)
+        self._armed.clear()
+        if not ok:
+            raise SoniqError("fake scope timed out")
+        self._record = self._record_now()
+
+    def GetWaveformPoints(self): return len(self._record)
+
+    def GetWaveformData(self, buf, n):
+        for i in range(n):
+            buf[i] = float(self._record[i])
+
+    def WaveformCalculate(self, p):
+        v = self._record
+        if p == PARAM_PNP:
+            return float(-v.min()) / self.v_per_mpa
+        if p == PARAM_PPP:
+            return float(v.max()) / self.v_per_mpa
+        raise SoniqError(p)
+
+    def SaveFileAs(self, p): return 1
+    def AddComment(self, p): pass
+
+    # 1D scan: the transmitter runs continuously, so every point records at once.
+    def Set1DScanAxis(self, v): self._s1 = {**getattr(self, "_s1", {}), "axis": v}
+    def Set1DScanPoints(self, v): self._s1["points"] = int(v)
+    def Set1DScanStart(self, v): self._s1["start"] = v
+    def Set1DScanEnd(self, v): self._s1["end"] = v
+    def Set1DScanPause(self, v): pass
+    def Set1DScanAfterScan(self, v): pass
+    def Set1DScanAutoScale(self, v): pass
+    def Set1DScanRealTimePlotting(self, v): pass
+    def Set1DScanRecordWaveforms(self, v): pass
+    def Clear1DScanParameters(self): self._s1["params"] = []
+    def Add1DScanParameter(self, v): self._s1["params"].append(v)
+    def Set1DScanSelected(self, v): self._s1["sel"] = int(v)
+
+    def Start1DScan(self):
+        c = self._s1
+        axis, back = c["axis"], self.pos[c["axis"]]
+        c["pos"] = np.linspace(c["start"], c["end"], c["points"])
+        c["data"] = []
+        for x in c["pos"]:
+            self.pos[axis] = x
+            self._record = self._record_now()
+            c["data"].append([self.WaveformCalculate(q) for q in c["params"]])
+        self.pos[axis] = back
+        c["data"] = np.array(c["data"])
+        return 1
+
+    def Get1DScanPoints(self): return len(self._s1["pos"])
+    def Get1DScanPosition(self, i): return float(self._s1["pos"][i])
+    def Get1DScanDataPoint(self, i): return float(self._s1["data"][i, self._s1.get("sel", 0)])

@@ -1,0 +1,733 @@
+"""Bench dry run: drive the AIMS III tank through SONIQ, fire the Valdara
+array from the SDK, capture single shots and clean them with the
+verification-tank method.
+
+Each step answers one question. Run them in order the first time
+(see docs/soniq_dryrun.md):
+
+  align    Continuous low-voltage output so you can line up the hydrophone
+           with SONIQ's own Search / Align Beam (SONIQ stays unlocked).
+  info     Can we connect to SONIQ and read its setup?       (no motion, no output)
+  config   Does SONIQ take and keep our scope settings?      (no motion, no output)
+  move     Can we move the hydrophone and read it back?      (motion, no output)
+  arm      Does arm-then-fire catch a single pulse?          (output, low voltage)
+  depth    Does the plane-wave arrival give the depth?       (output, low voltage)
+  shot     Do cleaned values match SONIQ's on the same data? (output)
+  foci     Can we fire the 16 foci one shot each?            (output)
+  line     Does a scripted line agree with SONIQ's 1D scan?  (motion + output)
+  analyze  Re-run the cleaning on a saved step folder.       (offline)
+
+Add --fake to rehearse any step with a simulated SONIQ and array.
+
+Every step writes a folder under --out with log.txt, info.json and, for
+steps that capture, shots.npz (raw volts + settings for every record),
+results.csv and PNG plots.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import logging
+import math
+import sys
+import time
+import types
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+
+
+def _ensure_picosdk_importable():
+    """The package imports its PicoScope driver at import time. On the AIMS PC
+    SONIQ owns the PicoScope and the 64-bit PicoSDK may not be installed; this
+    script never opens the scope directly, so stub the driver if it is missing."""
+    try:
+        import picosdk.ps5000a  # noqa: F401
+    except Exception as e:  # noqa: BLE001
+        stub = types.ModuleType("picosdk.ps5000a")
+        from unittest.mock import MagicMock
+        stub.ps5000a = MagicMock(name="ps5000a-unavailable")
+        sys.modules["picosdk.ps5000a"] = stub
+        logging.getLogger(__name__).info(
+            "PicoSDK driver not loadable (%s); stubbed - SONIQ owns the scope.", e)
+
+
+_ensure_picosdk_importable()
+
+from openlifu_verification.arrival_time import find_first_arrival_us  # noqa: E402
+from openlifu_verification.pulse_align import align_pulse_traces  # noqa: E402
+from openlifu_verification.soniq_client import (  # noqa: E402
+    PARAM_PNP, PARAM_PPP, FakeSoniq, ScopeConfig, SoniqClient, SoniqError, Waveform, capture_shot)
+from openlifu_verification.soniq_shot import (  # noqa: E402
+    ShotTiming, analyze_shot, plot_shot)
+
+logger = logging.getLogger("soniq_dryrun")
+
+TRANSMIT_DELAY_US_400 = 114.3   # trigger -> emission, verification tank, 400 kHz
+SOS_DEFAULT = 1490.0            # m/s, as the tank's set_focus uses
+LONG_PULSE_US = 1000.0
+HIGH_VOLTAGE = 20.0
+
+
+# ---------------------------------------------------------------- helpers
+def ring_foci(radius_mm: float, z_mm: float, n_ring: int) -> list[tuple[float, float, float]]:
+    """Centre focus plus ``n_ring`` foci evenly on a circle (the diathermy wheel geometry)."""
+    pts = [(0.0, 0.0, z_mm)]
+    for k in range(n_ring):
+        a = 2 * math.pi * k / n_ring
+        pts.append((radius_mm * math.cos(a), radius_mm * math.sin(a), z_mm))
+    return pts
+
+
+def set_record(soniq: SoniqClient, *, start_em_us: float, stop_em_us: float,
+               transmit_delay_us: float, freq_kHz: float, samples_per_cycle: int = 40) -> dict:
+    """Place SONIQ's record over [start, stop] us of the emission frame.
+
+    The record spans delay - TB .. delay + 9 TB from the trigger (manual 5.7).
+    """
+    tb = (stop_em_us - start_em_us) / 10.0
+    delay = start_em_us + transmit_delay_us + tb
+    points = int(math.ceil(10 * tb * freq_kHz / 1000.0 * samples_per_cycle))
+    max_pts = soniq.call("GetScopeMaxPoints")
+    points = int(min(max(points, 1000), max_pts))
+    soniq.call("SetScopeTimebase", tb)
+    soniq.call("SetScopeDelay", delay)
+    soniq.call("SetScopePoints", points)
+    got = {"timebase_us": soniq.call("GetScopeTimebase"), "delay_us": soniq.call("GetScopeDelay"),
+           "points": soniq.call("GetScopePoints")}
+    logger.info("record: emission %.1f..%.1f us -> timebase %.3f us/div, delay %.2f us, %d points "
+                "(SONIQ has %s)", start_em_us, stop_em_us, tb, delay, points, got)
+    return got
+
+
+class StepDir:
+    def __init__(self, root: Path, step: str):
+        self.path = root / f"{datetime.now():%Y%m%d-%H%M%S}_{step}"
+        self.path.mkdir(parents=True, exist_ok=True)
+        fh = logging.FileHandler(self.path / "log.txt", encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        logging.getLogger().addHandler(fh)
+        self._fh = fh
+        self.shots: list[dict] = []
+        self.rows: list[dict] = []
+
+    def json(self, name: str, obj) -> None:
+        (self.path / name).write_text(json.dumps(obj, indent=2, default=_jsonable), encoding="utf-8")
+
+    def add_shot(self, wf: Waveform, meta: dict) -> None:
+        self.shots.append({"volts": wf.volts, "meta": {
+            **meta, "timebase_us": wf.timebase_us, "delay_us": wf.delay_us,
+            "volts_per_div": wf.volts_per_div, "offset_to_first_div_us": wf.offset_to_first_div_us,
+            "soniq_params": wf.soniq_params}})
+
+    def save(self) -> None:
+        if self.shots:
+            np.savez_compressed(self.path / "shots.npz",
+                                **{f"v{i:05d}": s["volts"] for i, s in enumerate(self.shots)},
+                                meta=json.dumps([s["meta"] for s in self.shots], default=_jsonable))
+        if self.rows:
+            keys = list(dict.fromkeys(k for r in self.rows for k in r))
+            with open(self.path / "results.csv", "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=keys)
+                w.writeheader()
+                w.writerows(self.rows)
+        logger.info("Saved %s", self.path)
+        logging.getLogger().removeHandler(self._fh)
+        self._fh.close()
+
+
+def _jsonable(o):
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    if isinstance(o, tuple):
+        return list(o)
+    return str(o)
+
+
+def _summary(rows: list[dict], key: str) -> str:
+    vals = np.array([r[key] for r in rows if isinstance(r.get(key), (int, float)) and np.isfinite(r[key])])
+    if not vals.size:
+        return f"{key}: no values"
+    return (f"{key}: median {np.median(vals):.4g}, min {vals.min():.4g}, max {vals.max():.4g}, "
+            f"spread {100 * (vals.max() - vals.min()) / np.median(vals):.2f} % (n={vals.size})")
+
+
+# ---------------------------------------------------------------- transmitter
+class Transmitter:
+    """The Valdara array through VerificationTank (research firmware only)."""
+
+    def __init__(self, args):
+        from openlifu_verification import VerificationTank
+        self.args = args
+        self.tank = VerificationTank(frequency=args.frequency_khz, use_picoscope=False,
+                                     num_modules=1, calibration_path=None, use_calibration=False)
+
+    def __enter__(self):
+        self.tank.__enter__()
+        lifu = self.tank.lifu
+        info = {}
+        try:
+            info["tx_firmware"] = lifu.txdevice.get_version()
+        except Exception as e:  # noqa: BLE001
+            info["tx_firmware"] = f"error: {e}"
+        try:
+            info["console_firmware"] = lifu.hvcontroller.get_version()
+        except Exception as e:  # noqa: BLE001
+            info["console_firmware"] = f"error: {e}"
+        self.info = info
+        logger.info("Transmitter: %s", info)
+        return self
+
+    def __exit__(self, *exc):
+        self.tank.__exit__(*exc)
+
+    def configure(self, *, voltage: float, duration_us: float, focus, trigger_mode: str = "single",
+                  interval_ms: float = 20.0) -> dict:
+        _guard(self.args, voltage, duration_us)
+        resolved = self.tank.apply_pulse(frequency_kHz=self.args.frequency_khz, voltage=voltage,
+                                         duration_usec=duration_us, interval_msec=interval_ms,
+                                         pulse_count=1, trigger_mode=trigger_mode)
+        self.set_focus(focus)
+        self.tank.enable_hv_output(wait=True)
+        return resolved
+
+    def set_focus(self, focus) -> None:
+        self.tank.set_focus(*focus)
+
+    def fire(self) -> None:
+        self.tank.run_trigger()
+
+    def start_continuous(self) -> None:
+        self.tank.lifu.txdevice.start_trigger()
+
+    def stop(self) -> None:
+        try:
+            self.tank.lifu.txdevice.stop_trigger()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("stop_trigger: %s", e)
+
+    def timing(self, focus, hydrophone, duration_us: float) -> ShotTiming:
+        if focus[2] > 1e5:  # plane wave
+            z = hydrophone[2]
+            a = z * 1e-3 / SOS_DEFAULT * 1e6
+            return ShotTiming(duration_us, a, a, 0.0)
+        first, last, max_delay = self.tank.focus_timing_us(*focus, hydrophone_mm=hydrophone)
+        return ShotTiming(duration_us, first, last, max_delay)
+
+    @property
+    def transmit_delay_us(self) -> float:
+        return self.args.transmit_delay_us
+
+
+def _guard(args, voltage: float, duration_us: float) -> None:
+    if (voltage > HIGH_VOLTAGE or duration_us > LONG_PULSE_US) and not args.allow_full_drive:
+        raise SystemExit(f"{voltage:g} V / {duration_us:g} us is above the dry-run limits "
+                         f"({HIGH_VOLTAGE:g} V, {LONG_PULSE_US:g} us). Add --allow-full-drive once "
+                         "the low-voltage steps pass and the HNR-500 exposure limit allows it.")
+
+
+# ---------------------------------------------------------------- fake hardware
+class FakeWorld:
+    """Simulated array + hydrophone for --fake rehearsals (SONIQ position = array frame)."""
+
+    def __init__(self, args, v_per_mpa=0.05):
+        self.args = args
+        self.v_per_mpa = v_per_mpa
+        g = (np.arange(8) - 3.5) * 5.0
+        xx, yy = np.meshgrid(g, g)
+        self.elements = np.stack([xx.ravel(), yy.ravel(), np.zeros(64)], axis=1)
+        self.state = {"focus": (0.0, 0.0, 33.0), "voltage": 10.0, "duration": 50.0}
+        self.soniq = FakeSoniq(self.signal, v_per_mpa=v_per_mpa)
+        self.soniq.pos = {0: 0.3, 1: -0.2, 2: 31.6}  # hydrophone a little off the focus
+        self.rng = np.random.default_rng(0)
+
+    def focus_timing_us(self, x, y, z, hydrophone_mm=None):
+        focus = np.array([x, y, z])
+        h = focus if hydrophone_mm is None else np.asarray(hydrophone_mm, float)
+        tof_f = np.linalg.norm(focus - self.elements, axis=1) / SOS_DEFAULT * 1e3
+        tof_h = np.linalg.norm(h - self.elements, axis=1) / SOS_DEFAULT * 1e3
+        arr = tof_f.max() - tof_f + tof_h
+        return float(arr.min()), float(arr.max()), float(tof_f.max() - tof_f.min())
+
+    def signal(self, t_trig, pos):
+        s = self.state
+        td = self.args.transmit_delay_us
+        f = self.args.frequency_khz / 1000.0  # cycles per us
+        h = np.array([pos["x"], pos["y"], pos["z"]])
+        fx, fy, fz = s["focus"]
+        if fz > 1e5:
+            amp, (a0, a1, md) = 0.02 * s["voltage"], (h[2] / SOS_DEFAULT * 1e3,) * 2 + (0.0,)
+        else:
+            d2 = (h[0] - fx) ** 2 + (h[1] - fy) ** 2
+            amp = 0.05 * s["voltage"] * math.exp(-d2 / (2 * 2.5 ** 2))
+            a0, a1, md = self.focus_timing_us(fx, fy, fz, hydrophone_mm=h)
+        D = s["duration"]
+        t = t_trig - td
+        env = np.clip((t - a0) / 4.0, 0, 1) * np.clip((a1 + D - t) / 4.0, 0, 1)
+        ph = 2 * np.pi * f * (t - a0)
+        p = amp * env * (np.sin(ph) + 0.03 * (1 - np.cos(2 * ph)))  # mild +PPP asymmetry
+        v = p * self.v_per_mpa
+        tx = (t >= 0) & (t <= D + md)
+        v = v + tx * 0.004 * np.sin(2 * np.pi * 2.0 * t)  # transmit pickup
+        v = v + 0.003 + self.rng.normal(0, 2e-4, t.size)  # DC offset + noise
+        return v
+
+
+class FakeTransmitter(Transmitter):
+    def __init__(self, args, world: FakeWorld):  # noqa: D401 - no SDK
+        self.args = args
+        self.world = world
+        self.info = {"tx_firmware": "fake", "console_firmware": "fake"}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def configure(self, *, voltage, duration_us, focus, trigger_mode="single", interval_ms=20.0):
+        _guard(self.args, voltage, duration_us)
+        self.world.state.update(voltage=voltage, duration=duration_us, focus=tuple(focus))
+        return {"voltage": voltage, "duration_usec": duration_us, "trigger_mode": trigger_mode}
+
+    def set_focus(self, focus):
+        self.world.state["focus"] = tuple(focus)
+
+    def fire(self):
+        self.world.soniq.fire()
+
+    def start_continuous(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def timing(self, focus, hydrophone, duration_us):
+        if focus[2] > 1e5:
+            a = hydrophone[2] / SOS_DEFAULT * 1e3
+            return ShotTiming(duration_us, a, a, 0.0)
+        return ShotTiming(duration_us, *self.world.focus_timing_us(*focus, hydrophone_mm=hydrophone))
+
+
+# ---------------------------------------------------------------- steps
+def _hydrophone_in_array_frame(soniq: SoniqClient, args) -> tuple[float, float, float]:
+    p = soniq.position()
+    return (p["x"] - args.x0, p["y"] - args.y0, p["z"])
+
+
+def _shoot(soniq, tx, out: StepDir, *, focus, label: str, repeats: int, v_per_mpa: float,
+           hydrophone=None, extra: dict | None = None) -> list[dict]:
+    args = out.args
+    hydrophone = hydrophone or _hydrophone_in_array_frame(soniq, args)
+    timing = tx.timing(focus, hydrophone, args.duration_us)
+    rows = []
+    for k in range(repeats):
+        wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.arm_delay_s,
+                               refire_after_s=args.refire_after_s, max_fires=args.max_fires)
+        res, arrays = analyze_shot(wf, timing, transmit_delay_us=args.transmit_delay_us,
+                                   frequency_kHz=args.frequency_khz, v_per_mpa=v_per_mpa)
+        row = {"label": label, "repeat": k, "focus_x": focus[0], "focus_y": focus[1],
+               "focus_z": focus[2], "hyd_x": hydrophone[0], "hyd_y": hydrophone[1],
+               "hyd_z": hydrophone[2], "fires": cap["fires"], "record_s": round(cap["record_s"], 3),
+               **{k2: v for k2, v in res.as_dict().items() if k2 != "flags"},
+               "flags": "; ".join(res.flags), **(extra or {})}
+        rows.append(row)
+        out.rows.append(row)
+        out.add_shot(wf, {"label": label, "repeat": k, "focus": focus, "hydrophone": hydrophone,
+                          "timing": timing.__dict__, "capture": cap})
+        if k == 0:
+            plot_shot(arrays, res, out.path / f"{label}.png", title=label)
+        if res.flags:
+            logger.warning("%s #%d: %s", label, k, "; ".join(res.flags))
+    return rows
+
+
+def step_info(soniq, args, out: StepDir):
+    info = soniq.info()
+    out.json("info.json", info)
+    for k, v in info.items():
+        logger.info("%-24s %s", k, v)
+    problems = []
+    if not str(info["soniq_version"]).startswith(("5.3", "5.4", "5.5", "6")):
+        problems.append(f"SONIQ version {info['soniq_version']}: async calls need 5.3+ (not used here)")
+    if not info["scope_connected"]:
+        problems.append("scope not connected")
+    if not info["hydrophone_table_valid"]:
+        problems.append("no tabular hydrophone calibration loaded (Setup / Measurement Setup / Load Text)")
+    if info["hydrophone_inverted"]:
+        problems.append("hydrophone Inverted is ON (config step turns it off)")
+    for p in problems:
+        logger.warning("CHECK: %s", p)
+    logger.info("info: %s", "OK" if not problems else f"{len(problems)} item(s) to check")
+
+
+def scope_config_from_args(args) -> ScopeConfig:
+    return ScopeConfig(channel=args.channel, coupling=args.coupling, volts_per_div=args.vdiv,
+                       timebase_us=10.0, delay_us=args.transmit_delay_us, points=10000,
+                       trigger_source=args.trigger_source, trigger_level_v=args.trigger_level_v)
+
+
+def step_config(soniq, args, out: StepDir):
+    rb = soniq.configure(scope_config_from_args(args), freq_MHz=args.frequency_khz / 1000.0,
+                         prf_Hz=1000.0 / 20.0)
+    out.json("scope_readback.json", rb)
+    soniq.call("SaveScopeSettings", str(out.path / "scope_settings.txt"))
+    for m in rb["mismatches"]:
+        logger.warning("MISMATCH %s", m)
+    logger.info("config: %s; sensitivity at %.3f MHz = %.5g V/MPa", "OK" if not rb["mismatches"]
+                else f"{len(rb['mismatches'])} mismatch(es)", rb["xdcr_freq_MHz"], rb["hydrophone_V_per_MPa"])
+
+
+def step_move(soniq, args, out: StepDir):
+    start = soniq.position()
+    logger.info("start position %s", start)
+    rows = []
+    for ax in args.axes:
+        for d in (args.step_mm, -args.step_mm):
+            t0 = time.perf_counter()
+            p = soniq.move_rel(**{ax: d})
+            rows.append({"axis": ax, "delta_mm": d, **{f"pos_{k}": v for k, v in p.items()},
+                         "move_s": round(time.perf_counter() - t0, 3)})
+            logger.info("move %s %+g -> %s (%.2f s)", ax, d, p, rows[-1]["move_s"])
+    end = soniq.position()
+    err = max(abs(end[k] - start[k]) for k in start)
+    out.rows.extend(rows)
+    logger.info("move: return error %.4f mm -> %s", err, "OK" if err <= 0.02 else "CHECK")
+
+
+def _prepare_shot_scope(soniq, args, *, z_mm: float, duration_us: float, long_tail: bool = False):
+    soniq.configure(scope_config_from_args(args), freq_MHz=args.frequency_khz / 1000.0, prf_Hz=50.0)
+    tof = z_mm * 1e-3 / SOS_DEFAULT * 1e6
+    if long_tail:
+        start, stop = duration_us - 40.0, duration_us + tof + 80.0
+    else:
+        start, stop = -20.0, duration_us + tof + 60.0
+    return set_record(soniq, start_em_us=start, stop_em_us=stop,
+                      transmit_delay_us=args.transmit_delay_us, freq_kHz=args.frequency_khz)
+
+
+def step_arm(soniq, tx, args, out: StepDir, v_per_mpa):
+    h = _hydrophone_in_array_frame(soniq, args)
+    _prepare_shot_scope(soniq, args, z_mm=h[2], duration_us=args.duration_us)
+    focus = (0.0, 0.0, 1e6)
+    tx.configure(voltage=args.voltage, duration_us=args.duration_us, focus=focus)
+    for delay in args.arm_delays:
+        args.arm_delay_s = delay
+        rows = _shoot(soniq, tx, out, focus=focus, label=f"arm_{delay:g}s", repeats=args.repeats,
+                      v_per_mpa=v_per_mpa, extra={"arm_delay_s": delay})
+        fires = [r["fires"] for r in rows]
+        logger.info("arm delay %.3f s: fires per record %s", delay, fires)
+    ok = [d for d in args.arm_delays
+          if all(r["fires"] == 1 for r in out.rows if r.get("arm_delay_s") == d)]
+    logger.info("arm: shortest delay with one fire per record: %s", min(ok) if ok else "none - CHECK")
+
+
+def step_depth(soniq, tx, args, out: StepDir, v_per_mpa):
+    h = _hydrophone_in_array_frame(soniq, args)
+    dur = args.depth_duration_us
+    soniq.configure(scope_config_from_args(args), freq_MHz=args.frequency_khz / 1000.0, prf_Hz=50.0)
+    tof_guess = h[2] * 1e-3 / SOS_DEFAULT * 1e6
+    set_record(soniq, start_em_us=-20.0, stop_em_us=tof_guess + 40.0 + dur,
+               transmit_delay_us=args.transmit_delay_us, freq_kHz=args.frequency_khz)
+    focus = (0.0, 0.0, 1e6)
+    tx.configure(voltage=args.voltage, duration_us=dur, focus=focus)
+    traces, t = [], None
+    for k in range(args.repeats):
+        wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.arm_delay_s,
+                               refire_after_s=args.refire_after_s, max_fires=args.max_fires)
+        t = wf.time_from_trigger_us() - args.transmit_delay_us
+        v = wf.volts - wf.volts[t < -0.5].mean()
+        traces.append(v)
+        out.add_shot(wf, {"label": "depth", "repeat": k, "capture": cap})
+    traces = np.array(traces)
+    aligned, lags = align_pulse_traces(traces, dt_s=(t[1] - t[0]) * 1e-6,
+                                       max_shift_samples=int(0.5 / (t[1] - t[0])))
+    mean = aligned.mean(axis=0)
+    skip = dur + 6.0
+    res = find_first_arrival_us(t, mean, frequency_kHz=args.frequency_khz, skip_us=skip)
+    c = soniq.call("GetVelocity") if not args.sos else args.sos
+    if res is None:
+        logger.error("depth: no arrival found after %.1f us - CHECK signal / record window", skip)
+        return
+    z_meas = res.arrival_us * c * 1e-3
+    pos = soniq.position()
+    out.rows.append({"arrival_us": res.arrival_us, "sos_m_s": c, "z_measured_mm": z_meas,
+                     "soniq_z_mm": pos["z"], "offset_mm": z_meas - pos["z"],
+                     "lag_spread_ns": float(np.ptp(lags) * 1e9)})
+    logger.info("depth: arrival %.3f us x %.1f m/s = %.3f mm; SONIQ z %.3f mm; offset %+.3f mm",
+                res.arrival_us, c, z_meas, pos["z"], z_meas - pos["z"])
+    _plot_depth(t, mean, res, out.path / "depth.png")
+    if args.apply:
+        soniq.set_position_label("z", z_meas)
+        logger.info("depth: SONIQ z relabelled to %.3f mm (no motion)", z_meas)
+
+
+def _plot_depth(t, mean, res, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(10, 4), constrained_layout=True)
+    ax.plot(t, mean * 1e3, lw=0.7)
+    ax.axvline(res.arrival_us, color="tab:red", label=f"arrival {res.arrival_us:.2f} us")
+    ax.axvspan(t[0], res.skip_us, color="0.85", label="skipped (transmit)")
+    ax.set_xlabel("time from emission (us)")
+    ax.set_ylabel("mV (baseline removed, aligned mean)")
+    ax.legend()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def step_shot(soniq, tx, args, out: StepDir, v_per_mpa):
+    h = _hydrophone_in_array_frame(soniq, args)
+    focus = (args.focus_x, args.focus_y, args.focus_z)
+    _prepare_shot_scope(soniq, args, z_mm=h[2], duration_us=args.duration_us,
+                        long_tail=args.duration_us > LONG_PULSE_US)
+    tx.configure(voltage=args.voltage, duration_us=args.duration_us, focus=focus)
+    rows = _shoot(soniq, tx, out, focus=focus, label="shot", repeats=args.repeats, v_per_mpa=v_per_mpa)
+    for key in ("pnp_mpa", "ppp_mpa", "soniq_pnp_mpa", "whole_record_pnp_mpa", "baseline_kpa",
+                "data_path_ratio"):
+        logger.info("shot: %s", _summary(rows, key))
+    ratios = [r["data_path_ratio"] for r in rows if np.isfinite(r["data_path_ratio"])]
+    if ratios:
+        worst = max(abs(x - 1) for x in ratios)
+        logger.info("shot: data path (recomputed vs SONIQ whole-record PNP) worst %.2f %% -> %s",
+                    100 * worst, "OK" if worst <= 0.01 else "CHECK")
+
+
+def step_foci(soniq, tx, args, out: StepDir, v_per_mpa):
+    h = _hydrophone_in_array_frame(soniq, args)
+    foci = ring_foci(args.ring_radius_mm, args.focus_z, args.n_ring)
+    _prepare_shot_scope(soniq, args, z_mm=h[2], duration_us=args.duration_us)
+    tx.configure(voltage=args.voltage, duration_us=args.duration_us, focus=foci[0])
+    per_focus = []
+    for i, f in enumerate(foci):
+        tx.set_focus(f)
+        rows = _shoot(soniq, tx, out, focus=f, label=f"focus{i + 1:02d}", repeats=args.repeats,
+                      v_per_mpa=v_per_mpa, hydrophone=h, extra={"focus_index": i + 1})
+        isppa = np.nanmedian([r["isppa_w_cm2"] for r in rows])
+        pnp = np.nanmedian([r["pnp_mpa"] for r in rows])
+        per_focus.append((i + 1, pnp, isppa))
+        logger.info("focus %2d at (%.2f, %.2f, %.1f): PNP %.4g MPa, ISPPA %.4g W/cm2",
+                    i + 1, *f, pnp, isppa)
+    isppa = np.array([p[2] for p in per_focus])
+    logger.info("foci: mean pulse-average intensity at the hydrophone %.4g W/cm2; "
+                "x 0.5 (clinical duty) = %.4g W/cm2", np.nanmean(isppa), 0.5 * np.nanmean(isppa))
+    _plot_foci(per_focus, out.path / "foci.png")
+
+
+def _plot_foci(per_focus, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(8, 3.5), constrained_layout=True)
+    ax.bar([p[0] for p in per_focus], [p[1] for p in per_focus])
+    ax.set_xlabel("focus")
+    ax.set_ylabel("cleaned PNP at hydrophone (MPa)")
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def step_line(soniq, tx, args, out: StepDir, v_per_mpa):
+    start = soniq.position()
+    focus = (args.focus_x, args.focus_y, args.focus_z)
+    _prepare_shot_scope(soniq, args, z_mm=start["z"], duration_us=args.duration_us)
+    tx.configure(voltage=args.voltage, duration_us=args.duration_us, focus=focus)
+    offsets = np.arange(-args.half_width_mm, args.half_width_mm + 1e-9, args.step_mm)
+    scripted = []
+    try:
+        for dx in offsets:
+            soniq.move_abs(**{args.axis: start[args.axis] + dx})
+            rows = _shoot(soniq, tx, out, focus=focus, label=f"line_{dx:+.2f}", repeats=args.repeats,
+                          v_per_mpa=v_per_mpa, extra={"offset_mm": float(dx)})
+            scripted.append((dx, np.nanmedian([r["pnp_mpa"] for r in rows]),
+                             np.nanmedian([r["whole_record_pnp_mpa"] for r in rows]),
+                             np.nanmedian([r["soniq_pnp_mpa"] for r in rows])))
+    finally:
+        soniq.move_abs(**{args.axis: start[args.axis]})
+    native = None
+    if args.soniq_native:
+        tx.configure(voltage=args.voltage, duration_us=args.duration_us, focus=focus,
+                     trigger_mode="continuous", interval_ms=args.interval_ms)
+        tx.start_continuous()
+        try:
+            native = soniq.scan_1d(axis=args.axis, start_mm=start[args.axis] + offsets[0],
+                                   end_mm=start[args.axis] + offsets[-1], points=len(offsets),
+                                   params=(PARAM_PNP, PARAM_PPP), record_waveforms=True)
+            soniq.save_as(str(out.path / "soniq_native_1d.snq"))
+        finally:
+            tx.stop()
+        out.json("soniq_native_1d.json", native)
+    _plot_line(scripted, native, start[args.axis], out.path / "line.png")
+    if native is not None:
+        s = np.array([r[2] for r in scripted])
+        n = native["columns"][PARAM_PNP]
+        if s.shape == n.shape:
+            dev = np.max(np.abs(s / n - 1))
+            logger.info("line: scripted whole-record PNP vs SONIQ 1D scan PNP: worst %.2f %%", 100 * dev)
+
+
+def _plot_line(scripted, native, origin, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(8, 4), constrained_layout=True)
+    s = np.array(scripted)
+    ax.plot(s[:, 0], s[:, 1], "o-", label="scripted, clean window (median peaks)")
+    ax.plot(s[:, 0], s[:, 2], "s--", label="scripted, whole record (SONIQ method)")
+    ax.plot(s[:, 0], s[:, 3], "x:", label="SONIQ WaveformCalculate, same shots")
+    if native is not None:
+        ax.plot(native["position_mm"] - origin, native["columns"][PARAM_PNP], "^-",
+                label="SONIQ 1D scan, continuous TX")
+    ax.set_xlabel("offset (mm)")
+    ax.set_ylabel("PNP (MPa)")
+    ax.legend(fontsize=8)
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def step_align(args):
+    """Run the array continuously (no SONIQ connection) until Enter is pressed."""
+    focus = (args.focus_x, args.focus_y, args.focus_z)
+    world = FakeWorld(args) if args.fake else None
+    tx = FakeTransmitter(args, world) if args.fake else Transmitter(args)
+    with tx:
+        tx.configure(voltage=args.voltage, duration_us=args.duration_us, focus=focus,
+                     trigger_mode="continuous", interval_ms=args.interval_ms)
+        tx.start_continuous()
+        logger.info("align: %g V, %g us every %g ms at focus %s. Use SONIQ (Search / Align Beam, "
+                    "Position) now. Press Enter here to stop.", args.voltage, args.duration_us,
+                    args.interval_ms, focus)
+        try:
+            if not args.fake:
+                input()
+        finally:
+            tx.stop()
+    logger.info("align: output stopped")
+
+
+def step_analyze(args):
+    folder = Path(args.folder)
+    data = np.load(folder / "shots.npz")
+    metas = json.loads(str(data["meta"]))
+    v_per_mpa = args.v_per_mpa or json.loads((folder / "info.json").read_text())["v_per_mpa"]
+    out = StepDir(folder, "reanalysis")
+    out.args = args
+    for i, m in enumerate(metas):
+        if "timing" not in m:
+            continue
+        wf = Waveform(volts=data[f"v{i:05d}"], timebase_us=m["timebase_us"], delay_us=m["delay_us"],
+                      volts_per_div=m["volts_per_div"], offset_to_first_div_us=m["offset_to_first_div_us"],
+                      soniq_params=m["soniq_params"])
+        res, _ = analyze_shot(wf, ShotTiming(**m["timing"]), transmit_delay_us=args.transmit_delay_us,
+                              frequency_kHz=args.frequency_khz, v_per_mpa=v_per_mpa,
+                              start_margin_us=args.start_margin_us, end_margin_us=args.end_margin_us)
+        out.rows.append({"label": m["label"], "repeat": m["repeat"],
+                         **{k: v for k, v in res.as_dict().items() if k != "flags"},
+                         "flags": "; ".join(res.flags)})
+    out.save()
+    logger.info("analyze: %s", _summary(out.rows, "pnp_mpa"))
+
+
+# ---------------------------------------------------------------- main
+def build_parser():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("step", choices=["align", "info", "config", "move", "arm", "depth", "shot", "foci", "line", "analyze"])
+    p.add_argument("--fake", action="store_true", help="simulated SONIQ and array (no hardware)")
+    p.add_argument("--dll", help="full path of SoniqClient64.dll")
+    p.add_argument("--host", default="localhost")
+    p.add_argument("--out", default="runs/soniq_dryrun")
+    p.add_argument("--frequency-khz", type=float, default=400.0)
+    p.add_argument("--transmit-delay-us", type=float, default=TRANSMIT_DELAY_US_400,
+                   help="trigger-to-emission delay (verification tank value; the depth step checks it)")
+    p.add_argument("--sos", type=float, default=None, help="speed of sound m/s (default: SONIQ's)")
+    # scope
+    p.add_argument("--channel", type=int, default=1)
+    p.add_argument("--coupling", default="DC 1M")
+    p.add_argument("--vdiv", type=float, default=0.02, help="V/div on the hydrophone channel")
+    p.add_argument("--trigger-source", default="External")
+    p.add_argument("--trigger-level-v", type=float, default=1.0)
+    # transmit
+    p.add_argument("--voltage", type=float, default=10.0)
+    p.add_argument("--duration-us", type=float, default=50.0)
+    p.add_argument("--depth-duration-us", type=float, default=8.0)
+    p.add_argument("--interval-ms", type=float, default=20.0)
+    p.add_argument("--allow-full-drive", action="store_true")
+    p.add_argument("--focus-x", type=float, default=0.0)
+    p.add_argument("--focus-y", type=float, default=0.0)
+    p.add_argument("--focus-z", type=float, default=33.0)
+    p.add_argument("--ring-radius-mm", type=float, default=2.96)
+    p.add_argument("--n-ring", type=int, default=15)
+    # frame: SONIQ x/y of the array axis (from your alignment)
+    p.add_argument("--x0", type=float, default=0.0)
+    p.add_argument("--y0", type=float, default=0.0)
+    # capture
+    p.add_argument("--repeats", type=int, default=5)
+    p.add_argument("--arm-delay-s", type=float, default=0.2)
+    p.add_argument("--arm-delays", type=float, nargs="+", default=[0.02, 0.05, 0.1, 0.2, 0.4])
+    p.add_argument("--refire-after-s", type=float, default=0.5)
+    p.add_argument("--max-fires", type=int, default=3)
+    # move / line
+    p.add_argument("--axes", default="xyz")
+    p.add_argument("--axis", default="x")
+    p.add_argument("--step-mm", type=float, default=0.5)
+    p.add_argument("--half-width-mm", type=float, default=4.0)
+    p.add_argument("--soniq-native", action="store_true")
+    p.add_argument("--apply", action="store_true", help="depth: relabel SONIQ z to the measured depth")
+    # analyze
+    p.add_argument("--folder")
+    p.add_argument("--v-per-mpa", type=float, default=None)
+    p.add_argument("--start-margin-us", type=float, default=3.0)
+    p.add_argument("--end-margin-us", type=float, default=3.0)
+    p.add_argument("-v", "--verbose", action="store_true")
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    if args.step == "analyze":
+        return step_analyze(args)
+    if args.step == "align":
+        return step_align(args)
+
+    out = StepDir(Path(args.out), args.step + ("_fake" if args.fake else ""))
+    out.args = args
+    out.json("args.json", vars(args))
+    world = FakeWorld(args) if args.fake else None
+    soniq = SoniqClient(world.soniq) if args.fake else SoniqClient(dll_path=args.dll, host=args.host)
+    try:
+        with soniq:
+            if args.step in ("info", "config", "move"):
+                {"info": step_info, "config": step_config, "move": step_move}[args.step](soniq, args, out)
+                if args.step != "info":
+                    out.json("info.json", soniq.info())
+                return
+            soniq.call("SetXdcrFreqMHz", args.frequency_khz / 1000.0)
+            v_per_mpa = soniq.call("GetHydrophoneVperMPa")
+            if not v_per_mpa or not np.isfinite(v_per_mpa):
+                raise SoniqError("SONIQ reports no hydrophone sensitivity at this frequency")
+            info = soniq.info()
+            info["v_per_mpa"] = v_per_mpa
+            tx = FakeTransmitter(args, world) if args.fake else Transmitter(args)
+            with tx:
+                info["transmitter"] = tx.info
+                out.json("info.json", info)
+                logger.info("hydrophone %.5g V/MPa at %.3f MHz; transmitter %s", v_per_mpa,
+                            args.frequency_khz / 1000, tx.info)
+                step = {"arm": step_arm, "depth": step_depth, "shot": step_shot, "foci": step_foci,
+                        "line": step_line}[args.step]
+                try:
+                    step(soniq, tx, args, out, v_per_mpa)
+                finally:
+                    tx.stop()
+    finally:
+        out.save()
+
+
+if __name__ == "__main__":
+    main()
