@@ -58,7 +58,23 @@ def test_clean_window_removes_offset_and_pickup():
     assert res.whole_record_pnp_mpa == pytest.approx(0.52, rel=0.01)
     assert res.data_path_ratio == pytest.approx(1.0, abs=1e-9)
     assert any("baseline" in f for f in res.flags)
+    # Body intensity from mean-square pressure: a 0.5 MPa sine gives 0.125 MPa^2.
     assert res.isppa_w_cm2 == pytest.approx((0.5e6) ** 2 / (2 * 1.48e6) / 1e4, rel=0.03)
+    assert res.prms_mpa == pytest.approx(0.5 / np.sqrt(2), rel=0.02)
+    # Linear 4 us ramps keep 1/3 of their energy: shortfall 2 * (4 - 4/3) us.
+    assert res.ringup_shortfall_us == pytest.approx(2 * (4 - 4 / 3), abs=0.6)
+    assert res.noise_inband_kpa_rms > 10  # the 2 MHz pickup before the arrival
+
+
+def test_rms_follows_distortion_where_pnp_does_not():
+    wf, timing = _burst_wf(pnp=0.5, offset_v=0.0, pickup_v=0.0)
+    t = wf.time_from_trigger_us() - 114.3
+    # Add a 2nd harmonic: peaks become unequal, the mean square rises.
+    wf.volts = wf.volts + 0.15 * 0.025 * np.sin(2 * np.pi * 0.8 * (t - 22.0) + np.pi / 2) * (wf.volts != 0)
+    res, _ = analyze_shot(wf, timing, transmit_delay_us=114.3, frequency_kHz=400, v_per_mpa=0.05)
+    expected_ms = 0.5 ** 2 / 2 + (0.15 * 0.5) ** 2 / 2
+    assert res.prms_mpa ** 2 == pytest.approx(expected_ms, rel=0.03)
+    assert res.ppp_mpa != pytest.approx(res.pnp_mpa, rel=0.05)
 
 
 def test_clipping_and_short_window_are_flagged():

@@ -10,7 +10,14 @@ turns its raw volts into pressure and reports:
   (:func:`openlifu_verification.pnp.clean_pnp_window_us`): after
   transmission has stopped on every element and before the arrival ends,
   so free of transmit pickup;
-* pulse-average intensity from peak pressure, PNP^2 / (2 rho c);
+* pulse-average intensity of the pulse body as the mean of p^2 over whole
+  cycles in the clean window, divided by rho c, after a zero-phase band-pass
+  filter (0.2-2.0 MHz) that removes switching noise outside the band;
+* the effective pulse length: the filtered p^2 integrated over the whole
+  arrival, less the in-band noise power measured between the start of
+  emission and the first arrival (pickup, no sound), divided by the body
+  intensity. Pulse length minus effective length is the ring-up/ring-down
+  shortfall, constant for any pulse long enough to reach steady state;
 * SONIQ's own whole-record values and the same values recomputed here from
   the transferred record, so a mismatch in the data path shows up;
 * flags: clipping, a large baseline, a clean window under 3 cycles.
@@ -31,6 +38,9 @@ MIN_BASELINE_SAMPLES = 16
 TAIL_GUARD_US = 30.0
 BASELINE_WARN_KPA = 20.0  # Rev D template, section G
 MIN_WINDOW_CYCLES = 3.0
+BAND_MHZ = (0.2, 2.0)  # 400 kHz fundamental to the 5th harmonic
+ARRIVAL_PAD_US = 5.0  # before the first arrival and after the last ring-down
+RINGDOWN_US = 20.0
 CLIP_FRACTION = 0.98
 
 
@@ -47,7 +57,12 @@ class ShotTiming:
 class ShotResult:
     pnp_mpa: float = float("nan")
     ppp_mpa: float = float("nan")
-    isppa_w_cm2: float = float("nan")
+    isppa_w_cm2: float = float("nan")  # body mean-square pressure / rho c
+    prms_mpa: float = float("nan")
+    isppa_from_pnp_w_cm2: float = float("nan")  # PNP^2 / 2 rho c, for comparison
+    noise_inband_kpa_rms: float = float("nan")
+    effective_pulse_us: float = float("nan")
+    ringup_shortfall_us: float = float("nan")
     n_neg_peaks: int = 0
     window_us: Optional[tuple] = None
     window_cycles: float = 0.0
@@ -72,6 +87,15 @@ def _as_float(v) -> float:
         return float(v)
     except (TypeError, ValueError):
         return float("nan")
+
+
+def bandpass(p: np.ndarray, dt_us: float, band_mhz=BAND_MHZ) -> np.ndarray:
+    """Zero-phase 4th-order Butterworth band-pass; the top edge is held below Nyquist."""
+    from scipy.signal import butter, sosfiltfilt
+    nyq = 0.5 / dt_us  # MHz
+    lo, hi = band_mhz[0], min(band_mhz[1], 0.9 * nyq)
+    sos = butter(4, [lo, hi], btype="bandpass", fs=2 * nyq, output="sos")
+    return sosfiltfilt(sos, p)
 
 
 def emission_time_us(wf: Waveform, transmit_delay_us: float) -> np.ndarray:
@@ -120,7 +144,8 @@ def analyze_shot(wf: Waveform, timing: ShotTiming, *, transmit_delay_us: float,
         r.flags.append(f"baseline {r.baseline_kpa:.1f} kPa exceeds {BASELINE_WARN_KPA:g} kPa")
 
     p_mpa = (v - r.baseline_v) / v_per_mpa
-    arrays = {"t_us": t, "p_mpa": p_mpa}
+    pf = bandpass(p_mpa, wf.dt_us)
+    arrays = {"t_us": t, "p_mpa": p_mpa, "p_filt_mpa": pf}
 
     try:
         lo, hi = clean_pnp_window_us(
@@ -145,7 +170,32 @@ def analyze_shot(wf: Waveform, timing: ShotTiming, *, transmit_delay_us: float,
         r.flags.append(str(e))
         return r, arrays
     r.pnp_mpa, r.ppp_mpa, r.n_neg_peaks = neg["median"], pos["median"], neg["n_peaks"]
-    r.isppa_w_cm2 = (r.pnp_mpa * 1e6) ** 2 / (2 * rho_c) / 1e4
+    r.isppa_from_pnp_w_cm2 = (r.pnp_mpa * 1e6) ** 2 / (2 * rho_c) / 1e4
+
+    # Body intensity: mean of p^2 over a whole number of cycles in the clean window.
+    period = 1000.0 / frequency_kHz
+    n_cyc = int(np.floor((hi - lo) / period))
+    if n_cyc >= 1:
+        body = (t >= lo) & (t < lo + n_cyc * period)
+        ms_body = float(np.mean(pf[body] ** 2))  # MPa^2
+        r.prms_mpa = float(np.sqrt(ms_body))
+        r.isppa_w_cm2 = ms_body * 1e12 / rho_c / 1e4
+        # Effective pulse length from the whole arrival, less the in-band pickup power.
+        noise = (t > 1.0) & (t < timing.first_arrival_us - 1.0)
+        a0 = timing.first_arrival_us - ARRIVAL_PAD_US
+        a1 = timing.last_arrival_us + timing.duration_us + RINGDOWN_US
+        if noise.sum() >= MIN_BASELINE_SAMPLES and t[0] <= a0 and t[-1] >= a1:
+            ms_noise = float(np.mean(pf[noise] ** 2))
+            r.noise_inband_kpa_rms = float(np.sqrt(ms_noise) * 1e3)
+            arr = (t >= a0) & (t <= a1)
+            # Pickup is present only while some element is still transmitting.
+            emitting = arr & (t <= timing.duration_us + timing.max_delay_us)
+            energy = float((np.sum(pf[arr] ** 2) - ms_noise * emitting.sum()) * wf.dt_us)  # MPa^2 us
+            r.effective_pulse_us = energy / ms_body
+            r.ringup_shortfall_us = timing.duration_us - r.effective_pulse_us
+        else:
+            r.flags.append("effective pulse length not computed: record does not cover "
+                           "emission start to the end of the ring-down")
     arrays["neg_peaks"] = (neg["peak_t_us"], -neg["peak_values"])
     arrays["pos_peaks"] = (pos["peak_t_us"], pos["peak_values"])
     return r, arrays

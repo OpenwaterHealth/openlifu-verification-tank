@@ -245,6 +245,22 @@ peaks.
 Expect `soniq_pnp_mpa` to differ from `pnp_mpa`. That difference is what
 the cleaning removes.
 
+Intensity (decided 7 Dec, VER-14 Q14-5) comes from the mean-square
+pressure, not from PNP. The script band-passes each record (0.2 to
+2.0 MHz) and averages p² over whole cycles in the clean window, which is
+the steady pulse body with no pickup. `isppa_w_cm2` is that value;
+`isppa_from_pnp_w_cm2` is the old PNP²/2ρc for comparison. They should
+agree within a few percent. Expect the mean-square value to be a little
+higher, because PPP is above PNP. Also check:
+- `noise_inband_kpa_rms`: the in-band switching pickup between the start
+  of emission and the first arrival. It is subtracted only when the
+  script integrates the whole arrival.
+- `effective_pulse_us` and `ringup_shortfall_us`: the whole arrival's
+  energy divided by the body intensity, and the pulse length minus that.
+  The shortfall should be a few microseconds and the same at every
+  repeat. It needs a record that runs from before emission to about
+  20 µs past the end of the arrival.
+
 ### Step 7: `foci`: can we fire the 16 foci one pulse each?
 
 Output: 16 foci at 10 V, 50 µs.
