@@ -100,6 +100,8 @@ _SIGNATURES: dict[str, tuple] = {
     "GetScopeBWLimited": (_B, [_I]),
     "SetScopeInverted": (None, [_I, _B]),
     "GetScopeInverted": (_B, [_I]),
+    "SetScopeProbe": (None, [_I, _D]),
+    "GetScopeProbe": (_D, [_I]),
     "SetScopeTimebase": (None, [_D]),
     "GetScopeTimebase": (_D, []),
     "SetScopeDelay": (None, [_D]),
@@ -297,6 +299,8 @@ class SoniqClient:
         self.offset_to_first_div_us = 0.0
         self._saved_scope: Optional[str] = None
         self._saved_trigger_mode: Optional[str] = None
+        #: scope channel the trigger is wired to (set to not inverted, 1x), if any
+        self._trigger_channel: Optional[int] = None
         #: samples of the last record taken; a new record identical to it is stale
         self.last_volts: Optional[np.ndarray] = None
 
@@ -352,8 +356,8 @@ class SoniqClient:
             self._saved_scope = path
         else:
             logger.warning("SaveScopeSettings(%s) failed; only the trigger mode will be restored", path)
-        logger.info("SONIQ scope settings saved (trigger mode %s); restored on disconnect",
-                    self._saved_trigger_mode)
+        logger.info("SONIQ scope settings saved to %s (trigger mode %s); restored on disconnect",
+                    self._saved_scope, self._saved_trigger_mode)
 
     def _restore_scope_state(self) -> None:
         try:
@@ -361,6 +365,9 @@ class SoniqClient:
                 logger.warning("LoadScopeSettings(%s) failed", self._saved_scope)
             if self._saved_trigger_mode:
                 self.call("SetScopeTriggerMode", self._saved_trigger_mode)
+            if self._trigger_channel is not None:  # a correction, not a preference: keep it
+                self.call("SetScopeInverted", self._trigger_channel, False)
+                self.call("SetScopeProbe", self._trigger_channel, 1.0)
             logger.info("SONIQ scope settings restored (trigger mode %s)", self.call("GetScopeTriggerMode"))
         except Exception as e:  # noqa: BLE001 - still close the connection
             logger.warning("could not restore SONIQ scope settings: %s", e)
@@ -413,6 +420,7 @@ class SoniqClient:
             "volts_per_div": c("GetScopeSensitivity", channel),
             "offset_v": c("GetScopeOffset", channel),
             "inverted": bool(c("GetScopeInverted", channel)),
+            "probe": c("GetScopeProbe", channel),
             "bw_limited": bool(c("GetScopeBWLimited", channel)),
             "timebase_us": c("GetScopeTimebase"),
             "delay_us": c("GetScopeDelay"),
@@ -447,6 +455,7 @@ class SoniqClient:
         c("SetScopeSensitivity", ch, cfg.volts_per_div)
         c("SetScopeOffset", ch, 0.0)
         c("SetScopeInverted", ch, cfg.inverted)
+        c("SetScopeProbe", ch, 1.0)  # the hydrophone preamp drives the BNC directly
         c("SetScopeBWLimited", ch, cfg.bw_limited)
         c("SetScopeTimebase", cfg.timebase_us)
         c("SetScopeDelay", cfg.delay_us)
@@ -463,18 +472,33 @@ class SoniqClient:
         c("SetScopeMedianWF", cfg.median)
         c("SetScopeUseCorrelation", cfg.correlation)
         c("SetWaveformAutoscale", False)
+        # A trigger on a scope channel: SONIQ has defaulted channel B to inverted
+        # and a 10x probe (bench, 8 Dec). Inverted, a rising-edge trigger fires on
+        # the console pulse's falling edge; 10x, the level is a tenth of what it says.
+        trig_src = str(c("GetScopeTriggerSource"))
+        trig_ch = int(trig_src[-1]) if trig_src.lower().startswith("channel") else None
+        if trig_ch is not None and trig_ch != ch:
+            c("SetScopeInverted", trig_ch, False)
+            c("SetScopeProbe", trig_ch, 1.0)
+            self._trigger_channel = trig_ch
         rb = self.read_scope(ch)
+        if trig_ch is not None and trig_ch != ch:
+            rb["trigger_channel_inverted"] = bool(c("GetScopeInverted", trig_ch))
+            rb["trigger_channel_probe"] = c("GetScopeProbe", trig_ch)
         rb["hydrophone_inverted"] = bool(c("GetHydrophoneInverted"))
         rb["distance_tracking"] = bool(c("GetDistanceTrackingEnabled"))
         rb["xdcr_freq_MHz"] = c("GetXdcrFreqMHz")
         rb["hydrophone_V_per_MPa"] = c("GetHydrophoneVperMPa")
         want = {
             "coupling": cfg.coupling, "inverted": cfg.inverted, "bw_limited": cfg.bw_limited,
+            "probe": 1.0,
             "trigger_mode": cfg.trigger_mode,
             "hydrophone_inverted": False, "distance_tracking": False,
         }
         if cfg.trigger_source is not None:
             want["trigger_source"] = cfg.trigger_source
+        if "trigger_channel_inverted" in rb:
+            want.update(trigger_channel_inverted=False, trigger_channel_probe=1.0)
         mism = [f"{k}: wanted {v!r}, SONIQ has {rb[k]!r}" for k, v in want.items()
                 if str(rb[k]).lower() != str(v).lower()]
         for k, v, tol in (("timebase_us", cfg.timebase_us, 0.01), ("delay_us", cfg.delay_us, 0.01),
@@ -487,9 +511,12 @@ class SoniqClient:
             mism.append(f"trigger_source is {rb['trigger_source']}, the hydrophone channel: "
                         "trigger on External or the channel wired to the console trigger output")
         rb["mismatches"] = mism
-        logger.info("SONIQ trigger: source %s, mode %s, level %s V, %s slope%s", rb["trigger_source"],
+        logger.info("SONIQ trigger: source %s, mode %s, level %s V, %s slope%s%s", rb["trigger_source"],
                     rb["trigger_mode"], rb["trigger_level_v"], "rising" if rb["trigger_rising"] else "falling",
-                    "" if cfg.trigger_source else " (kept from SONIQ)")
+                    "" if cfg.trigger_source else " (kept from SONIQ)",
+                    f"; channel {trig_ch} set to not inverted, 1x probe (reads "
+                    f"{'inverted' if rb['trigger_channel_inverted'] else 'not inverted'}, "
+                    f"{rb['trigger_channel_probe']:g}x)" if "trigger_channel_inverted" in rb else "")
         return rb
 
     # -- motion -----------------------------------------------------
@@ -698,6 +725,8 @@ class FakeSoniq:
                           points=10000, src=1, avg=1, avg_on=False, median=False, corr=False,
                           tsrc="External", tmode="Normal", slope=True, level=1.0)
         self.hyd_inverted = True
+        #: per-channel settings; unset channels read as SONIQ's bad defaults (inverted, 10x)
+        self.chan: dict = {}
         #: digitizer resolution to imitate (None: no quantization)
         self.bits: Optional[int] = None
         self.dist_track = True
@@ -767,8 +796,14 @@ class FakeSoniq:
     def GetScopeCoupling(self, ch): return self.scope["coupling"]
     def SetScopeBWLimited(self, ch, v): self.scope["bw"] = bool(v)
     def GetScopeBWLimited(self, ch): return self.scope["bw"]
-    def SetScopeInverted(self, ch, v): self.scope["inverted"] = bool(v)
-    def GetScopeInverted(self, ch): return self.scope["inverted"]
+    def SetScopeInverted(self, ch, v):
+        self.chan.setdefault(ch, {})["inverted"] = bool(v)
+        if ch == self.scope["src"]:
+            self.scope["inverted"] = bool(v)
+    def GetScopeInverted(self, ch):
+        return self.scope["inverted"] if ch == self.scope["src"] else self.chan.get(ch, {}).get("inverted", True)
+    def SetScopeProbe(self, ch, v): self.chan.setdefault(ch, {})["probe"] = float(v)
+    def GetScopeProbe(self, ch): return self.chan.get(ch, {}).get("probe", 10.0)
     def SetScopeTimebase(self, v): self.scope["tb"] = v
     def GetScopeTimebase(self): return self.scope["tb"]
     def SetScopeDelay(self, v): self.scope["delay"] = v
@@ -796,14 +831,15 @@ class FakeSoniq:
     def GetScopeTriggerLevel(self): return self.scope["level"]
     def SaveScopeSettings(self, p):
         self._scope_files = getattr(self, "_scope_files", {})
-        self._scope_files[p] = dict(self.scope)
+        self._scope_files[p] = (dict(self.scope), {k: dict(v) for k, v in self.chan.items()})
         return True
 
     def LoadScopeSettings(self, p):
         saved = getattr(self, "_scope_files", {}).get(p)
         if saved is None:
             return False
-        self.scope = dict(saved)
+        self.scope = dict(saved[0])
+        self.chan = {k: dict(v) for k, v in saved[1].items()}
         return True
     # setup
     def SetXdcrFreqMHz(self, v): self.freq = v

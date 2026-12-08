@@ -247,6 +247,8 @@ class FakeWorld:
         self.soniq = FakeSoniq(self.signal, v_per_mpa=v_per_mpa)
         self.soniq.pos = {0: 0.3, 1: -0.2, 2: 31.6}  # hydrophone a little off the focus
         self.rng = np.random.default_rng(0)
+        #: amplitude (V) of the decaying offset left behind the transmit pickup
+        self.tail_v = 0.0
 
     def focus_timing_us(self, x, y, z, hydrophone_mm=None):
         focus = np.array([x, y, z])
@@ -277,6 +279,8 @@ class FakeWorld:
         v = p * self.v_per_mpa
         tx = (t >= 0) & (t <= D + md)
         v = v + tx * 0.004 * np.sin(2 * np.pi * 2.0 * t)  # transmit pickup
+        # slowly decaying offset the firing step leaves behind the pickup
+        v = v + self.tail_v * (t >= 0) * np.exp(-np.clip(t - D - md, 0, None) / 25.0)
         v = v + 0.003 + self.rng.normal(0, 2e-4, t.size)  # DC offset + noise
         return v
 
@@ -442,6 +446,7 @@ def step_arm(soniq, tx, args, out: StepDir, v_per_mpa):
 
 
 PICKUP_TOL_US = 0.7
+ZERO_WINDOW_US = 4.0  # quiet stretch after the skip used to level the trace (as verificationtank)
 
 
 def capture_fresh(soniq, tx, args, duration_us: float):
@@ -508,6 +513,18 @@ def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: floa
     aligned, lags = align_pulse_traces(traces, dt_s=(t[1] - t[0]) * 1e-6,
                                        max_shift_samples=int(0.5 / (t[1] - t[0])))
     mean = aligned.mean(axis=0)
+    # The plane-wave firing step leaves a slowly decaying offset under the trace
+    # after the pickup (verificationtank.calibrate_hydrophone_depth). Levelled
+    # against the pre-emission baseline, its first crest after the skip is taken
+    # as the onset (bench, 8 Dec, 14 bits: 14.01 us at 50 mm, skip 14.0). As the
+    # tank does: take the offset as the median of the quiet stretch just after
+    # the skip (up to ZERO_WINDOW_US, ending 2 us before the expected arrival),
+    # subtract it, and search after that stretch.
+    search = skip
+    base = (t >= skip) & (t < min(skip + ZERO_WINDOW_US, tof_guess - 2.0))
+    if base.sum() >= 8:
+        mean = mean - float(np.median(mean[base]))
+        search = float(t[base][-1])
     # A coarse digitizer (8 bits: 0.8 mV steps on 20 mV/div) leaves single-step
     # blips that pass the picker's 5 % threshold, and a baseline of exact zeros
     # whose noise estimate is zero, so the walk-back runs onto blips before the
@@ -519,12 +536,20 @@ def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: floa
     if np.isfinite(bits):
         lsb = 2 * wf.full_scale_v() / 2 ** bits
         pick[np.abs(pick) < 2 * lsb] = 0.0
-        peak = float(np.max(pick[t >= skip])) if np.any(t >= skip) else 0.0
+        peak = float(np.max(pick[t >= search])) if np.any(t >= search) else 0.0
         if peak > 0:
             frac = max(frac, min(0.5, 3 * lsb / peak))
-    res = find_first_arrival_us(t, pick, frequency_kHz=args.frequency_khz, skip_us=skip,
+    res = find_first_arrival_us(t, pick, frequency_kHz=args.frequency_khz, skip_us=search,
                                 min_prominence_frac=frac)
-    return res, t, (mean, pick), skip, float(np.ptp(lags) * 1e9)
+    # An onset at the very start of the search is the window edge cutting into
+    # something already ringing, not an arrival.
+    edge = 0.25 * 1000.0 / args.frequency_khz
+    if res is not None and res.arrival_us - search < edge:
+        logger.error("depth %.1f mm: the only onset found is at the start of the search (%.2f us, "
+                     "search from %.2f us): leftover pickup, not an arrival", z_label, res.arrival_us,
+                     search)
+        res = None
+    return res, t, (mean, pick), search, float(np.ptp(lags) * 1e9)
 
 
 _RES_WARNED = False

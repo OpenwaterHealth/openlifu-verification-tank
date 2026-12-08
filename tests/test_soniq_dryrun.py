@@ -329,3 +329,46 @@ def test_capture_clears_the_previous_record():
         with pytest.raises(SoniqError, match="unusable record"):
             capture_shot(s, lambda: None, arm_delay_s=0.02, refire_after_s=0.05, max_fires=2,
                          timeout_s=2.0)
+
+
+def _run_depth_with_tail(mod, tmp_path, monkeypatch, tail_v):
+    orig = mod.FakeWorld.__init__
+
+    def init(self, args, v_per_mpa=0.05):
+        orig(self, args, v_per_mpa)
+        self.tail_v = tail_v
+
+    monkeypatch.setattr(mod.FakeWorld, "__init__", init)
+    mod.main(["depth", "--fake", "--out", str(tmp_path), "--arm-delay-s", "0.06", "--repeats", "4",
+              "--depths", "50"])
+    (folder,) = [p for p in tmp_path.iterdir() if p.name.endswith("_fake")]
+    lines = (folder / "results.csv").read_text().splitlines()
+    return [dict(zip(lines[0].split(","), r.split(","))) for r in lines[1:]]
+
+
+def test_depth_pick_levels_the_offset_left_by_the_pickup(tmp_path, monkeypatch):
+    """Bench, 8 Dec (14 bits, better trigger): at 50 mm the pick landed at
+    14.01 us, right at the skip, on the decaying offset the plane-wave firing
+    step leaves behind the pickup; verificationtank found 33.7 us. Levelled
+    on the quiet stretch after the skip, as the tank does, the pick is right."""
+    monkeypatch.setenv("MPLBACKEND", "Agg")
+    mod = _load_script()
+    rows = _run_depth_with_tail(mod, tmp_path, monkeypatch, tail_v=0.004)
+    assert len(rows) == 1
+    assert abs(float(rows[0]["offset_mm"])) < 0.4
+
+
+def test_trigger_channel_set_not_inverted_1x_and_kept_after_restore():
+    """Bench, 8 Dec: SONIQ had channel B (the trigger) inverted and on a 10x
+    probe. configure sets it right and the restore on disconnect keeps it."""
+    from openlifu_verification.soniq_client import ScopeConfig
+    fake = FakeSoniq(_noise)
+    fake.scope.update(tsrc="Channel2")
+    fake.chan[2] = {"inverted": True, "probe": 10.0}  # as SONIQ had it, so the restore loads it back
+    with SoniqClient(fake) as s:
+        rb = s.configure(ScopeConfig(channel=1), freq_MHz=0.4, prf_Hz=50)
+        assert rb["trigger_channel_inverted"] is False
+        assert rb["trigger_channel_probe"] == 1.0
+        assert rb["probe"] == 1.0
+        assert not any("trigger_channel" in m or "probe" in m for m in rb["mismatches"])
+    assert fake.chan[2] == {"inverted": False, "probe": 1.0}

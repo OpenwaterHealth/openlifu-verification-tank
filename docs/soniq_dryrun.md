@@ -119,6 +119,14 @@ shot step logs `scope resolution seen in the record: … bits` and warns
 once if it is about 8. At 8 bits on 20 mV/div the step size is 0.8 mV,
 and a plane-wave arrival is only about 5 mV.
 
+**Trigger channel.** SONIQ has set channel B (the trigger) to inverted
+and to a 10x probe. Inverted, a rising-edge trigger fires on the console
+pulse's falling edge; at 10x, the trigger level is a tenth of what SONIQ
+shows. When the trigger source is a scope channel, each step sets that
+channel to not inverted and 1x. It also sets the hydrophone channel to 1x.
+It keeps those two settings when it puts SONIQ's other settings back. The
+`SONIQ trigger:` log line shows what SONIQ reads back.
+
 **Trigger mode between runs.** Each step sets SONIQ's trigger mode to
 Normal while it runs. When it connects, it saves SONIQ's scope settings,
 and before it disconnects it loads them back (log lines
@@ -283,6 +291,14 @@ for n + ½ cycles, because the SDK rounds the cycle count down and
 
 The plane-wave shots run at 5 mV/div (`--depth-vdiv`): the arrival is a
 few mV. The transmit pickup may clip at that range, which does no harm.
+Firing every element at once leaves a slowly decaying offset under the
+trace after the transmit pickup. As in `verificationtank`'s depth
+calibration, the step takes the median of the quiet stretch just after
+the skip as that offset (up to 4 µs, ending 2 µs before the expected
+arrival), subtracts it, and searches after that stretch. An onset within
+a quarter period of the start of the search is refused as leftover
+pickup. On 8 Dec, without this, 50 mm read 14.01 µs (20.8 mm), against
+33.74 µs from `arrival_time_demo.py`.
 In the pick, anything within 2 digitizer steps of zero is ignored, so a
 coarse record's single-step blips are not taken as the onset.
 
