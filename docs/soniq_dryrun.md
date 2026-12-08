@@ -21,7 +21,7 @@ time and stop at the first one that fails.
 | AIMS III PC | SONIQ **5.3 or later** (Help / About). The scripting DLL ships with it: `SoniqClient64.dll`, usually in the SONIQ program folder (on the AIMS PC, `C:\Program Files (x86)\Soniq`, which the script searches first). If the script can't find it, pass `--dll "<full path>"`. |
 | Hydrophone | HNR-500, with its Onda calibration `.txt` loaded in SONIQ: Setup / Measurement Setup → Hydrophone → **Load Text…**. |
 | Array and console | A Valdara console and array, connected by USB to **the same PC**. |
-| Trigger cable | Console trigger output → the SONIQ scope trigger input. The script assumes SONIQ's **External** trigger. If you use channel B instead, add `--trigger-source Channel2`. |
+| Trigger cable | Console trigger output → the input SONIQ triggers on: External, or a spare channel such as channel B. The script keeps SONIQ's own trigger source, level and slope, so set them once in SONIQ. To override, add `--trigger-source Channel2` (or `External`) and `--trigger-level-v`. |
 | Python | 64-bit Python 3.12. |
 | Not needed | The PicoSDK. SONIQ owns the scope and the script never opens it. |
 
@@ -154,7 +154,7 @@ It sets:
 - DC 1M coupling
 - Inverted off (scope and hydrophone)
 - bandwidth limit off
-- External trigger, Normal mode
+- trigger mode Normal; trigger source, level and slope as you set them in SONIQ (logged as `SONIQ trigger: …`)
 - distance tracking off
 - averaging off
 - frequency 0.4 MHz, PRF 50 Hz
@@ -198,12 +198,12 @@ with an empty record. The script logs `SONIQ returned an empty record`,
 re-arms and fires again. After 3 misses it gives up on that delay and
 says which of two cases it was:
 - **Returned before any pulse was fired:** SONIQ isn't waiting for a
-  trigger. Check that the trigger mode is Normal and the source is
-  External.
+  trigger. Check that the trigger mode is Normal and the source is the
+  input wired to the console trigger output.
 - **Pulses were fired but SONIQ saw no trigger:** check the cable from
-  the console trigger output to SONIQ's external trigger input, then the
-  trigger level and slope. To check the trigger by hand, stop the script
-  (SONIQ allows one client at a time), set SONIQ to External / Normal,
+  the console trigger output to the input SONIQ triggers on, then the
+  trigger source (the `SONIQ trigger:` log line), level and slope. To check the trigger by hand, stop the script
+  (SONIQ allows one client at a time), set SONIQ's trigger to that input in Normal mode,
   start an acquisition in the waveform window, and fire a pulse from the
   verification-tank GUI. SONIQ should capture it.
 

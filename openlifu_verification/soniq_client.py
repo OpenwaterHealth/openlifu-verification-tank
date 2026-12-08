@@ -248,10 +248,11 @@ class ScopeConfig:
     timebase_us: float = 20.0
     delay_us: float = 0.0
     points: int = 10000
-    trigger_source: str = "External"
+    #: None keeps what SONIQ already has (the bench may trigger on External or a channel)
+    trigger_source: Optional[str] = None
     trigger_mode: str = "Normal"
-    trigger_rising: bool = True
-    trigger_level_v: float = 1.0
+    trigger_rising: Optional[bool] = None
+    trigger_level_v: Optional[float] = None
     averaging: int = 1
     median: bool = False
     correlation: bool = False
@@ -399,10 +400,13 @@ class SoniqClient:
         c("SetScopeTimebase", cfg.timebase_us)
         c("SetScopeDelay", cfg.delay_us)
         c("SetScopePoints", cfg.points)
-        c("SetScopeTriggerSource", cfg.trigger_source)
+        if cfg.trigger_source is not None:
+            c("SetScopeTriggerSource", cfg.trigger_source)
         c("SetScopeTriggerMode", cfg.trigger_mode)
-        c("SetScopeTriggerSlope", cfg.trigger_rising)
-        c("SetScopeTriggerLevel", cfg.trigger_level_v)
+        if cfg.trigger_rising is not None:
+            c("SetScopeTriggerSlope", cfg.trigger_rising)
+        if cfg.trigger_level_v is not None:
+            c("SetScopeTriggerLevel", cfg.trigger_level_v)
         c("SetScopeWFAverage", cfg.averaging > 1)
         c("SetScopeWFAveraging", max(1, cfg.averaging))
         c("SetScopeMedianWF", cfg.median)
@@ -415,9 +419,11 @@ class SoniqClient:
         rb["hydrophone_V_per_MPa"] = c("GetHydrophoneVperMPa")
         want = {
             "coupling": cfg.coupling, "inverted": cfg.inverted, "bw_limited": cfg.bw_limited,
-            "trigger_source": cfg.trigger_source, "trigger_mode": cfg.trigger_mode,
+            "trigger_mode": cfg.trigger_mode,
             "hydrophone_inverted": False, "distance_tracking": False,
         }
+        if cfg.trigger_source is not None:
+            want["trigger_source"] = cfg.trigger_source
         mism = [f"{k}: wanted {v!r}, SONIQ has {rb[k]!r}" for k, v in want.items()
                 if str(rb[k]).lower() != str(v).lower()]
         for k, v, tol in (("timebase_us", cfg.timebase_us, 0.01), ("delay_us", cfg.delay_us, 0.01),
@@ -426,7 +432,13 @@ class SoniqClient:
                 mism.append(f"{k}: wanted {v!r}, SONIQ has {rb[k]!r} (scope may round)")
         if rb["points"] != cfg.points:
             mism.append(f"points: wanted {cfg.points}, SONIQ has {rb['points']}")
+        if str(rb["trigger_source"]).lower() == f"channel{ch}":
+            mism.append(f"trigger_source is {rb['trigger_source']}, the hydrophone channel: "
+                        "trigger on External or the channel wired to the console trigger output")
         rb["mismatches"] = mism
+        logger.info("SONIQ trigger: source %s, mode %s, level %s V, %s slope%s", rb["trigger_source"],
+                    rb["trigger_mode"], rb["trigger_level_v"], "rising" if rb["trigger_rising"] else "falling",
+                    "" if cfg.trigger_source else " (kept from SONIQ)")
         return rb
 
     # -- motion -----------------------------------------------------
@@ -556,10 +568,11 @@ def capture_shot(soniq: SoniqClient, fire: Callable[[], None], *, arm_delay_s: f
         logger.warning("SONIQ returned an empty record (no trigger): %s", empty)
         if len(fire_times) >= max_fires or len(empties) >= max_fires:
             hint = ("SONIQ returned before any pulse was fired, so it is not waiting for a trigger: "
-                    "check trigger mode Normal and source External in SONIQ"
+                    "check trigger mode Normal and the trigger source in SONIQ"
                     if all(e["fires_this_arm"] == 0 for e in empties) else
                     "pulses were fired but SONIQ saw no trigger: check the console trigger-out "
-                    "cable to SONIQ's external trigger input, trigger level and slope")
+                    "cable to the input SONIQ triggers on (External or a channel), and the "
+                    "trigger source, level and slope; --trigger-source picks the input")
             raise SoniqError(f"SONIQ returned {len(empties)} empty record(s) after "
                              f"{len(fire_times)} fire(s); {hint}. Details: {empties}")
     fires = len(fire_times)

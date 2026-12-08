@@ -654,8 +654,10 @@ def build_parser():
     p.add_argument("--channel", type=int, default=1)
     p.add_argument("--coupling", default="DC 1M")
     p.add_argument("--vdiv", type=float, default=0.02, help="V/div on the hydrophone channel")
-    p.add_argument("--trigger-source", default="External")
-    p.add_argument("--trigger-level-v", type=float, default=1.0)
+    p.add_argument("--trigger-source", default=None,
+                   help="SONIQ trigger input: External, Channel2, ... (default: keep SONIQ's setting)")
+    p.add_argument("--trigger-level-v", type=float, default=None,
+                   help="trigger level in volts (default: keep SONIQ's setting)")
     # transmit
     p.add_argument("--voltage", type=float, default=10.0)
     p.add_argument("--duration-us", type=float, default=50.0)
