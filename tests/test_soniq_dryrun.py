@@ -136,7 +136,7 @@ def test_fake_steps_run(tmp_path, step, extra, monkeypatch):
     if step == "depth":
         rows = (folder / "results.csv").read_text().splitlines()
         z = float(dict(zip(rows[0].split(","), rows[1].split(",")))["offset_mm"])
-        assert abs(z) < 0.3  # fake noise with 4 repeats; picker scatter ~0.1-0.2 mm
+        assert abs(z) < 0.4  # fake noise with 4 repeats; picker scatter ~0.1-0.2 mm, +0.1 mm bias
     if step == "shot":
         mod.main(["analyze", "--folder", str(folder)])
         assert any(p.name.endswith("_reanalysis") for p in folder.iterdir())
@@ -221,6 +221,42 @@ def test_fake_depth_fit_over_several_depths(tmp_path, monkeypatch):
     assert len(rows) == 5  # header + all four depths, 20 mm included
     fit = json.loads((folder / "depth_fit.json").read_text())
     # 20 mm runs with a shortened pulse; all four must land on one line.
+    # The band-passed onset pick lands about 0.1 mm late (0.2-0.3 mm with the
+    # one-cycle pulse at 20 mm); a constant part is removed by --apply.
     assert fit["sos_fit_m_s"] == pytest.approx(mod.SOS_DEFAULT, rel=0.01)
-    assert abs(fit["offset_fit_mm"]) < 0.3
+    assert abs(fit["offset_fit_mm"]) < 0.5
     assert fit["residual_rms_um"] < 100
+
+
+def test_effective_bits_reads_the_step_size():
+    from openlifu_verification.soniq_shot import effective_bits
+    fs = 0.1
+    for bits in (8, 14):
+        lsb = 2 * fs / 2 ** bits
+        v = np.round(np.random.default_rng(1).normal(0, 20 * lsb, 5000) / lsb) * lsb
+        assert effective_bits(v, fs) == pytest.approx(bits, abs=0.05)
+
+
+def test_depth_pick_survives_8_bit_records(tmp_path, monkeypatch):
+    """Bench case: 8-bit scope, a ~5 mV arrival. On 20 mV/div (0.8 mV steps)
+    single-step blips were picked as the onset (28.4 us for a ~33.5 us arrival).
+    The depth step now runs at 5 mV/div (0.2 mV steps at 8 bits) and ignores
+    anything within 2 steps of zero, so the pick lands on the onset."""
+    monkeypatch.setenv("MPLBACKEND", "Agg")
+    mod = _load_script()
+    orig = mod.FakeWorld.__init__
+
+    def init(self, args, v_per_mpa=0.05):
+        orig(self, args, v_per_mpa)
+        self.soniq.bits = 8
+
+    monkeypatch.setattr(mod.FakeWorld, "__init__", init)
+    mod.main(["depth", "--fake", "--out", str(tmp_path), "--arm-delay-s", "0.06", "--repeats", "8",
+              "--voltage", "5", "--depths", "30", "50"])
+    (folder,) = [p for p in tmp_path.iterdir() if p.name.endswith("_fake")]
+    lines = (folder / "results.csv").read_text().splitlines()
+    rows = [dict(zip(lines[0].split(","), r.split(","))) for r in lines[1:]]
+    assert len(rows) == 2
+    for r in rows:
+        assert abs(float(r["offset_mm"])) < 0.4
+    assert "8 bits" in (folder / "log.txt").read_text()

@@ -635,6 +635,8 @@ class FakeSoniq:
                           points=10000, src=1, avg=1, avg_on=False, median=False, corr=False,
                           tsrc="External", tmode="Normal", slope=True, level=1.0)
         self.hyd_inverted = True
+        #: digitizer resolution to imitate (None: no quantization)
+        self.bits: Optional[int] = None
         self.dist_track = True
         self.freq = 1.0
         self.prf = 0.0
@@ -662,7 +664,12 @@ class FakeSoniq:
         v = self.signal_fn(t, {"x": self.pos[0], "y": self.pos[1], "z": self.pos[2]})
         if s["inverted"]:
             v = -v
-        return np.clip(v, -5 * s["vdiv"], 5 * s["vdiv"])
+        fs = 5 * s["vdiv"]
+        v = np.clip(v, -fs, fs)
+        if self.bits:
+            lsb = 2 * fs / 2 ** self.bits
+            v = np.round(v / lsb) * lsb
+        return v
 
     # connection
     def OpenSoniqConnection(self, host): self.connected = True; return True

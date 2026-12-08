@@ -111,6 +111,14 @@ in this step. Press Enter in the PowerShell window to stop the output.
 If your x/y origin isn't on the array axis, pass `--x0` and `--y0` (SONIQ
 mm) to every later step.
 
+**Scope resolution.** In SONIQ's oscilloscope dialog, set the
+PicoScope resolution to **14 bits**. With channel B as the trigger, two
+channels are on, and 14 bits is the most the 5000 series allows then.
+SONIQ's API cannot set the resolution, so the script only reads it. Every
+shot step logs `scope resolution seen in the record: … bits` and warns
+once if it is about 8. At 8 bits on 20 mV/div the step size is 0.8 mV,
+and a plane-wave arrival is only about 5 mV.
+
 **Trigger mode between runs.** Each step sets SONIQ's trigger mode to
 Normal while it runs. When it connects, it saves SONIQ's scope settings,
 and before it disconnects it loads them back (log lines
@@ -269,6 +277,11 @@ picker took a pickup lobe as the onset, one period (2.5 µs, about 3.7 mm)
 early. So when the arrival comes less than 10 µs after the pulse would
 end, the step shortens the pulse to whole cycles (one cycle, 2.5 µs, at
 20 mm) and logs `pulse shortened`.
+
+The plane-wave shots run at 5 mV/div (`--depth-vdiv`): the arrival is a
+few mV. The transmit pickup may clip at that range, which does no harm.
+In the pick, anything within 2 digitizer steps of zero is ignored, so a
+coarse record's single-step blips are not taken as the onset.
 
 Checks the step logs:
 - each move's time (`moved z … in … s`);

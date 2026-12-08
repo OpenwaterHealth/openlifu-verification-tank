@@ -98,6 +98,20 @@ def bandpass(p: np.ndarray, dt_us: float, band_mhz=BAND_MHZ) -> np.ndarray:
     return sosfiltfilt(sos, p)
 
 
+def effective_bits(volts: np.ndarray, full_scale_v: float) -> float:
+    """Digitizer resolution seen in a raw record: log2(span / smallest step).
+
+    A PicoScope at 8 bits on 20 mV/div steps by 0.8 mV; at 14 bits by 0.012 mV.
+    Returns nan when the record has fewer than two distinct values.
+    """
+    u = np.unique(np.asarray(volts, dtype=float))
+    steps = np.diff(u)
+    steps = steps[steps > 1e-12]
+    if not steps.size or not full_scale_v:
+        return float("nan")
+    return float(np.log2(2.0 * full_scale_v / steps.min()))
+
+
 def emission_time_us(wf: Waveform, transmit_delay_us: float) -> np.ndarray:
     """Sample times relative to the start of emission."""
     return wf.time_from_trigger_us() - float(transmit_delay_us)

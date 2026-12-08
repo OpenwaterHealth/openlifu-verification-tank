@@ -61,7 +61,7 @@ from openlifu_verification.pulse_align import align_pulse_traces  # noqa: E402
 from openlifu_verification.soniq_client import (  # noqa: E402
     PARAM_PNP, PARAM_PPP, FakeSoniq, ScopeConfig, SoniqClient, SoniqError, Waveform, capture_shot)
 from openlifu_verification.soniq_shot import (  # noqa: E402
-    ShotTiming, analyze_shot, plot_shot)
+    ShotTiming, analyze_shot, plot_shot, effective_bits)
 
 logger = logging.getLogger("soniq_dryrun")
 
@@ -332,6 +332,8 @@ def _shoot(soniq, tx, out: StepDir, *, focus, label: str, repeats: int, v_per_mp
     for k in range(repeats):
         wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.arm_delay_s,
                                refire_after_s=args.refire_after_s, max_fires=args.max_fires)
+        if k == 0:
+            _check_resolution(wf)
         res, arrays = analyze_shot(wf, timing, transmit_delay_us=args.transmit_delay_us,
                                    frequency_kHz=args.frequency_khz, v_per_mpa=v_per_mpa)
         row = {"label": label, "repeat": k, "focus_x": focus[0], "focus_y": focus[1],
@@ -462,12 +464,46 @@ def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: floa
         t = wf.time_from_trigger_us() - args.transmit_delay_us
         traces.append(wf.volts - wf.volts[t < -0.5].mean())
         out.add_shot(wf, {"label": f"depth_{z_label:g}", "repeat": k, "capture": cap})
+    bits = _check_resolution(wf)
     traces = np.array(traces)
     aligned, lags = align_pulse_traces(traces, dt_s=(t[1] - t[0]) * 1e-6,
                                        max_shift_samples=int(0.5 / (t[1] - t[0])))
     mean = aligned.mean(axis=0)
-    res = find_first_arrival_us(t, mean, frequency_kHz=args.frequency_khz, skip_us=skip)
-    return res, t, mean, skip, float(np.ptp(lags) * 1e9)
+    # A coarse digitizer (8 bits: 0.8 mV steps on 20 mV/div) leaves single-step
+    # blips that pass the picker's 5 % threshold, and a baseline of exact zeros
+    # whose noise estimate is zero, so the walk-back runs onto blips before the
+    # onset. Zero everything within 2 steps of the baseline and require a crest
+    # of at least 3 steps. (A band-pass instead smears ringing ahead of the
+    # onset and moves the pick a period early.) No effect on a fine record.
+    pick = mean.copy()
+    frac = 0.05
+    if np.isfinite(bits):
+        lsb = 2 * wf.full_scale_v() / 2 ** bits
+        pick[np.abs(pick) < 2 * lsb] = 0.0
+        peak = float(np.max(pick[t >= skip])) if np.any(t >= skip) else 0.0
+        if peak > 0:
+            frac = max(frac, min(0.5, 3 * lsb / peak))
+    res = find_first_arrival_us(t, pick, frequency_kHz=args.frequency_khz, skip_us=skip,
+                                min_prominence_frac=frac)
+    return res, t, (mean, pick), skip, float(np.ptp(lags) * 1e9)
+
+
+_RES_WARNED = False
+
+
+def _check_resolution(wf) -> float:
+    """Log the digitizer resolution seen in a record; warn once per run at about 8 bits."""
+    global _RES_WARNED
+    bits = effective_bits(wf.volts, wf.full_scale_v())
+    logger.info("scope resolution seen in the record: %.1f bits (%.3g mV step on %.3g V full scale)",
+                bits, 2 * wf.full_scale_v() / 2 ** bits * 1e3 if np.isfinite(bits) else float("nan"),
+                wf.full_scale_v())
+    if np.isfinite(bits) and bits < 11 and not _RES_WARNED:
+        _RES_WARNED = True
+        logger.warning("CHECK: the scope is digitizing at about %.0f bits. Set 14 bits (or more) in "
+                       "SONIQ's oscilloscope dialog; the SONIQ API cannot set it. With channel B as the "
+                       "trigger, two channels are on, so 14 bits is the PicoScope 5000's maximum.", bits)
+    return bits
 
 
 def step_depth(soniq, tx, args, out: StepDir, v_per_mpa):
@@ -480,7 +516,9 @@ def step_depth(soniq, tx, args, out: StepDir, v_per_mpa):
     cannot be separated by arrival times alone.
     """
     dur = args.depth_duration_us
-    soniq.configure(scope_config_from_args(args), freq_MHz=args.frequency_khz / 1000.0, prf_Hz=50.0)
+    cfg = scope_config_from_args(args)
+    cfg.volts_per_div = args.depth_vdiv  # plane-wave arrivals are a few mV
+    soniq.configure(cfg, freq_MHz=args.frequency_khz / 1000.0, prf_Hz=50.0)
     c_soniq = soniq.call("GetVelocity")
     c = args.sos or c_soniq
     start = soniq.position()
@@ -502,6 +540,7 @@ def step_depth(soniq, tx, args, out: StepDir, v_per_mpa):
             z_soniq = soniq.position()["z"]
             # Shallow depths: shorten the pulse (whole cycles) so its pickup has rung
             # down 10 us before the arrival; otherwise a pickup lobe is taken as the onset.
+            # Only where needed: a one-cycle plane wave is too weak to pick reliably deeper.
             tof_guess = z_soniq * 1e-3 / c * 1e6
             d = dur
             if tof_guess - 10.0 < dur:
@@ -532,7 +571,10 @@ def step_depth(soniq, tx, args, out: StepDir, v_per_mpa):
             _plot_depth(t, mean, res, out.path / f"depth_{z_soniq:.1f}mm.png")
     finally:
         if args.depths:
+            t0 = time.perf_counter()
             soniq.move_abs(z=start["z"])
+            logger.info("depth: returned to the start, z %.3f mm (SONIQ reads %.3f) in %.2f s",
+                        start["z"], soniq.position()["z"], time.perf_counter() - t0)
     fit = None
     if len(rows) >= 2:
         zs = np.array([r["soniq_z_mm"] for r in rows])
@@ -578,12 +620,14 @@ def _plot_depth_fit(zs, ta, slope, icpt, fit, path):
     plt.close(fig)
 
 
-def _plot_depth(t, mean, res, path):
+def _plot_depth(t, traces, res, path):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    mean, filt = traces
     fig, ax = plt.subplots(figsize=(10, 4), constrained_layout=True)
-    ax.plot(t, mean * 1e3, lw=0.7)
+    ax.plot(t, mean * 1e3, lw=0.5, color="0.6", label="aligned mean")
+    ax.plot(t, filt * 1e3, lw=0.8, color="tab:blue", label="picked (within 2 steps of 0 zeroed)")
     ax.axvline(res.arrival_us, color="tab:red", label=f"arrival {res.arrival_us:.2f} us")
     ax.axvspan(t[0], res.skip_us, color="0.85", label="skipped (transmit)")
     ax.set_xlabel("time from emission (us)")
@@ -769,6 +813,8 @@ def build_parser():
     p.add_argument("--voltage", type=float, default=10.0)
     p.add_argument("--duration-us", type=float, default=50.0)
     p.add_argument("--depth-duration-us", type=float, default=8.0)
+    p.add_argument("--depth-vdiv", type=float, default=0.005,
+                   help="depth: V/div for the plane-wave shots (pickup may clip; the arrival must not)")
     p.add_argument("--depths", type=float, nargs="+", default=None,
                    help="depth: SONIQ z positions (mm) to visit; with 2 or more, fit offset and speed of sound")
     p.add_argument("--interval-ms", type=float, default=20.0)
