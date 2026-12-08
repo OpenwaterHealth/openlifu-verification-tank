@@ -556,9 +556,12 @@ def step_depth(soniq, tx, args, out: StepDir, v_per_mpa):
             tof_guess = z_soniq * 1e-3 / c * 1e6
             d = dur
             if tof_guess - 10.0 < dur:
-                d = max(period, np.floor((tof_guess - 10.0) / period) * period)
-                logger.info("depth %.1f mm: pulse shortened %.1f -> %.1f us to clear the pickup",
-                            z_soniq, dur, d)
+                n = max(1, int(np.floor((tof_guess - 10.0) / period)))
+                # The SDK floors duration x frequency to whole cycles, and 2.5 us x
+                # 400 kHz floors to 0 (repeat -1). Ask for n + 1/2 cycles: it sends n.
+                d = (n + 0.5) * period
+                logger.info("depth %.1f mm: pulse shortened %.1f us -> %d cycle(s) to clear the pickup",
+                            z_soniq, dur, n)
             if configured != d:
                 tx.configure(voltage=args.voltage, duration_us=d, focus=(0.0, 0.0, 1e6))
                 configured = d

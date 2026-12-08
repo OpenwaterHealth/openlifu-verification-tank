@@ -275,8 +275,11 @@ Shallow depths: the transmit pickup rings for a few µs after the pulse
 ends. At 20 mm an 8 µs pulse's pickup runs into the arrival, and the
 picker took a pickup lobe as the onset, one period (2.5 µs, about 3.7 mm)
 early. So when the arrival comes less than 10 µs after the pulse would
-end, the step shortens the pulse to whole cycles (one cycle, 2.5 µs, at
-20 mm) and logs `pulse shortened`.
+end, the step shortens the pulse to whole cycles (one cycle at 20 mm) and
+logs `pulse shortened`. Short pulses, under 32 cycles, are cycle-exact.
+The 8 µs steps apply only to long elastic-mode pulses. The script asks
+for n + ½ cycles, because the SDK rounds the cycle count down and
+2.5 µs × 400 kHz would otherwise round to zero.
 
 The plane-wave shots run at 5 mV/div (`--depth-vdiv`): the arrival is a
 few mV. The transmit pickup may clip at that range, which does no harm.
