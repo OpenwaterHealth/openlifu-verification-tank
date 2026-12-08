@@ -288,10 +288,19 @@ coarse record's single-step blips are not taken as the onset.
 
 Stale records: SONIQ can return from an acquisition without taking a new
 record and hand back the previous one. On 8 Dec a record taken with the
-50 mm settings came back in a 30 mm run, and read as 47.7 mm. Before each
-acquisition the script now clears SONIQ's waveform. It refuses a record
-whose point count doesn't match the current settings, and warns if every
-repeat is bit-for-bit identical.
+50 mm settings came back in a 30 mm run, and read as 47.7 mm. Two
+defences:
+- Before each acquisition the script clears SONIQ's waveform.
+- After it, the script checks that the transmit pickup starts at
+  emission, within 0.7 µs of 0 µs. The pickup is electrical, so it starts
+  at 0 µs at any depth; a record taken with other settings puts it
+  elsewhere. Such a record is retaken. After 3 in a row the step stops
+  and gives the shift: if it is the same every time,
+  `--transmit-delay-us` is off by that much.
+
+The point count can't be used as a check: SONIQ reports the count it was
+asked for (for example 1389), while the PicoScope takes what its sample
+rate allows (1250).
 
 Checks the step logs:
 - each move's time (`moved z … in … s`);

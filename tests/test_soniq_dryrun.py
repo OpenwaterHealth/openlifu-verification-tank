@@ -262,14 +262,24 @@ def test_depth_pick_survives_8_bit_records(tmp_path, monkeypatch):
     assert "8 bits" in (folder / "log.txt").read_text()
 
 
-def test_stale_record_from_other_settings_is_refused():
-    fake = FakeSoniq(lambda t, pos: np.ones_like(t) * 0.01)
-    with SoniqClient(fake) as s:
-        wf, _ = capture_shot(s, fake.fire, arm_delay_s=0.06)  # fresh record, 10000 points
-        fake.stale = True
-        s.call("SetScopePoints", 1563)
-        with pytest.raises(SoniqError, match="stale"):
-            capture_shot(s, fake.fire, arm_delay_s=0.06)
+def test_stale_record_is_caught_by_the_pickup_position(tmp_path, monkeypatch):
+    """A record taken with other scope settings puts the transmit pickup away
+    from 0 us in this run's time frame; capture_fresh retakes, then stops."""
+    monkeypatch.setenv("MPLBACKEND", "Agg")
+    mod = _load_script()
+    args = mod.build_parser().parse_args(["depth", "--fake", "--arm-delay-s", "0.06"])
+    world = mod.FakeWorld(args)
+    tx = mod.FakeTransmitter(args, world)
+    with SoniqClient(world.soniq) as s:
+        tx.configure(voltage=10, duration_us=8, focus=(0, 0, 1e6))
+        mod.set_record(s, start_em_us=-20, stop_em_us=80, transmit_delay_us=args.transmit_delay_us,
+                       freq_kHz=400)
+        wf, cap = mod.capture_fresh(s, tx, args, 8.0)
+        assert abs(cap["pickup_onset_us"]) < mod.PICKUP_TOL_US
+        world.soniq.stale = True
+        s.call("SetScopeDelay", s.call("GetScopeDelay") - 1.35)  # the settings move on
+        with pytest.raises(SoniqError, match="pickup starts at"):
+            mod.capture_fresh(s, tx, args, 8.0, tries=2)
 
 
 def test_capture_clears_the_previous_record():

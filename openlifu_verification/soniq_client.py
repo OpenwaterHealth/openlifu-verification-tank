@@ -598,10 +598,12 @@ def capture_shot(soniq: SoniqClient, fire: Callable[[], None], *, arm_delay_s: f
         except TimeoutError as e:
             raise SoniqError(f"no record after {len(fire_times)} fires") from e
         n = soniq.waveform_points()
-        if n > 0 and n != expected_points:
-            raise SoniqError(f"SONIQ returned a {n}-point record but the scope is set to {expected_points} "
-                             "points: it is a stale record from earlier settings, not this shot")
         if n > 0:
+            # GetScopePoints is the requested count; the PicoScope returns what its
+            # sample rate allows (bench: 1389 asked, 1250 taken), so a different n
+            # is not by itself a stale record. Callers check the time axis instead.
+            if n != expected_points:
+                logger.debug("record has %d points (requested %d)", n, expected_points)
             break
         # SONIQ's DigitizeWaveform can return with an empty record (its own
         # trigger wait ran out): treat it as a missed trigger and re-arm.

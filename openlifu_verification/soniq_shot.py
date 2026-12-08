@@ -112,6 +112,32 @@ def effective_bits(volts: np.ndarray, full_scale_v: float) -> float:
     return float(np.log2(2.0 * full_scale_v / steps.min()))
 
 
+def pickup_onset_us(t_us: np.ndarray, volts: np.ndarray, duration_us: float) -> float:
+    """Start of the transmit pickup in the emission frame; it should be at 0 us.
+
+    The pickup is electrical, so it starts with emission whatever the depth.
+    A record taken with other scope settings (a stale record) or a wrong
+    trigger-to-emission delay puts it elsewhere. Returns nan if the record
+    does not cover emission.
+    """
+    t_us, v = np.asarray(t_us, float), np.asarray(volts, float)
+    pre = t_us < -2.0
+    if pre.sum() < 8:
+        return float("nan")
+    v = v - v[pre].mean()
+    # Only the first microseconds of emission: no sound reaches the hydrophone
+    # that soon (7 us at 11 mm), so the largest thing here is the pickup.
+    win = (t_us >= -10.0) & (t_us <= min(5.0, duration_us))
+    if not win.any():
+        return float("nan")
+    peak = np.max(np.abs(v[win]))
+    if peak <= 4.0 * max(np.std(v[pre]), 1e-12):
+        return float("nan")  # no pickup visible (e.g. fully shielded): nothing to check
+    thr = 0.3 * peak
+    above = np.flatnonzero(win & (np.abs(v) > thr))
+    return float(t_us[above[0]]) if above.size else float("nan")
+
+
 def emission_time_us(wf: Waveform, transmit_delay_us: float) -> np.ndarray:
     """Sample times relative to the start of emission."""
     return wf.time_from_trigger_us() - float(transmit_delay_us)

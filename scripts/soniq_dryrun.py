@@ -61,7 +61,7 @@ from openlifu_verification.pulse_align import align_pulse_traces  # noqa: E402
 from openlifu_verification.soniq_client import (  # noqa: E402
     PARAM_PNP, PARAM_PPP, FakeSoniq, ScopeConfig, SoniqClient, SoniqError, Waveform, capture_shot)
 from openlifu_verification.soniq_shot import (  # noqa: E402
-    ShotTiming, analyze_shot, plot_shot, effective_bits)
+    ShotTiming, analyze_shot, plot_shot, effective_bits, pickup_onset_us)
 
 logger = logging.getLogger("soniq_dryrun")
 
@@ -330,8 +330,7 @@ def _shoot(soniq, tx, out: StepDir, *, focus, label: str, repeats: int, v_per_mp
     timing = tx.timing(focus, hydrophone, args.duration_us)
     rows, records = [], []
     for k in range(repeats):
-        wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.arm_delay_s,
-                               refire_after_s=args.refire_after_s, max_fires=args.max_fires)
+        wf, cap = capture_fresh(soniq, tx, args, args.duration_us)
         records.append(wf.volts)
         if k == 0:
             _check_resolution(wf)
@@ -440,6 +439,31 @@ def step_arm(soniq, tx, args, out: StepDir, v_per_mpa):
     logger.info("arm: shortest delay with one fire per record: %s", min(ok) if ok else "none - CHECK")
 
 
+PICKUP_TOL_US = 0.7
+
+
+def capture_fresh(soniq, tx, args, duration_us: float, tries: int = 3):
+    """capture_shot, then check that the transmit pickup starts at emission.
+
+    SONIQ can hand back an earlier record (bench, 8 Dec: one taken with the
+    50 mm settings came back in a 30 mm run, its pickup 1.35 us early). Such a
+    record is retaken; after ``tries`` it stops with the measured shift.
+    """
+    for i in range(tries):
+        wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.arm_delay_s,
+                               refire_after_s=args.refire_after_s, max_fires=args.max_fires)
+        t = wf.time_from_trigger_us() - args.transmit_delay_us
+        onset = pickup_onset_us(t, wf.volts, duration_us)
+        cap["pickup_onset_us"] = onset
+        if not np.isfinite(onset) or abs(onset) <= PICKUP_TOL_US:
+            return wf, cap
+        logger.warning("record %d: transmit pickup starts at %+.2f us, not 0: stale record or wrong "
+                       "transmit delay; retaking", i + 1, onset)
+    raise SoniqError(f"transmit pickup starts at {onset:+.2f} us in {tries} records in a row. If the "
+                     "shift is the same every time, --transmit-delay-us is off by that much; if it "
+                     "changes, SONIQ is returning old records")
+
+
 def _depth_skip_us(dur_us: float, tof_guess_us: float) -> float:
     """Start of the arrival search: clear of the transmit pickup, but before the arrival.
 
@@ -461,8 +485,7 @@ def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: floa
                        "use a shorter --depth-duration-us", z_label, tof_guess, dur)
     traces, t = [], None
     for k in range(args.repeats):
-        wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.arm_delay_s,
-                               refire_after_s=args.refire_after_s, max_fires=args.max_fires)
+        wf, cap = capture_fresh(soniq, tx, args, dur)
         t = wf.time_from_trigger_us() - args.transmit_delay_us
         traces.append(wf.volts - wf.volts[t < -0.5].mean())
         out.add_shot(wf, {"label": f"depth_{z_label:g}", "repeat": k, "capture": cap})
