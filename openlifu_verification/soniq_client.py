@@ -36,6 +36,7 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 DEFAULT_DLL_DIRS = (
+    r"C:\Program Files (x86)\Soniq",
     r"C:\Program Files (x86)\Onda\Soniq",
     r"C:\Program Files\Onda\Soniq",
     r"C:\Soniq",
@@ -452,9 +453,15 @@ class SoniqClient:
         """Start DigitizeWaveform on the worker thread; it returns when the scope triggers."""
         return self._exec.submit(self.dll.DigitizeWaveform)
 
+    def waveform_points(self) -> int:
+        """Points in SONIQ's current record; 0 when DigitizeWaveform returned without a trigger."""
+        return int(self.call("GetWaveformPoints"))
+
     def fetch_waveform(self, *, soniq_params=(PARAM_PNP, PARAM_PPP)) -> Waveform:
         def work():
             n = self.dll.GetWaveformPoints()
+            if n <= 0:
+                raise SoniqError("SONIQ holds no waveform (0 points): the scope did not trigger")
             buf = (ctypes.c_double * n)()
             self.dll.GetWaveformData(buf, n)
             params = {}
@@ -521,23 +528,43 @@ def capture_shot(soniq: SoniqClient, fire: Callable[[], None], *, arm_delay_s: f
     import time
 
     t0 = time.perf_counter()
-    fut = soniq.digitize_async()
-    time.sleep(arm_delay_s)
-    fire_times = []
-    while not fut.done() and len(fire_times) < max_fires:
-        fire()
-        fire_times.append(time.perf_counter() - t0)
+    fire_times: list[float] = []
+    empties: list[dict] = []
+    while True:
+        t_arm = time.perf_counter() - t0
+        fut = soniq.digitize_async()
+        time.sleep(arm_delay_s)
+        fires_before = len(fire_times)
+        while not fut.done() and len(fire_times) < max_fires:
+            fire()
+            fire_times.append(time.perf_counter() - t0)
+            try:
+                fut.result(timeout=refire_after_s)
+            except TimeoutError:
+                pass
         try:
-            fut.result(timeout=refire_after_s)
-        except TimeoutError:
-            pass
-    try:
-        fut.result(timeout=max(0.0, timeout_s - (time.perf_counter() - t0)))
-    except TimeoutError as e:
-        raise SoniqError(f"no record after {len(fire_times)} fires") from e
+            fut.result(timeout=max(0.0, timeout_s - (time.perf_counter() - t0)))
+        except TimeoutError as e:
+            raise SoniqError(f"no record after {len(fire_times)} fires") from e
+        if soniq.waveform_points() > 0:
+            break
+        # SONIQ's DigitizeWaveform can return with an empty record (its own
+        # trigger wait ran out): treat it as a missed trigger and re-arm.
+        empty = {"armed_at_s": round(t_arm, 3), "returned_at_s": round(time.perf_counter() - t0, 3),
+                 "fires_this_arm": len(fire_times) - fires_before}
+        empties.append(empty)
+        logger.warning("SONIQ returned an empty record (no trigger): %s", empty)
+        if len(fire_times) >= max_fires or len(empties) >= max_fires:
+            hint = ("SONIQ returned before any pulse was fired, so it is not waiting for a trigger: "
+                    "check trigger mode Normal and source External in SONIQ"
+                    if all(e["fires_this_arm"] == 0 for e in empties) else
+                    "pulses were fired but SONIQ saw no trigger: check the console trigger-out "
+                    "cable to SONIQ's external trigger input, trigger level and slope")
+            raise SoniqError(f"SONIQ returned {len(empties)} empty record(s) after "
+                             f"{len(fire_times)} fire(s); {hint}. Details: {empties}")
     fires = len(fire_times)
     wf = soniq.fetch_waveform()
-    return wf, {"fires": fires, "fire_times_s": fire_times,
+    return wf, {"fires": fires, "fire_times_s": fire_times, "empty_records": empties,
                 "record_s": time.perf_counter() - t0, "arm_delay_s": arm_delay_s}
 
 
@@ -549,10 +576,13 @@ class FakeSoniq:
     """
 
     def __init__(self, signal_fn: Callable[[np.ndarray, dict], np.ndarray], *,
-                 v_per_mpa: float = 0.05, arm_latency_s: float = 0.05):
+                 v_per_mpa: float = 0.05, arm_latency_s: float = 0.05,
+                 empty_after_s: Optional[float] = None):
         self.signal_fn = signal_fn
         self.v_per_mpa = v_per_mpa
         self.arm_latency_s = arm_latency_s
+        #: like the real SONIQ: return an empty record if no trigger within this time
+        self.empty_after_s = empty_after_s
         self.pos = {0: 0.0, 1: 0.0, 2: 50.0}
         self.scope = dict(coupling="DC 1M", vdiv=0.02, inverted=False, bw=False, tb=20.0, delay=0.0,
                           points=10000, src=1, avg=1, avg_on=False, median=False, corr=False,
@@ -680,13 +710,16 @@ class FakeSoniq:
         self._fired.clear()
         time.sleep(self.arm_latency_s)
         self._armed.set()
-        ok = self._fired.wait(timeout=5.0)
+        ok = self._fired.wait(timeout=5.0 if self.empty_after_s is None else self.empty_after_s)
         self._armed.clear()
         if not ok:
+            if self.empty_after_s is not None:
+                self._record = None
+                return
             raise SoniqError("fake scope timed out")
         self._record = self._record_now()
 
-    def GetWaveformPoints(self): return len(self._record)
+    def GetWaveformPoints(self): return 0 if self._record is None else len(self._record)
 
     def GetWaveformData(self, buf, n):
         for i in range(n):

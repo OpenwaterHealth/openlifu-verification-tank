@@ -417,8 +417,14 @@ def step_arm(soniq, tx, args, out: StepDir, v_per_mpa):
     tx.configure(voltage=args.voltage, duration_us=args.duration_us, focus=focus)
     for delay in args.arm_delays:
         args.arm_delay_s = delay
-        rows = _shoot(soniq, tx, out, focus=focus, label=f"arm_{delay:g}s", repeats=args.repeats,
-                      v_per_mpa=v_per_mpa, extra={"arm_delay_s": delay})
+        try:
+            rows = _shoot(soniq, tx, out, focus=focus, label=f"arm_{delay:g}s", repeats=args.repeats,
+                          v_per_mpa=v_per_mpa, extra={"arm_delay_s": delay})
+        except SoniqError as e:
+            logger.error("arm delay %.3f s: %s", delay, e)
+            out.rows.append({"label": f"arm_{delay:g}s", "arm_delay_s": delay, "fires": -1,
+                             "flags": f"capture failed: {e}"})
+            continue
         fires = [r["fires"] for r in rows]
         logger.info("arm delay %.3f s: fires per record %s", delay, fires)
     ok = [d for d in args.arm_delays

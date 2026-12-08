@@ -18,7 +18,7 @@ time and stop at the first one that fails.
 
 | Item | Detail |
 |---|---|
-| AIMS III PC | SONIQ **5.3 or later** (Help / About). The scripting DLL ships with it: `SoniqClient64.dll`, usually in the SONIQ program folder. If the script can't find it, pass `--dll "<full path>"`. |
+| AIMS III PC | SONIQ **5.3 or later** (Help / About). The scripting DLL ships with it: `SoniqClient64.dll`, usually in the SONIQ program folder (on the AIMS PC, `C:\Program Files (x86)\Soniq`, which the script searches first). If the script can't find it, pass `--dll "<full path>"`. |
 | Hydrophone | HNR-500, with its Onda calibration `.txt` loaded in SONIQ: Setup / Measurement Setup → Hydrophone → **Load Text…**. |
 | Array and console | A Valdara console and array, connected by USB to **the same PC**. |
 | Trigger cable | Console trigger output → the SONIQ scope trigger input. The script assumes SONIQ's **External** trigger. If you use channel B instead, add `--trigger-source Channel2`. |
@@ -192,6 +192,20 @@ again, up to 3 times. The step tries arm delays of 0.02 to 0.4 s.
 **Pass:** `arm: shortest delay with one fire per record: <s>`. Use about
 twice that value as `--arm-delay-s` from here on (the default is 0.2 s).
 The log also shows the transmitter and console firmware versions.
+
+If SONIQ sees no trigger, `DigitizeWaveform` returns after a few seconds
+with an empty record. The script logs `SONIQ returned an empty record`,
+re-arms and fires again. After 3 misses it gives up on that delay and
+says which of two cases it was:
+- **Returned before any pulse was fired:** SONIQ isn't waiting for a
+  trigger. Check that the trigger mode is Normal and the source is
+  External.
+- **Pulses were fired but SONIQ saw no trigger:** check the cable from
+  the console trigger output to SONIQ's external trigger input, then the
+  trigger level and slope. To check the trigger by hand, stop the script
+  (SONIQ allows one client at a time), set SONIQ to External / Normal,
+  start an acquisition in the waveform window, and fire a pulse from the
+  verification-tank GUI. SONIQ should capture it.
 
 ### Step 5: `depth`: does the plane-wave arrival give the depth?
 

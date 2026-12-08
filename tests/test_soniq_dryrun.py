@@ -159,3 +159,35 @@ def test_fire_only_counts_when_armed():
     fake.fire()
     assert done.wait(1.0)
     th.join()
+
+
+def test_empty_record_is_rearmed_and_refired():
+    # Real SONIQ returns from DigitizeWaveform with 0 points when it sees no
+    # trigger. The first arm misses (nothing fires within 0.1 s), the second catches.
+    fake = FakeSoniq(lambda t, pos: np.ones_like(t) * 0.01, arm_latency_s=0.01, empty_after_s=0.1)
+    calls = []
+
+    def fire():
+        calls.append(1)
+        if len(calls) > 1:
+            fake.fire()
+
+    with SoniqClient(fake) as s:
+        wf, cap = capture_shot(s, fire, arm_delay_s=0.03, refire_after_s=0.3, max_fires=3)
+    assert len(cap["empty_records"]) == 1
+    assert cap["fires"] == 2
+    assert wf.volts.size == fake.scope["points"]
+
+
+def test_empty_records_without_fires_say_soniq_is_not_waiting():
+    fake = FakeSoniq(lambda t, pos: np.zeros_like(t), arm_latency_s=0.0, empty_after_s=0.0)
+    with SoniqClient(fake) as s:
+        with pytest.raises(SoniqError, match="not waiting for a trigger"):
+            capture_shot(s, lambda: None, arm_delay_s=0.05, refire_after_s=0.05, max_fires=2)
+
+
+def test_fetch_refuses_an_empty_record():
+    fake = FakeSoniq(lambda t, pos: np.zeros_like(t))
+    with SoniqClient(fake) as s:
+        with pytest.raises(SoniqError, match="0 points"):
+            s.fetch_waveform()
