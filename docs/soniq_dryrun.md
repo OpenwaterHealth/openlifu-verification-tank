@@ -111,6 +111,16 @@ in this step. Press Enter in the PowerShell window to stop the output.
 If your x/y origin isn't on the array axis, pass `--x0` and `--y0` (SONIQ
 mm) to every later step.
 
+**Trigger mode between runs.** Each step sets SONIQ's trigger mode to
+Normal while it runs. When it connects, it saves SONIQ's scope settings,
+and before it disconnects it loads them back (log lines
+`SONIQ scope settings saved` / `restored`). Leave SONIQ in **Auto**
+trigger mode before a step, so that when SONIQ takes the scope back it
+keeps updating instead of waiting for a trigger that never comes. If
+SONIQ still shows "oscilloscope timed out" after a step, close the
+message. If the next step then hangs on connecting, restart SONIQ, and
+send me the step's `log.txt`.
+
 ## 4. The steps
 
 For each step: run the command, read the last lines it prints, and keep the

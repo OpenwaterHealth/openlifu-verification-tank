@@ -295,6 +295,8 @@ class SoniqClient:
         self.dll = dll
         self.axes: Optional[Axes] = None
         self.offset_to_first_div_us = 0.0
+        self._saved_scope: Optional[str] = None
+        self._saved_trigger_mode: Optional[str] = None
 
     # -- plumbing ---------------------------------------------------
     def call(self, name: str, *args):
@@ -306,13 +308,45 @@ class SoniqClient:
                              "and no other client connected?")
         self.axes = Axes(self.call("GetOrientationXAxis"), self.call("GetOrientationYAxis"),
                          self.call("GetOrientationZAxis"))
+        self._save_scope_state()
         return self
 
     def __exit__(self, *exc):
         try:
+            self._restore_scope_state()
             self.call("CloseSoniqConnection")
         finally:
             self._exec.shutdown(wait=True)
+
+    def _save_scope_state(self) -> None:
+        """Keep SONIQ's scope settings so they can be put back before disconnecting.
+
+        On closing the connection SONIQ takes the scope back and keeps acquiring
+        with whatever settings it then has. Left in Normal trigger mode with no
+        trigger coming, it stops with "oscilloscope timed out" and refuses the
+        next connection until it is restarted.
+        """
+        import os
+        import tempfile
+        import time
+        self._saved_trigger_mode = self.call("GetScopeTriggerMode")
+        path = os.path.join(tempfile.gettempdir(), f"soniq_scope_before_{time.strftime('%Y%m%d-%H%M%S')}.txt")
+        if self.call("SaveScopeSettings", path):
+            self._saved_scope = path
+        else:
+            logger.warning("SaveScopeSettings(%s) failed; only the trigger mode will be restored", path)
+        logger.info("SONIQ scope settings saved (trigger mode %s); restored on disconnect",
+                    self._saved_trigger_mode)
+
+    def _restore_scope_state(self) -> None:
+        try:
+            if self._saved_scope and not self.call("LoadScopeSettings", self._saved_scope):
+                logger.warning("LoadScopeSettings(%s) failed", self._saved_scope)
+            if self._saved_trigger_mode:
+                self.call("SetScopeTriggerMode", self._saved_trigger_mode)
+            logger.info("SONIQ scope settings restored (trigger mode %s)", self.call("GetScopeTriggerMode"))
+        except Exception as e:  # noqa: BLE001 - still close the connection
+            logger.warning("could not restore SONIQ scope settings: %s", e)
 
     @staticmethod
     def check(result: int, what: str) -> None:
@@ -690,8 +724,17 @@ class FakeSoniq:
     def GetScopeTriggerSlope(self): return self.scope["slope"]
     def SetScopeTriggerLevel(self, v): self.scope["level"] = v
     def GetScopeTriggerLevel(self): return self.scope["level"]
-    def SaveScopeSettings(self, p): return True
-    def LoadScopeSettings(self, p): return True
+    def SaveScopeSettings(self, p):
+        self._scope_files = getattr(self, "_scope_files", {})
+        self._scope_files[p] = dict(self.scope)
+        return True
+
+    def LoadScopeSettings(self, p):
+        saved = getattr(self, "_scope_files", {}).get(p)
+        if saved is None:
+            return False
+        self.scope = dict(saved)
+        return True
     # setup
     def SetXdcrFreqMHz(self, v): self.freq = v
     def GetXdcrFreqMHz(self): return self.freq

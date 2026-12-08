@@ -191,3 +191,14 @@ def test_fetch_refuses_an_empty_record():
     with SoniqClient(fake) as s:
         with pytest.raises(SoniqError, match="0 points"):
             s.fetch_waveform()
+
+
+def test_scope_settings_restored_on_disconnect():
+    from openlifu_verification.soniq_client import ScopeConfig
+    fake = FakeSoniq(lambda t, pos: np.zeros_like(t))
+    fake.scope.update(tmode="Auto", tb=50.0, points=1000)
+    with SoniqClient(fake) as s:
+        s.configure(ScopeConfig(timebase_us=10.0, points=10000), freq_MHz=0.4, prf_Hz=50.0)
+        assert fake.scope["tmode"] == "Normal"
+    assert fake.scope["tmode"] == "Auto"
+    assert fake.scope["tb"] == 50.0 and fake.scope["points"] == 1000
