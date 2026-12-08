@@ -87,8 +87,13 @@ def test_clipping_and_short_window_are_flagged():
     assert any("cycles" in f or "no clean window" in f for f in res2.flags)
 
 
+def _noise(t, pos):
+    """A live record: noise, so it is neither flat nor identical to the last one."""
+    return np.random.default_rng().normal(0, 1e-3, np.size(t))
+
+
 def test_capture_refires_when_pulse_beats_the_arm():
-    fake = FakeSoniq(lambda t, pos: np.zeros_like(t), arm_latency_s=0.15)
+    fake = FakeSoniq(_noise, arm_latency_s=0.15)
     with SoniqClient(fake) as s:
         wf, cap = capture_shot(s, fake.fire, arm_delay_s=0.0, refire_after_s=0.2, max_fires=3)
     assert cap["fires"] == 2
@@ -164,7 +169,7 @@ def test_fire_only_counts_when_armed():
 def test_empty_record_is_rearmed_and_refired():
     # Real SONIQ returns from DigitizeWaveform with 0 points when it sees no
     # trigger. The first arm misses (nothing fires within 0.1 s), the second catches.
-    fake = FakeSoniq(lambda t, pos: np.ones_like(t) * 0.01, arm_latency_s=0.01, empty_after_s=0.1)
+    fake = FakeSoniq(_noise, arm_latency_s=0.01, empty_after_s=0.1)
     calls = []
 
     def fire():
@@ -262,9 +267,42 @@ def test_depth_pick_survives_8_bit_records(tmp_path, monkeypatch):
     assert "8 bits" in (folder / "log.txt").read_text()
 
 
-def test_stale_record_is_caught_by_the_pickup_position(tmp_path, monkeypatch):
-    """A record taken with other scope settings puts the transmit pickup away
-    from 0 us in this run's time frame; capture_fresh retakes, then stops."""
+def test_stale_record_is_refused_as_a_repeat():
+    """SONIQ ignoring ClearWaveform hands the previous record back: refused,
+    re-armed, then stopped with the reason."""
+    fake = FakeSoniq(lambda t, pos: np.random.default_rng().normal(0, 1e-3, t.size))
+    with SoniqClient(fake) as s:
+        capture_shot(s, fake.fire, arm_delay_s=0.06)
+        fake.stale = True
+        with pytest.raises(SoniqError, match="previous record"):
+            capture_shot(s, fake.fire, arm_delay_s=0.02, max_rearms=2)
+
+
+def test_record_held_before_connecting_counts_as_previous():
+    """A record left in SONIQ by an earlier run (bench, 8 Dec: the 50 mm record
+    came back in the next 30 mm run) is caught on the first shot."""
+    fake = FakeSoniq(lambda t, pos: np.random.default_rng().normal(0, 1e-3, t.size))
+    with SoniqClient(fake) as s:
+        capture_shot(s, fake.fire, arm_delay_s=0.06)
+    fake.stale = True
+    with SoniqClient(fake) as s:
+        with pytest.raises(SoniqError, match="previous record"):
+            capture_shot(s, fake.fire, arm_delay_s=0.02, max_rearms=1)
+
+
+def test_flat_records_stop_with_the_timed_out_hint():
+    """Bench, 8 Dec: after "oscilloscope timed out" SONIQ returned flat records
+    at once and the depth step read them as data."""
+    fake = FakeSoniq(lambda t, pos: np.random.default_rng().normal(0, 1e-3, t.size))
+    fake.flat = True
+    with SoniqClient(fake) as s:
+        with pytest.raises(SoniqError, match="oscilloscope timed out"):
+            capture_shot(s, fake.fire, arm_delay_s=0.02)
+
+
+def test_pickup_shift_is_reported_not_retaken(tmp_path, monkeypatch):
+    """A transmit-delay error shifts the pickup in every record: one CHECK
+    line with the median, no retakes."""
     monkeypatch.setenv("MPLBACKEND", "Agg")
     mod = _load_script()
     args = mod.build_parser().parse_args(["depth", "--fake", "--arm-delay-s", "0.06"])
@@ -276,17 +314,18 @@ def test_stale_record_is_caught_by_the_pickup_position(tmp_path, monkeypatch):
                        freq_kHz=400)
         wf, cap = mod.capture_fresh(s, tx, args, 8.0)
         assert abs(cap["pickup_onset_us"]) < mod.PICKUP_TOL_US
-        world.soniq.stale = True
-        s.call("SetScopeDelay", s.call("GetScopeDelay") - 1.35)  # the settings move on
-        with pytest.raises(SoniqError, match="pickup starts at"):
-            mod.capture_fresh(s, tx, args, 8.0, tries=2)
+        import copy
+        wrong = copy.copy(args)  # the script's transmit delay, 1.35 us off the hardware's
+        wrong.transmit_delay_us += 1.35
+        onsets = [mod.capture_fresh(s, tx, wrong, 8.0)[1]["pickup_onset_us"] for _ in range(3)]
+    assert mod._check_pickup(onsets, "test") == pytest.approx(-1.35, abs=0.3)
 
 
 def test_capture_clears_the_previous_record():
-    fake = FakeSoniq(lambda t, pos: np.ones_like(t) * 0.01, empty_after_s=0.1)
+    fake = FakeSoniq(_noise, empty_after_s=0.1)
     with SoniqClient(fake) as s:
         capture_shot(s, fake.fire, arm_delay_s=0.06)
         # Nothing fires now: the old record must not come back as this shot.
-        with pytest.raises(SoniqError, match="empty record"):
+        with pytest.raises(SoniqError, match="unusable record"):
             capture_shot(s, lambda: None, arm_delay_s=0.02, refire_after_s=0.05, max_fires=2,
                          timeout_s=2.0)

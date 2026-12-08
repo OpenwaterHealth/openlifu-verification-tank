@@ -286,17 +286,34 @@ few mV. The transmit pickup may clip at that range, which does no harm.
 In the pick, anything within 2 digitizer steps of zero is ignored, so a
 coarse record's single-step blips are not taken as the onset.
 
-Stale records: SONIQ can return from an acquisition without taking a new
-record and hand back the previous one. On 8 Dec a record taken with the
-50 mm settings came back in a 30 mm run, and read as 47.7 mm. Two
-defences:
-- Before each acquisition the script clears SONIQ's waveform.
-- After it, the script checks that the transmit pickup starts at
-  emission, within 0.7 µs of 0 µs. The pickup is electrical, so it starts
-  at 0 µs at any depth; a record taken with other settings puts it
-  elsewhere. Such a record is retaken. After 3 in a row the step stops
-  and gives the shift: if it is the same every time,
-  `--transmit-delay-us` is off by that much.
+Unusable records. SONIQ can hand back a record that is not a new
+measurement. The script refuses three kinds and arms the scope again:
+- **Empty**: no trigger arrived.
+- **Flat**: every sample is the same. SONIQ's scope has stopped, usually
+  after an "oscilloscope timed out" message. On 8 Dec this happened at
+  30–50 mm, and those records were analysed as data.
+- **Repeat**: bit-for-bit the previous record, including one left in
+  SONIQ by an earlier run. On 8 Dec a record taken with the 50 mm
+  settings came back in a 30 mm run, and read as 47.7 mm. The script
+  also clears SONIQ's waveform before each acquisition.
+
+After 3 refusals for one shot, the step stops and says what to do (for a
+flat record: close the message in SONIQ, restart SONIQ if the scope stays
+stopped).
+
+The scope can arm late after a settings change (new record window or
+pulse). For each record the script fires every 0.5 s, up to 8 pulses
+(`--max-fires`), which covers about 4 s. That is shorter than SONIQ's own
+wait of about 5 s, which ends with "oscilloscope timed out". The log says
+`scope armed late: this record needed N fires` when it took more than one
+pulse.
+
+The transmit pickup is electrical, so it should start at emission (0 µs)
+at any depth. One record's estimate wanders by about 1 µs, so it is not
+used to refuse records. Each depth logs the median over its repeats
+(`transmit pickup starts at …`), with a CHECK if the median is more than
+0.7 µs from 0. The same shift at every depth means `--transmit-delay-us`
+is off by that much.
 
 The point count can't be used as a check: SONIQ reports the count it was
 asked for (for example 1389), while the PicoScope takes what its sample

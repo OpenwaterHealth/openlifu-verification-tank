@@ -297,6 +297,8 @@ class SoniqClient:
         self.offset_to_first_div_us = 0.0
         self._saved_scope: Optional[str] = None
         self._saved_trigger_mode: Optional[str] = None
+        #: samples of the last record taken; a new record identical to it is stale
+        self.last_volts: Optional[np.ndarray] = None
 
     # -- plumbing ---------------------------------------------------
     def call(self, name: str, *args):
@@ -309,6 +311,7 @@ class SoniqClient:
         self.axes = Axes(self.call("GetOrientationXAxis"), self.call("GetOrientationYAxis"),
                          self.call("GetOrientationZAxis"))
         self._save_scope_state()
+        self.last_volts = self._held_volts()
         return self
 
     def __exit__(self, *exc):
@@ -317,6 +320,20 @@ class SoniqClient:
             self.call("CloseSoniqConnection")
         finally:
             self._exec.shutdown(wait=True)
+
+    def _held_volts(self) -> Optional[np.ndarray]:
+        """The record SONIQ holds now (from before this connection), if any."""
+        def work():
+            n = self.dll.GetWaveformPoints()
+            if n <= 0:
+                return None
+            buf = (ctypes.c_double * n)()
+            self.dll.GetWaveformData(buf, n)
+            return np.frombuffer(buf, dtype=np.float64).copy()
+        try:
+            return self._exec.submit(work).result()
+        except Exception:  # noqa: BLE001 - only used to spot a stale record later
+            return None
 
     def _save_scope_state(self) -> None:
         """Keep SONIQ's scope settings so they can be put back before disconnecting.
@@ -561,32 +578,37 @@ class SoniqClient:
 
 
 def capture_shot(soniq: SoniqClient, fire: Callable[[], None], *, arm_delay_s: float = 0.2,
-                 refire_after_s: float = 0.5, max_fires: int = 3, timeout_s: float = 10.0) -> tuple[Waveform, dict]:
-    """Arm the scope, fire the transmitter, and fetch the record.
+                 refire_after_s: float = 0.5, max_fires: int = 8, max_rearms: int = 3,
+                 timeout_s: float = 10.0) -> tuple[Waveform, dict]:
+    """Arm the scope, fire the transmitter, and fetch a fresh record.
 
     DigitizeWaveform blocks until the scope triggers, so it runs on the
     SONIQ worker thread while this thread waits ``arm_delay_s`` and fires.
     If the record has not arrived ``refire_after_s`` after a fire (the
     pulse came before the scope was armed), it fires again, up to
-    ``max_fires`` pulses. Returns the waveform and timing details,
-    including how many pulses were fired for this record.
+    ``max_fires`` pulses per arm. The default 8 keeps firing for about 4 s,
+    inside SONIQ's own wait of about 5 s: if SONIQ's wait runs out it
+    reports "oscilloscope timed out" and its scope stops until restarted.
+
+    A record that is empty, flat (every sample the same: the scope is not
+    acquiring) or bit-for-bit the previous record (SONIQ handed the old one
+    back) is not a measurement: the scope is re-armed, up to ``max_rearms``
+    times. Returns the waveform and timing details.
     """
     import time
 
     t0 = time.perf_counter()
     fire_times: list[float] = []
-    empties: list[dict] = []
-    expected_points = int(soniq.call("GetScopePoints"))
+    rejected: list[dict] = []
     while True:
         t_arm = time.perf_counter() - t0
         # Clear first: SONIQ can return from DigitizeWaveform without acquiring and
-        # leave the previous record in place (bench, 8 Dec: a record taken with the
-        # 50 mm settings came back in the 30 mm run, 1.35 us out on the time axis).
+        # leave the previous record in place (bench, 8 Dec).
         soniq.call("ClearWaveform")
         fut = soniq.digitize_async()
         time.sleep(arm_delay_s)
         fires_before = len(fire_times)
-        while not fut.done() and len(fire_times) < max_fires:
+        while not fut.done() and len(fire_times) - fires_before < max_fires:
             fire()
             fire_times.append(time.perf_counter() - t0)
             try:
@@ -597,33 +619,58 @@ def capture_shot(soniq: SoniqClient, fire: Callable[[], None], *, arm_delay_s: f
             fut.result(timeout=max(0.0, timeout_s - (time.perf_counter() - t0)))
         except TimeoutError as e:
             raise SoniqError(f"no record after {len(fire_times)} fires") from e
-        n = soniq.waveform_points()
-        if n > 0:
+        fires_this_arm = len(fire_times) - fires_before
+        if fires_this_arm > 1:
+            logger.info("scope armed late: this record needed %d fires (%.1f s after arming)",
+                        fires_this_arm, fire_times[-1] - t_arm)
+        reason = None
+        wf = None
+        if soniq.waveform_points() <= 0:
+            reason = "empty"
+        else:
             # GetScopePoints is the requested count; the PicoScope returns what its
-            # sample rate allows (bench: 1389 asked, 1250 taken), so a different n
-            # is not by itself a stale record. Callers check the time axis instead.
-            if n != expected_points:
-                logger.debug("record has %d points (requested %d)", n, expected_points)
+            # sample rate allows (bench: 1389 asked, 1250 taken), so the point count
+            # says nothing about freshness. The samples do.
+            wf = soniq.fetch_waveform()
+            if np.ptp(wf.volts) == 0.0:
+                reason = "flat"
+            elif soniq.last_volts is not None and np.array_equal(wf.volts, soniq.last_volts):
+                reason = "repeat"
+        if reason is None:
+            soniq.last_volts = wf.volts.copy()
             break
-        # SONIQ's DigitizeWaveform can return with an empty record (its own
-        # trigger wait ran out): treat it as a missed trigger and re-arm.
-        empty = {"armed_at_s": round(t_arm, 3), "returned_at_s": round(time.perf_counter() - t0, 3),
-                 "fires_this_arm": len(fire_times) - fires_before}
-        empties.append(empty)
-        logger.warning("SONIQ returned an empty record (no trigger): %s", empty)
-        if len(fire_times) >= max_fires or len(empties) >= max_fires:
-            hint = ("SONIQ returned before any pulse was fired, so it is not waiting for a trigger: "
-                    "check trigger mode Normal and the trigger source in SONIQ"
-                    if all(e["fires_this_arm"] == 0 for e in empties) else
-                    "pulses were fired but SONIQ saw no trigger: check the console trigger-out "
-                    "cable to the input SONIQ triggers on (External or a channel), and the "
-                    "trigger source, level and slope; --trigger-source picks the input")
-            raise SoniqError(f"SONIQ returned {len(empties)} empty record(s) after "
-                             f"{len(fire_times)} fire(s); {hint}. Details: {empties}")
-    fires = len(fire_times)
-    wf = soniq.fetch_waveform()
-    return wf, {"fires": fires, "fire_times_s": fire_times, "empty_records": empties,
+        bad = {"reason": reason, "armed_at_s": round(t_arm, 3),
+               "returned_at_s": round(time.perf_counter() - t0, 3), "fires_this_arm": fires_this_arm}
+        rejected.append(bad)
+        logger.warning("SONIQ returned %s: %s; re-arming", _REJECT_TEXT[reason], bad)
+        if len(rejected) >= max_rearms:
+            raise SoniqError(f"SONIQ returned {len(rejected)} unusable record(s) after "
+                             f"{len(fire_times)} fire(s); {_reject_hint(rejected)}. Details: {rejected}")
+    return wf, {"fires": len(fire_times), "fire_times_s": fire_times, "empty_records": rejected,
                 "record_s": time.perf_counter() - t0, "arm_delay_s": arm_delay_s}
+
+
+_REJECT_TEXT = {
+    "empty": "an empty record (no trigger)",
+    "flat": "a flat record (every sample the same)",
+    "repeat": "the previous record again",
+}
+
+
+def _reject_hint(rejected: list[dict]) -> str:
+    reasons = {r["reason"] for r in rejected}
+    if "flat" in reasons:
+        return ("SONIQ's scope has stopped acquiring. Look for an 'oscilloscope timed out' message "
+                "in SONIQ: close it, restart SONIQ if the scope stays stopped, then rerun")
+    if "repeat" in reasons:
+        return ("SONIQ keeps handing back the previous record instead of a new one: check that the "
+                "scope is running in SONIQ and restart SONIQ if it is stuck")
+    if all(r["fires_this_arm"] == 0 for r in rejected):
+        return ("SONIQ returned before any pulse was fired, so it is not waiting for a trigger: "
+                "check trigger mode Normal and the trigger source in SONIQ")
+    return ("pulses were fired but SONIQ saw no trigger: check the console trigger-out "
+            "cable to the input SONIQ triggers on (External or a channel), and the "
+            "trigger source, level and slope; --trigger-source picks the input")
 
 
 class FakeSoniq:
@@ -643,6 +690,9 @@ class FakeSoniq:
         self.empty_after_s = empty_after_s
         #: imitate a SONIQ that ignores ClearWaveform and returns the old record
         self.stale = False
+        #: imitate a SONIQ whose scope has stopped ("oscilloscope timed out"):
+        #: DigitizeWaveform returns at once with a record of zeros
+        self.flat = False
         self.pos = {0: 0.0, 1: 0.0, 2: 50.0}
         self.scope = dict(coupling="DC 1M", vdiv=0.02, inverted=False, bw=False, tb=20.0, delay=0.0,
                           points=10000, src=1, avg=1, avg_on=False, median=False, corr=False,
@@ -786,6 +836,9 @@ class FakeSoniq:
     def DigitizeWaveform(self):
         import time
         if self.stale and self._record is not None:
+            return
+        if self.flat:
+            self._record = np.zeros(self.scope["points"])
             return
         self._fired.clear()
         time.sleep(self.arm_latency_s)

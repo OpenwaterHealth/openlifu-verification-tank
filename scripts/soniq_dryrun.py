@@ -328,10 +328,11 @@ def _shoot(soniq, tx, out: StepDir, *, focus, label: str, repeats: int, v_per_mp
     args = out.args
     hydrophone = hydrophone or _hydrophone_in_array_frame(soniq, args)
     timing = tx.timing(focus, hydrophone, args.duration_us)
-    rows, records = [], []
+    rows, records, onsets = [], [], []
     for k in range(repeats):
         wf, cap = capture_fresh(soniq, tx, args, args.duration_us)
         records.append(wf.volts)
+        onsets.append(cap["pickup_onset_us"])
         if k == 0:
             _check_resolution(wf)
         res, arrays = analyze_shot(wf, timing, transmit_delay_us=args.transmit_delay_us,
@@ -349,6 +350,7 @@ def _shoot(soniq, tx, out: StepDir, *, focus, label: str, repeats: int, v_per_mp
             plot_shot(arrays, res, out.path / f"{label}.png", title=label)
         if res.flags:
             logger.warning("%s #%d: %s", label, k, "; ".join(res.flags))
+    _check_pickup(onsets, label)
     _check_identical(records, label)
     return rows
 
@@ -442,26 +444,35 @@ def step_arm(soniq, tx, args, out: StepDir, v_per_mpa):
 PICKUP_TOL_US = 0.7
 
 
-def capture_fresh(soniq, tx, args, duration_us: float, tries: int = 3):
-    """capture_shot, then check that the transmit pickup starts at emission.
+def capture_fresh(soniq, tx, args, duration_us: float):
+    """capture_shot (which refuses empty, flat and repeated records), plus
+    where the transmit pickup starts in the emission frame.
 
-    SONIQ can hand back an earlier record (bench, 8 Dec: one taken with the
-    50 mm settings came back in a 30 mm run, its pickup 1.35 us early). Such a
-    record is retaken; after ``tries`` it stops with the measured shift.
+    The pickup is electrical, so it should start at 0 us at any depth. The
+    single-shot estimate wanders by about a microsecond (bench, 8 Dec: +0.76
+    to +1.00 us on fresh 14-bit records at 20 mm), so it is not a test of
+    freshness; callers report the median over repeats as a transmit-delay check.
     """
-    for i in range(tries):
-        wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.arm_delay_s,
-                               refire_after_s=args.refire_after_s, max_fires=args.max_fires)
-        t = wf.time_from_trigger_us() - args.transmit_delay_us
-        onset = pickup_onset_us(t, wf.volts, duration_us)
-        cap["pickup_onset_us"] = onset
-        if not np.isfinite(onset) or abs(onset) <= PICKUP_TOL_US:
-            return wf, cap
-        logger.warning("record %d: transmit pickup starts at %+.2f us, not 0: stale record or wrong "
-                       "transmit delay; retaking", i + 1, onset)
-    raise SoniqError(f"transmit pickup starts at {onset:+.2f} us in {tries} records in a row. If the "
-                     "shift is the same every time, --transmit-delay-us is off by that much; if it "
-                     "changes, SONIQ is returning old records")
+    wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.arm_delay_s,
+                           refire_after_s=args.refire_after_s, max_fires=args.max_fires)
+    t = wf.time_from_trigger_us() - args.transmit_delay_us
+    cap["pickup_onset_us"] = pickup_onset_us(t, wf.volts, duration_us)
+    return wf, cap
+
+
+def _check_pickup(onsets, what: str) -> float:
+    """Log the median pickup start over repeats; CHECK when it is off 0. Returns the median."""
+    on = np.asarray([o for o in onsets if np.isfinite(o)])
+    if not on.size:
+        return float("nan")
+    med = float(np.median(on))
+    logger.info("%s: transmit pickup starts at %+.2f us (median of %d; range %+.2f..%+.2f)",
+                what, med, on.size, on.min(), on.max())
+    if abs(med) > PICKUP_TOL_US:
+        logger.warning("CHECK: %s: the transmit pickup starts %+.2f us from emission. If every "
+                       "depth shows the same shift, --transmit-delay-us is off by that much",
+                       what, med)
+    return med
 
 
 def _depth_skip_us(dur_us: float, tof_guess_us: float) -> float:
@@ -483,13 +494,15 @@ def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: floa
     if tof_guess - 2.0 < dur + 1.0:
         logger.warning("depth %.1f mm: arrival (%.1f us) overlaps the %.1f us pulse's pickup; "
                        "use a shorter --depth-duration-us", z_label, tof_guess, dur)
-    traces, t = [], None
+    traces, t, onsets = [], None, []
     for k in range(args.repeats):
         wf, cap = capture_fresh(soniq, tx, args, dur)
+        onsets.append(cap["pickup_onset_us"])
         t = wf.time_from_trigger_us() - args.transmit_delay_us
         traces.append(wf.volts - wf.volts[t < -0.5].mean())
         out.add_shot(wf, {"label": f"depth_{z_label:g}", "repeat": k, "capture": cap})
     bits = _check_resolution(wf)
+    _check_pickup(onsets, f"depth {z_label:g} mm")
     _check_identical(traces, f"depth {z_label:g} mm")
     traces = np.array(traces)
     aligned, lags = align_pulse_traces(traces, dt_s=(t[1] - t[0]) * 1e-6,
@@ -870,7 +883,7 @@ def build_parser():
     p.add_argument("--arm-delay-s", type=float, default=0.2)
     p.add_argument("--arm-delays", type=float, nargs="+", default=[0.02, 0.05, 0.1, 0.2, 0.4])
     p.add_argument("--refire-after-s", type=float, default=0.5)
-    p.add_argument("--max-fires", type=int, default=3)
+    p.add_argument("--max-fires", type=int, default=8)
     # move / line
     p.add_argument("--axes", default="xyz")
     p.add_argument("--axis", default="x")
