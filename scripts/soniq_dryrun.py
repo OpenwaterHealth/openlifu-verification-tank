@@ -432,44 +432,118 @@ def step_arm(soniq, tx, args, out: StepDir, v_per_mpa):
     logger.info("arm: shortest delay with one fire per record: %s", min(ok) if ok else "none - CHECK")
 
 
-def step_depth(soniq, tx, args, out: StepDir, v_per_mpa):
-    h = _hydrophone_in_array_frame(soniq, args)
-    dur = args.depth_duration_us
-    soniq.configure(scope_config_from_args(args), freq_MHz=args.frequency_khz / 1000.0, prf_Hz=50.0)
-    tof_guess = h[2] * 1e-3 / SOS_DEFAULT * 1e6
+def _depth_skip_us(dur_us: float, tof_guess_us: float) -> float:
+    """Start of the arrival search: clear of the transmit pickup, but before the arrival.
+
+    The pickup stops when the last element stops (dur_us); 6 us more clears the
+    ring of the pickup when the arrival is late enough, else stop 4 us short
+    of the expected arrival (never less than 1 us after transmit ends).
+    """
+    return max(dur_us + 1.0, min(dur_us + 6.0, tof_guess_us - 4.0))
+
+
+def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: float, c_guess: float):
+    """Plane-wave shots at the current position; returns (arrival result, t, mean trace, skip)."""
+    tof_guess = z_label * 1e-3 / c_guess * 1e6
     set_record(soniq, start_em_us=-20.0, stop_em_us=tof_guess + 40.0 + dur,
                transmit_delay_us=args.transmit_delay_us, freq_kHz=args.frequency_khz)
-    focus = (0.0, 0.0, 1e6)
-    tx.configure(voltage=args.voltage, duration_us=dur, focus=focus)
+    skip = _depth_skip_us(dur, tof_guess)
+    if tof_guess - 2.0 < dur + 1.0:
+        logger.warning("depth %.1f mm: arrival (%.1f us) overlaps the %.1f us pulse's pickup; "
+                       "use a shorter --depth-duration-us", z_label, tof_guess, dur)
     traces, t = [], None
     for k in range(args.repeats):
         wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.arm_delay_s,
                                refire_after_s=args.refire_after_s, max_fires=args.max_fires)
         t = wf.time_from_trigger_us() - args.transmit_delay_us
-        v = wf.volts - wf.volts[t < -0.5].mean()
-        traces.append(v)
-        out.add_shot(wf, {"label": "depth", "repeat": k, "capture": cap})
+        traces.append(wf.volts - wf.volts[t < -0.5].mean())
+        out.add_shot(wf, {"label": f"depth_{z_label:g}", "repeat": k, "capture": cap})
     traces = np.array(traces)
     aligned, lags = align_pulse_traces(traces, dt_s=(t[1] - t[0]) * 1e-6,
                                        max_shift_samples=int(0.5 / (t[1] - t[0])))
     mean = aligned.mean(axis=0)
-    skip = dur + 6.0
     res = find_first_arrival_us(t, mean, frequency_kHz=args.frequency_khz, skip_us=skip)
-    c = soniq.call("GetVelocity") if not args.sos else args.sos
-    if res is None:
-        logger.error("depth: no arrival found after %.1f us - CHECK signal / record window", skip)
-        return
-    z_meas = res.arrival_us * c * 1e-3
-    pos = soniq.position()
-    out.rows.append({"arrival_us": res.arrival_us, "sos_m_s": c, "z_measured_mm": z_meas,
-                     "soniq_z_mm": pos["z"], "offset_mm": z_meas - pos["z"],
-                     "lag_spread_ns": float(np.ptp(lags) * 1e9)})
-    logger.info("depth: arrival %.3f us x %.1f m/s = %.3f mm; SONIQ z %.3f mm; offset %+.3f mm",
-                res.arrival_us, c, z_meas, pos["z"], z_meas - pos["z"])
-    _plot_depth(t, mean, res, out.path / "depth.png")
-    if args.apply:
-        soniq.set_position_label("z", z_meas)
-        logger.info("depth: SONIQ z relabelled to %.3f mm (no motion)", z_meas)
+    return res, t, mean, skip, float(np.ptp(lags) * 1e9)
+
+
+def step_depth(soniq, tx, args, out: StepDir, v_per_mpa):
+    """Arrival time of a plane wave at one or more SONIQ z positions.
+
+    One depth: z from arrival x speed of sound, against SONIQ's z.
+    Several (--depths): fit arrival = (z_SONIQ + offset) / c, giving the z
+    offset and the speed of sound together. The offset also absorbs any
+    error in the transmit delay (0.67 us per mm at 1490 m/s): the two
+    cannot be separated by arrival times alone.
+    """
+    dur = args.depth_duration_us
+    soniq.configure(scope_config_from_args(args), freq_MHz=args.frequency_khz / 1000.0, prf_Hz=50.0)
+    c_soniq = soniq.call("GetVelocity")
+    c = args.sos or c_soniq
+    tx.configure(voltage=args.voltage, duration_us=dur, focus=(0.0, 0.0, 1e6))
+    start = soniq.position()
+    depths = args.depths or [start["z"]]
+    rows = []
+    try:
+        for z in depths:
+            if args.depths:
+                soniq.move_abs(z=float(z))
+            z_soniq = soniq.position()["z"]
+            res, t, mean, skip, lag_ns = _measure_arrival(soniq, tx, args, out, z_label=z_soniq,
+                                                          dur=dur, c_guess=c)
+            if res is None:
+                logger.error("depth %.2f mm: no arrival found after %.1f us - CHECK signal / record window",
+                             z_soniq, skip)
+                continue
+            z_meas = res.arrival_us * c * 1e-3
+            row = {"soniq_z_mm": z_soniq, "arrival_us": res.arrival_us, "skip_us": skip, "sos_m_s": c,
+                   "z_measured_mm": z_meas, "offset_mm": z_meas - z_soniq, "lag_spread_ns": lag_ns}
+            rows.append(row)
+            out.rows.append(row)
+            logger.info("depth: SONIQ z %.3f mm: arrival %.3f us x %.1f m/s = %.3f mm; offset %+.3f mm",
+                        z_soniq, res.arrival_us, c, z_meas, z_meas - z_soniq)
+            _plot_depth(t, mean, res, out.path / f"depth_{z_soniq:.1f}mm.png")
+    finally:
+        if args.depths:
+            soniq.move_abs(z=start["z"])
+    fit = None
+    if len(rows) >= 2:
+        zs = np.array([r["soniq_z_mm"] for r in rows])
+        ta = np.array([r["arrival_us"] for r in rows])
+        slope, icpt = np.polyfit(zs, ta, 1)          # us per mm, us
+        c_fit = 1000.0 / slope                        # m/s
+        offset = icpt * c_fit / 1000.0                # mm
+        resid_um = (ta - (slope * zs + icpt)) * c_fit  # um... us * m/s = um
+        fit = {"sos_fit_m_s": c_fit, "offset_fit_mm": offset, "sos_soniq_m_s": c_soniq,
+               "residual_rms_um": float(np.sqrt(np.mean(resid_um ** 2))), "n": len(rows)}
+        out.json("depth_fit.json", fit)
+        logger.info("depth fit over %d depths: speed of sound %.1f m/s (SONIQ water %.1f m/s); "
+                    "z offset %+.3f mm (true z = SONIQ z + offset); residual RMS %.0f um",
+                    len(rows), c_fit, c_soniq, offset, fit["residual_rms_um"])
+        _plot_depth_fit(zs, ta, slope, icpt, fit, out.path / "depth_fit.png")
+    if args.apply and rows:
+        off = fit["offset_fit_mm"] if fit else rows[0]["offset_mm"]
+        z_now = soniq.position()["z"]
+        soniq.set_position_label("z", z_now + off)
+        logger.info("depth: SONIQ z relabelled %.3f -> %.3f mm (no motion)", z_now, z_now + off)
+
+
+def _plot_depth_fit(zs, ta, slope, icpt, fit, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, axs = plt.subplots(2, 1, figsize=(7, 6), constrained_layout=True, sharex=True)
+    zz = np.linspace(min(0.0, zs.min()), zs.max() * 1.05, 50)
+    axs[0].plot(zs, ta, "o")
+    axs[0].plot(zz, slope * zz + icpt, "-", lw=0.8,
+                label=f"c {fit['sos_fit_m_s']:.1f} m/s, offset {fit['offset_fit_mm']:+.3f} mm")
+    axs[0].set_ylabel("arrival (us)")
+    axs[0].legend()
+    axs[1].plot(zs, (ta - (slope * zs + icpt)) * fit["sos_fit_m_s"], "o")
+    axs[1].axhline(0, color="0.5", lw=0.6)
+    axs[1].set_ylabel("residual (um)")
+    axs[1].set_xlabel("SONIQ z (mm)")
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
 
 
 def _plot_depth(t, mean, res, path):
@@ -662,6 +736,8 @@ def build_parser():
     p.add_argument("--voltage", type=float, default=10.0)
     p.add_argument("--duration-us", type=float, default=50.0)
     p.add_argument("--depth-duration-us", type=float, default=8.0)
+    p.add_argument("--depths", type=float, nargs="+", default=None,
+                   help="depth: SONIQ z positions (mm) to visit; with 2 or more, fit offset and speed of sound")
     p.add_argument("--interval-ms", type=float, default=20.0)
     p.add_argument("--allow-full-drive", action="store_true")
     p.add_argument("--focus-x", type=float, default=0.0)

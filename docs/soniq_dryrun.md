@@ -232,18 +232,44 @@ The step:
 4. Picks the first arrival with the tank's picker.
 5. Multiplies the arrival time by SONIQ's speed of sound.
 
-**Pass:** `depth: arrival … us x … m/s = … mm; SONIQ z … mm; offset …
-mm`. Look at `depth.png`: the red line should sit on the onset of the
-arrival, right after the grey transmit zone.
+**Pass:** `depth: SONIQ z … mm: arrival … us x … m/s = … mm; offset …
+mm`. Look at `depth_<z>mm.png`: the red line should sit on the onset of
+the arrival, right after the grey transmit zone.
 
-The offset is the test of the time axis and the 114.3 µs
-trigger-to-emission delay:
-- **About 1–3 mm:** fine. That's the touch-off or tape-measure error of
-  the SONIQ z origin.
+**Several depths (recommended):** pass the SONIQ z positions to visit.
+The hydrophone moves to each one in turn and returns to where it started.
+
+```powershell
+.\.venv\Scripts\python scripts\soniq_dryrun.py depth --repeats 16 --depths 20 30 40 50
+```
+
+The step fits a straight line through arrival time against SONIQ z,
+which gives two numbers:
+- **The speed of sound**, from the slope. Compare it with SONIQ's water
+  value from its temperature, which is also logged. Expect them to agree
+  within a few m/s.
+- **The z offset**, from the intercept: true depth = SONIQ z + offset.
+
+`depth_fit.png` shows the points, the line and the residuals. Residuals
+should be under about 50 µm.
+
+The offset includes any error in the 114.3 µs trigger-to-emission delay
+(0.67 µs per mm), and arrival times alone cannot tell the two apart. So a
+steady offset at every depth (for example −0.9 mm) is either a SONIQ z
+origin about 0.9 mm off, or a delay about 0.6 µs off. To check which, set
+the z origin once by a mechanical touch-off of the hydrophone tip to the
+array face; whatever offset is then left is the delay.
+- **About 1–3 mm:** fine, within touch-off or tape-measure error.
 - **Larger:** the delay or the scope's "offset to first division" is
   wrong. Note the value. `--transmit-delay-us` can be adjusted.
 
-Add `--apply` to relabel SONIQ's z to the measured depth (no motion), the
+The search for the arrival starts 6 µs after the pulse ends, or 4 µs
+before the expected arrival if that is sooner. Below about 15 mm the
+arrival overlaps the transmit pickup, and the script warns you to shorten
+`--depth-duration-us`.
+
+Add `--apply` to relabel SONIQ's z by the offset (fitted offset if
+several depths were run). This doesn't move the hydrophone; it is the
 same as Position / Apply.
 
 ### Step 6: `shot`: do our cleaned values agree with SONIQ on the same data?

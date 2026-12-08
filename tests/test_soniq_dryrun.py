@@ -202,3 +202,25 @@ def test_scope_settings_restored_on_disconnect():
         assert fake.scope["tmode"] == "Normal"
     assert fake.scope["tmode"] == "Auto"
     assert fake.scope["tb"] == 50.0 and fake.scope["points"] == 1000
+
+
+def test_depth_skip_window_keeps_shallow_arrivals():
+    mod = _load_script()
+    assert mod._depth_skip_us(8.0, 13.4) == pytest.approx(9.4)   # 20 mm: arrival kept
+    assert mod._depth_skip_us(8.0, 33.6) == pytest.approx(14.0)  # 50 mm: full pickup margin
+    assert mod._depth_skip_us(8.0, 8.0) == pytest.approx(9.0)    # never inside the pulse
+
+
+def test_fake_depth_fit_over_several_depths(tmp_path, monkeypatch):
+    monkeypatch.setenv("MPLBACKEND", "Agg")
+    mod = _load_script()
+    mod.main(["depth", "--fake", "--out", str(tmp_path), "--arm-delay-s", "0.06", "--repeats", "2",
+              "--depths", "20", "30", "40", "50"])
+    (folder,) = [p for p in tmp_path.iterdir() if p.name.endswith("_fake")]
+    rows = (folder / "results.csv").read_text().splitlines()
+    assert len(rows) == 5  # header + all four depths, 20 mm included
+    fit = json.loads((folder / "depth_fit.json").read_text())
+    # The fake burst has a slow 4 us linear ramp, so the onset pick scatters
+    # by about 0.1 mm; the fit only has to land near the true values.
+    assert fit["sos_fit_m_s"] == pytest.approx(mod.SOS_DEFAULT, rel=0.02)
+    assert abs(fit["offset_fit_mm"]) < 0.5
