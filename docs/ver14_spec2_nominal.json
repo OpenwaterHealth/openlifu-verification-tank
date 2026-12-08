@@ -1,0 +1,26 @@
+{
+  "spec2_version": "SPEC-2 v8 (Matrix), items 10-13",
+  "status": "PLACEHOLDER: items 10 and 11 hold pre-2 Dec centre-focus values and are to be updated from the preliminary scans before VER-14 is executed (Q14-3). Edit this file to the released SPEC-2 version and record that version in the test record.",
+  "items": [
+    {"id": "SPEC-2 12.1", "label": "Acoustic working frequency", "key": "frequency_khz", "unit": "kHz", "min": 360, "max": 440, "rule": "simple", "uncertainty": "frequency", "source": "pulse step"},
+    {"id": "SPEC-2 11, 12.4", "label": "Time-averaged output power", "key": "power_w", "unit": "W", "nominal": 1.5, "tol_pct": 20, "rule": "simple", "uncertainty": "power_balance", "source": "balance (P_120)"},
+    {"id": "SPEC-2 10, 12.2", "label": "Maximum per-focus PNP (derated)", "key": "pnp_derated_max_mpa", "unit": "MPa", "nominal": 0.400, "tol_pct": 15, "rule": "simple", "uncertainty": "pressure", "source": "peaks"},
+    {"id": "SPEC-2 10, 12.2", "label": "Maximum per-focus MI (derated)", "key": "mi_derated_max", "unit": "", "nominal": 0.632, "tol_pct": 15, "rule": "simple", "uncertainty": "pressure", "source": "peaks"},
+    {"id": "SPEC-2 10, 12.3", "label": "Maximum per-focus ISPPA (derated)", "key": "isppa_derated_max_w_cm2", "unit": "W/cm2", "nominal": 5.333, "tol_pct": 30, "rule": "simple", "uncertainty": "intensity", "source": "peaks"},
+    {"id": "SPEC-2 10, 12.3", "label": "Spatial-peak ISPTA (derated)", "key": "ispta_derated_w_cm2", "unit": "W/cm2", "nominal": 0.8907, "tol_pct": 30, "rule": "simple", "uncertainty": "intensity", "source": "maps"},
+    {"id": "SPEC-2 10, 12.4", "label": "TIS", "key": "tis", "unit": "", "nominal": 1.81, "tol_pct": 20, "rule": "simple", "uncertainty": "tis", "source": "maps + power"},
+    {"id": "SPEC-2 11, 12.3", "label": "Effective intensity", "key": "i_e_w_cm2", "unit": "W/cm2", "nominal": 0.145, "tol_pct": 30, "rule": "simple", "uncertainty": "effective_intensity", "source": "11 mm plane + balance"},
+    {"id": "SPEC-2 11, 12.5", "label": "ERA-equivalent", "key": "era_cm2", "unit": "cm2", "nominal": 10.6, "tol_pct": 20, "rule": "simple", "uncertainty": "area", "source": "11 mm plane"},
+    {"id": "PRODREQ-12 p2", "label": "Effective intensity <= 3 W/cm2 (larger of balance and plane sum)", "key": "i_e_w_cm2", "unit": "W/cm2", "max": 3.0, "rule": "guarded", "uncertainty": "effective_intensity", "source": "11 mm plane + balance"},
+    {"id": "PRODREQ-12 p2", "label": "Spatial-peak ISPTA <= 3 W/cm2 (water)", "key": "ispta_w_cm2", "unit": "W/cm2", "max": 3.0, "rule": "guarded", "uncertainty": "intensity", "source": "maps"},
+    {"id": "PRODREQ-12 p2", "label": "Plane BNR <= 8 (11 mm plane)", "key": "bnr", "unit": "", "max": 8.0, "rule": "guarded", "uncertainty": "bnr", "source": "11 mm plane"},
+    {"id": "PRODREQ-12 p2", "label": "Single fault (35 V): ISPTA <= 3 W/cm2", "key": "ispta_sf_w_cm2", "unit": "W/cm2", "max": 3.0, "rule": "guarded", "uncertainty": "intensity", "source": "maps x (35/V)^2"},
+    {"id": "PRODREQ-12 p2", "label": "Single fault (35 V): effective intensity <= 3 W/cm2", "key": "i_e_sf_w_cm2", "unit": "W/cm2", "max": 3.0, "rule": "guarded", "uncertainty": "effective_intensity", "source": "x (35/V)^2"},
+    {"id": "PRODREQ-13; SPEC-2 13.1", "label": "Depth of the I_TA maximum below the pad (25 +/- 10 mm)", "key": "z_peak_below_pad_mm", "unit": "mm", "nominal": 25.0, "tol_abs": 10.0, "rule": "simple", "uncertainty": "position", "source": "axial maps"},
+    {"id": "PRODREQ-13; SPEC-2 13.2", "label": "-6 dB beamwidth, x (7 +/- 1 mm)", "key": "width_6db_x_mm", "unit": "mm", "nominal": 7.0, "tol_abs": 1.0, "rule": "simple", "uncertainty": "width", "source": "z_peak plane"},
+    {"id": "PRODREQ-13; SPEC-2 13.2", "label": "-6 dB beamwidth, y (7 +/- 1 mm)", "key": "width_6db_y_mm", "unit": "mm", "nominal": 7.0, "tol_abs": 1.0, "rule": "simple", "uncertainty": "width", "source": "z_peak plane"},
+    {"id": "PRODREQ-13; SPEC-2 13.3", "label": "-3 dB axial length (30 +/- 10 mm)", "key": "axial_length_3db_mm", "unit": "mm", "nominal": 30.0, "tol_abs": 10.0, "rule": "simple", "uncertainty": "axial_length", "source": "axial maps"},
+    {"id": "PRODREQ-14 p1; SPEC-2 13.4", "label": "I_TA outside the 10 x 10 mm square at z_peak, fraction of peak (< 0.5)", "key": "sidelobe_ratio", "unit": "", "max": 0.5, "rule": "simple", "uncertainty": "ratio", "source": "z_peak plane"},
+    {"id": "PRODREQ-14 p1; SPEC-2 13.5", "label": "Peak I_TA at z = 58 mm, fraction of the I_TA peak (< 0.85)", "key": "post_target_ratio", "unit": "", "max": 0.85, "rule": "simple", "uncertainty": "ratio", "source": "post-target plane"}
+  ]
+}

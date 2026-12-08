@@ -751,6 +751,7 @@ class FakeSoniq:
         #: DigitizeWaveform returns at once with a record of zeros
         self.flat = False
         self.pos = {0: 0.0, 1: 0.0, 2: 50.0}
+        self.label_off: dict = {}
         self.scope = dict(coupling="DC 1M", vdiv=0.02, inverted=False, bw=False, tb=20.0, delay=0.0,
                           points=10000, src=1, avg=1, avg_on=False, median=False, corr=False,
                           tsrc="External", tmode="Normal", slope=True, level=1.0)
@@ -810,9 +811,11 @@ class FakeSoniq:
     def GetOrientationYAxis(self): return 1
     def GetOrientationZAxis(self): return 2
     def GetUseMachineCoordinates(self): return True
-    def GetPosition(self, i): return self.pos[i]
-    def SetPosition(self, i, v): self.pos[i] = v
-    def PositionerMoveAbs(self, i, v): self.pos[i] = v
+    # pos is the physical stage position (what the field sees); SONIQ shows and
+    # moves in labels, pos + label_off. SetPosition relabels without moving.
+    def GetPosition(self, i): return self.pos[i] + self.label_off.get(i, 0.0)
+    def SetPosition(self, i, v): self.label_off[i] = v - self.pos[i]
+    def PositionerMoveAbs(self, i, v): self.pos[i] = v - self.label_off.get(i, 0.0)
     def PositionerMoveRel(self, i, v): self.pos[i] += v
     # scope
     def GetScopeModel(self): return "PS5244A-fake"

@@ -51,6 +51,8 @@ class ShotTiming:
     first_arrival_us: float
     last_arrival_us: float
     max_delay_us: float
+    #: first element starts firing (a preset's delays start above 0; plane waves at 0)
+    emission_start_us: float = 0.0
 
 
 @dataclass
@@ -221,7 +223,7 @@ def analyze_shot(wf: Waveform, timing: ShotTiming, *, transmit_delay_us: float,
         r.prms_mpa = float(np.sqrt(ms_body))
         r.isppa_w_cm2 = ms_body * 1e12 / rho_c / 1e4
         # Effective pulse length from the whole arrival, less the in-band pickup power.
-        noise = (t > 1.0) & (t < timing.first_arrival_us - 1.0)
+        noise = (t > max(1.0, timing.emission_start_us + 0.5)) & (t < timing.first_arrival_us - 1.0)
         a0 = timing.first_arrival_us - ARRIVAL_PAD_US
         a1 = timing.last_arrival_us + timing.duration_us + RINGDOWN_US
         if noise.sum() >= MIN_BASELINE_SAMPLES and t[0] <= a0 and t[-1] >= a1:
@@ -239,6 +241,52 @@ def analyze_shot(wf: Waveform, timing: ShotTiming, *, transmit_delay_us: float,
     arrays["neg_peaks"] = (neg["peak_t_us"], -neg["peak_values"])
     arrays["pos_peaks"] = (pos["peak_t_us"], pos["peak_values"])
     return r, arrays
+
+
+RINGUP_US = 5.0  # after the last wavefront arrives, before the body is steady
+
+
+def emission_window_intensity(arrays: dict, timing: ShotTiming, *, frequency_kHz: float,
+                              rho_c: float = RHO_C_WATER) -> dict:
+    """Pulse-average intensity of the steady body, for points with no clean window.
+
+    Close to the array (the 11 mm plane) transmission is still going on for
+    most of the arrival, so the pickup-free clean window holds under 3 cycles.
+    Here the body is taken over the whole steady part of the arrival, from
+    RINGUP_US after the last wavefront arrives to 3 us before the first one
+    stops, on the band-passed pressure. Pickup is in the same band, so its
+    power, measured between the start of emission and the first arrival
+    (pickup, no sound yet), is subtracted for the part of the window during
+    which an element is still transmitting. This assumes the pickup and the
+    sound are uncorrelated; VER-14 checks the method against the clean
+    window wherever both exist.
+    """
+    t, pf = arrays["t_us"], arrays["p_filt_mpa"]
+    period = 1000.0 / frequency_kHz
+    out = {"isppa_em_w_cm2": float("nan"), "em_window_cycles": 0.0, "em_noise_fraction": float("nan"),
+           "em_flag": ""}
+    lo = timing.last_arrival_us + RINGUP_US
+    hi = timing.first_arrival_us + timing.duration_us - 3.0
+    n_cyc = int(np.floor((hi - lo) / period))
+    if n_cyc < 3:
+        out["em_flag"] = f"steady body under 3 cycles ({max(hi - lo, 0) / period:.1f})"
+        return out
+    if lo < t[0] or lo + n_cyc * period > t[-1]:
+        out["em_flag"] = "steady body outside the record"
+        return out
+    body = (t >= lo) & (t < lo + n_cyc * period)
+    noise = (t > timing.emission_start_us + 0.5) & (t < timing.first_arrival_us - 0.5)
+    if (timing.first_arrival_us - 0.5) - (timing.emission_start_us + 0.5) < period:
+        out["em_flag"] = "under one cycle between emission and arrival to measure the pickup"
+        return out
+    ms_noise = float(np.mean(pf[noise] ** 2))
+    emitting = body & (t <= timing.duration_us + timing.max_delay_us)
+    frac_emitting = float(emitting.sum()) / float(body.sum())
+    ms_raw = float(np.mean(pf[body] ** 2))
+    ms = ms_raw - ms_noise * frac_emitting
+    out.update(isppa_em_w_cm2=ms * 1e12 / rho_c / 1e4, em_window_cycles=float(n_cyc),
+               em_noise_fraction=float(ms_noise * frac_emitting / ms_raw) if ms_raw > 0 else float("nan"))
+    return out
 
 
 def plot_shot(arrays: dict, result: ShotResult, path, title: str = "") -> None:
