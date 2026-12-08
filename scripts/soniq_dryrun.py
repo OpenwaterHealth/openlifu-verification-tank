@@ -328,10 +328,11 @@ def _shoot(soniq, tx, out: StepDir, *, focus, label: str, repeats: int, v_per_mp
     args = out.args
     hydrophone = hydrophone or _hydrophone_in_array_frame(soniq, args)
     timing = tx.timing(focus, hydrophone, args.duration_us)
-    rows = []
+    rows, records = [], []
     for k in range(repeats):
         wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.arm_delay_s,
                                refire_after_s=args.refire_after_s, max_fires=args.max_fires)
+        records.append(wf.volts)
         if k == 0:
             _check_resolution(wf)
         res, arrays = analyze_shot(wf, timing, transmit_delay_us=args.transmit_delay_us,
@@ -349,6 +350,7 @@ def _shoot(soniq, tx, out: StepDir, *, focus, label: str, repeats: int, v_per_mp
             plot_shot(arrays, res, out.path / f"{label}.png", title=label)
         if res.flags:
             logger.warning("%s #%d: %s", label, k, "; ".join(res.flags))
+    _check_identical(records, label)
     return rows
 
 
@@ -465,6 +467,7 @@ def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: floa
         traces.append(wf.volts - wf.volts[t < -0.5].mean())
         out.add_shot(wf, {"label": f"depth_{z_label:g}", "repeat": k, "capture": cap})
     bits = _check_resolution(wf)
+    _check_identical(traces, f"depth {z_label:g} mm")
     traces = np.array(traces)
     aligned, lags = align_pulse_traces(traces, dt_s=(t[1] - t[0]) * 1e-6,
                                        max_shift_samples=int(0.5 / (t[1] - t[0])))
@@ -489,6 +492,15 @@ def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: floa
 
 
 _RES_WARNED = False
+
+
+def _check_identical(records, what: str) -> None:
+    """Repeats that are bit-for-bit identical are either a stale record handed
+    back again or a record too coarse to show any noise: neither is a measurement."""
+    if len(records) >= 2 and all(np.array_equal(records[0], r) for r in records[1:]):
+        logger.warning("CHECK: %s: all %d records are bit-for-bit identical. Either SONIQ is "
+                       "returning an old record or the scope is too coarse to show noise "
+                       "(see the resolution line)", what, len(records))
 
 
 def _check_resolution(wf) -> float:

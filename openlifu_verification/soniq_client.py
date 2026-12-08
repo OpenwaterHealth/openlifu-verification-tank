@@ -576,8 +576,13 @@ def capture_shot(soniq: SoniqClient, fire: Callable[[], None], *, arm_delay_s: f
     t0 = time.perf_counter()
     fire_times: list[float] = []
     empties: list[dict] = []
+    expected_points = int(soniq.call("GetScopePoints"))
     while True:
         t_arm = time.perf_counter() - t0
+        # Clear first: SONIQ can return from DigitizeWaveform without acquiring and
+        # leave the previous record in place (bench, 8 Dec: a record taken with the
+        # 50 mm settings came back in the 30 mm run, 1.35 us out on the time axis).
+        soniq.call("ClearWaveform")
         fut = soniq.digitize_async()
         time.sleep(arm_delay_s)
         fires_before = len(fire_times)
@@ -592,7 +597,11 @@ def capture_shot(soniq: SoniqClient, fire: Callable[[], None], *, arm_delay_s: f
             fut.result(timeout=max(0.0, timeout_s - (time.perf_counter() - t0)))
         except TimeoutError as e:
             raise SoniqError(f"no record after {len(fire_times)} fires") from e
-        if soniq.waveform_points() > 0:
+        n = soniq.waveform_points()
+        if n > 0 and n != expected_points:
+            raise SoniqError(f"SONIQ returned a {n}-point record but the scope is set to {expected_points} "
+                             "points: it is a stale record from earlier settings, not this shot")
+        if n > 0:
             break
         # SONIQ's DigitizeWaveform can return with an empty record (its own
         # trigger wait ran out): treat it as a missed trigger and re-arm.
@@ -630,6 +639,8 @@ class FakeSoniq:
         self.arm_latency_s = arm_latency_s
         #: like the real SONIQ: return an empty record if no trigger within this time
         self.empty_after_s = empty_after_s
+        #: imitate a SONIQ that ignores ClearWaveform and returns the old record
+        self.stale = False
         self.pos = {0: 0.0, 1: 0.0, 2: 50.0}
         self.scope = dict(coupling="DC 1M", vdiv=0.02, inverted=False, bw=False, tb=20.0, delay=0.0,
                           points=10000, src=1, avg=1, avg_on=False, median=False, corr=False,
@@ -764,12 +775,16 @@ class FakeSoniq:
     # waveform
     def SetWaveformAutoscale(self, v): pass
     def GetWaveformAutoscale(self): return False
-    def ClearWaveform(self): self._record = None
+    def ClearWaveform(self):
+        if not self.stale:
+            self._record = None
     def GetDataValid(self): return self._record is not None
     def GetDataType(self): return "Waveform"
 
     def DigitizeWaveform(self):
         import time
+        if self.stale and self._record is not None:
+            return
         self._fired.clear()
         time.sleep(self.arm_latency_s)
         self._armed.set()

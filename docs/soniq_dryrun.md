@@ -283,6 +283,13 @@ few mV. The transmit pickup may clip at that range, which does no harm.
 In the pick, anything within 2 digitizer steps of zero is ignored, so a
 coarse record's single-step blips are not taken as the onset.
 
+Stale records: SONIQ can return from an acquisition without taking a new
+record and hand back the previous one. On 8 Dec a record taken with the
+50 mm settings came back in a 30 mm run, and read as 47.7 mm. Before each
+acquisition the script now clears SONIQ's waveform. It refuses a record
+whose point count doesn't match the current settings, and warns if every
+repeat is bit-for-bit identical.
+
 Checks the step logs:
 - each move's time (`moved z … in … s`);
 - `CHECK` if a depth reads more than 3 mm off, which means the

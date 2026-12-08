@@ -260,3 +260,23 @@ def test_depth_pick_survives_8_bit_records(tmp_path, monkeypatch):
     for r in rows:
         assert abs(float(r["offset_mm"])) < 0.4
     assert "8 bits" in (folder / "log.txt").read_text()
+
+
+def test_stale_record_from_other_settings_is_refused():
+    fake = FakeSoniq(lambda t, pos: np.ones_like(t) * 0.01)
+    with SoniqClient(fake) as s:
+        wf, _ = capture_shot(s, fake.fire, arm_delay_s=0.06)  # fresh record, 10000 points
+        fake.stale = True
+        s.call("SetScopePoints", 1563)
+        with pytest.raises(SoniqError, match="stale"):
+            capture_shot(s, fake.fire, arm_delay_s=0.06)
+
+
+def test_capture_clears_the_previous_record():
+    fake = FakeSoniq(lambda t, pos: np.ones_like(t) * 0.01, empty_after_s=0.1)
+    with SoniqClient(fake) as s:
+        capture_shot(s, fake.fire, arm_delay_s=0.06)
+        # Nothing fires now: the old record must not come back as this shot.
+        with pytest.raises(SoniqError, match="empty record"):
+            capture_shot(s, lambda: None, arm_delay_s=0.02, refire_after_s=0.05, max_fires=2,
+                         timeout_s=2.0)
