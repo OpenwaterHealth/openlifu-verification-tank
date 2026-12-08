@@ -152,8 +152,11 @@ def _summary(rows: list[dict], key: str) -> str:
     vals = np.array([r[key] for r in rows if isinstance(r.get(key), (int, float)) and np.isfinite(r[key])])
     if not vals.size:
         return f"{key}: no values"
-    return (f"{key}: median {np.median(vals):.4g}, min {vals.min():.4g}, max {vals.max():.4g}, "
-            f"spread {100 * (vals.max() - vals.min()) / np.median(vals):.2f} % (n={vals.size})")
+    med, rng = np.median(vals), vals.max() - vals.min()
+    # A percentage spread means nothing for values that sit near zero (baseline, offsets).
+    spread = (f"spread {100 * rng / abs(med):.2f} %" if abs(med) > rng
+              else f"range {rng:.4g}")
+    return f"{key}: median {med:.4g}, min {vals.min():.4g}, max {vals.max():.4g}, {spread} (n={vals.size})"
 
 
 # ---------------------------------------------------------------- transmitter
@@ -568,8 +571,9 @@ def step_shot(soniq, tx, args, out: StepDir, v_per_mpa):
                         long_tail=args.duration_us > LONG_PULSE_US)
     tx.configure(voltage=args.voltage, duration_us=args.duration_us, focus=focus)
     rows = _shoot(soniq, tx, out, focus=focus, label="shot", repeats=args.repeats, v_per_mpa=v_per_mpa)
-    for key in ("pnp_mpa", "ppp_mpa", "soniq_pnp_mpa", "whole_record_pnp_mpa", "baseline_kpa",
-                "data_path_ratio"):
+    for key in ("pnp_mpa", "ppp_mpa", "prms_mpa", "isppa_w_cm2", "isppa_from_pnp_w_cm2",
+                "soniq_pnp_mpa", "whole_record_pnp_mpa", "baseline_kpa", "noise_inband_kpa_rms",
+                "effective_pulse_us", "ringup_shortfall_us", "data_path_ratio"):
         logger.info("shot: %s", _summary(rows, key))
     ratios = [r["data_path_ratio"] for r in rows if np.isfinite(r["data_path_ratio"])]
     if ratios:
