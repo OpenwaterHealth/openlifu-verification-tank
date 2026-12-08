@@ -344,6 +344,7 @@ def _shoot(soniq, tx, out: StepDir, *, focus, label: str, repeats: int, v_per_mp
         row = {"label": label, "repeat": k, "focus_x": focus[0], "focus_y": focus[1],
                "focus_z": focus[2], "hyd_x": hydrophone[0], "hyd_y": hydrophone[1],
                "hyd_z": hydrophone[2], "fires": cap["fires"], "record_s": round(cap["record_s"], 3),
+               "pickup_onset_us": cap["pickup_onset_us"],
                **{k2: v for k2, v in res.as_dict().items() if k2 != "flags"},
                "flags": "; ".join(res.flags), **(extra or {})}
         rows.append(row)
@@ -355,7 +356,11 @@ def _shoot(soniq, tx, out: StepDir, *, focus, label: str, repeats: int, v_per_mp
         if res.flags:
             logger.warning("%s #%d: %s", label, k, "; ".join(res.flags))
     soniq.idle()  # Auto while the next point is set up
-    _check_pickup(onsets, label)
+    # No pickup CHECK here: with long pulses on 20 mV/div the single-record
+    # estimate hops between cycles of the switching ripple (bench, 8 Dec:
+    # -8.95..+3.93 us in a line). The depth step's short-pulse check is the one
+    # that holds (0.00 us, spread under 0.2 us); the values stay in the rows.
+    logger.debug("%s: pickup onsets %s", label, onsets)
     _check_identical(records, label)
     return rows
 
@@ -792,10 +797,16 @@ def step_line(soniq, tx, args, out: StepDir, v_per_mpa):
             native = soniq.scan_1d(axis=args.axis, start_mm=start[args.axis] + offsets[0],
                                    end_mm=start[args.axis] + offsets[-1], points=len(offsets),
                                    params=(PARAM_PNP, PARAM_PPP), record_waveforms=True)
-            soniq.save_as(str(out.path / "soniq_native_1d.snq"))
         finally:
             tx.stop()
         out.json("soniq_native_1d.json", native)
+        # SONIQ's own file, for opening in SONIQ. SONIQ.exe has its own working
+        # folder, so a relative path fails (bench, 8 Dec: SaveFileAs returned 51).
+        try:
+            soniq.save_as(str((out.path / "soniq_native_1d.snq").resolve()))
+        except SoniqError as e:
+            logger.warning("SONIQ could not save its own copy of the 1D scan (%s); the data is in "
+                           "soniq_native_1d.json", e)
     _plot_line(scripted, native, start[args.axis], out.path / "line.png")
     if native is not None:
         s = np.array([r[2] for r in scripted])

@@ -932,7 +932,9 @@ class FakeSoniq:
             return float(v.max()) / self.v_per_mpa
         raise SoniqError(p)
 
-    def SaveFileAs(self, p): return 1
+    def SaveFileAs(self, p):  # bench, 8 Dec: a relative path returned 51
+        import os
+        return 1 if os.path.isabs(p) else 51
     def AddComment(self, p): pass
 
     # 1D scan: the transmitter runs continuously, so every point records at once.
