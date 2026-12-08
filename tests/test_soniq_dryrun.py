@@ -136,7 +136,7 @@ def test_fake_steps_run(tmp_path, step, extra, monkeypatch):
     if step == "depth":
         rows = (folder / "results.csv").read_text().splitlines()
         z = float(dict(zip(rows[0].split(","), rows[1].split(",")))["offset_mm"])
-        assert abs(z) < 0.1
+        assert abs(z) < 0.3  # fake noise with 4 repeats; picker scatter ~0.1-0.2 mm
     if step == "shot":
         mod.main(["analyze", "--folder", str(folder)])
         assert any(p.name.endswith("_reanalysis") for p in folder.iterdir())
@@ -214,13 +214,13 @@ def test_depth_skip_window_keeps_shallow_arrivals():
 def test_fake_depth_fit_over_several_depths(tmp_path, monkeypatch):
     monkeypatch.setenv("MPLBACKEND", "Agg")
     mod = _load_script()
-    mod.main(["depth", "--fake", "--out", str(tmp_path), "--arm-delay-s", "0.06", "--repeats", "2",
+    mod.main(["depth", "--fake", "--out", str(tmp_path), "--arm-delay-s", "0.06", "--repeats", "8",
               "--depths", "20", "30", "40", "50"])
     (folder,) = [p for p in tmp_path.iterdir() if p.name.endswith("_fake")]
     rows = (folder / "results.csv").read_text().splitlines()
     assert len(rows) == 5  # header + all four depths, 20 mm included
     fit = json.loads((folder / "depth_fit.json").read_text())
-    # The fake burst has a slow 4 us linear ramp, so the onset pick scatters
-    # by about 0.1 mm; the fit only has to land near the true values.
-    assert fit["sos_fit_m_s"] == pytest.approx(mod.SOS_DEFAULT, rel=0.02)
-    assert abs(fit["offset_fit_mm"]) < 0.5
+    # 20 mm runs with a shortened pulse; all four must land on one line.
+    assert fit["sos_fit_m_s"] == pytest.approx(mod.SOS_DEFAULT, rel=0.01)
+    assert abs(fit["offset_fit_mm"]) < 0.3
+    assert fit["residual_rms_um"] < 100

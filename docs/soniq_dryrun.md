@@ -263,10 +263,21 @@ array face; whatever offset is then left is the delay.
 - **Larger:** the delay or the scope's "offset to first division" is
   wrong. Note the value. `--transmit-delay-us` can be adjusted.
 
-The search for the arrival starts 6 µs after the pulse ends, or 4 µs
-before the expected arrival if that is sooner. Below about 15 mm the
-arrival overlaps the transmit pickup, and the script warns you to shorten
-`--depth-duration-us`.
+Shallow depths: the transmit pickup rings for a few µs after the pulse
+ends. At 20 mm an 8 µs pulse's pickup runs into the arrival, and the
+picker took a pickup lobe as the onset, one period (2.5 µs, about 3.7 mm)
+early. So when the arrival comes less than 10 µs after the pulse would
+end, the step shortens the pulse to whole cycles (one cycle, 2.5 µs, at
+20 mm) and logs `pulse shortened`.
+
+Checks the step logs:
+- each move's time (`moved z … in … s`);
+- `CHECK` if a depth reads more than 3 mm off, which means the
+  hydrophone isn't where SONIQ says, or the pick is on the wrong feature;
+- `CHECK` with the residual at each depth if the fit's residuals are
+  over 100 µm.
+
+Look at that depth's png before trusting the fit.
 
 Add `--apply` to relabel SONIQ's z by the offset (fitted offset if
 several depths were run). This doesn't move the hydrophone; it is the

@@ -270,7 +270,8 @@ class FakeWorld:
             a0, a1, md = self.focus_timing_us(fx, fy, fz, hydrophone_mm=h)
         D = s["duration"]
         t = t_trig - td
-        env = np.clip((t - a0) / 4.0, 0, 1) * np.clip((a1 + D - t) / 4.0, 0, 1)
+        ramp = 1.5  # us: ring-up/down of a few cycles, like the array
+        env = np.clip((t - a0) / ramp, 0, 1) * np.clip((a1 + D - t) / ramp, 0, 1)
         ph = 2 * np.pi * f * (t - a0)
         p = amp * env * (np.sin(ph) + 0.03 * (1 - np.cos(2 * ph)))  # mild +PPP asymmetry
         v = p * self.v_per_mpa
@@ -482,28 +483,52 @@ def step_depth(soniq, tx, args, out: StepDir, v_per_mpa):
     soniq.configure(scope_config_from_args(args), freq_MHz=args.frequency_khz / 1000.0, prf_Hz=50.0)
     c_soniq = soniq.call("GetVelocity")
     c = args.sos or c_soniq
-    tx.configure(voltage=args.voltage, duration_us=dur, focus=(0.0, 0.0, 1e6))
     start = soniq.position()
     depths = args.depths or [start["z"]]
     rows = []
+    period = 1000.0 / args.frequency_khz
+    configured = None
     try:
         for z in depths:
             if args.depths:
+                z_before = soniq.position()["z"]
+                t0 = time.perf_counter()
                 soniq.move_abs(z=float(z))
+                move_s = time.perf_counter() - t0
+                logger.info("depth: moved z %.3f -> %.3f mm in %.2f s", z_before, float(z), move_s)
+                if abs(float(z) - z_before) > 1.0 and move_s < 0.2:
+                    logger.warning("CHECK: a %.1f mm move returned in %.2f s; the positioner may still "
+                                   "be moving", abs(float(z) - z_before), move_s)
             z_soniq = soniq.position()["z"]
+            # Shallow depths: shorten the pulse (whole cycles) so its pickup has rung
+            # down 10 us before the arrival; otherwise a pickup lobe is taken as the onset.
+            tof_guess = z_soniq * 1e-3 / c * 1e6
+            d = dur
+            if tof_guess - 10.0 < dur:
+                d = max(period, np.floor((tof_guess - 10.0) / period) * period)
+                logger.info("depth %.1f mm: pulse shortened %.1f -> %.1f us to clear the pickup",
+                            z_soniq, dur, d)
+            if configured != d:
+                tx.configure(voltage=args.voltage, duration_us=d, focus=(0.0, 0.0, 1e6))
+                configured = d
             res, t, mean, skip, lag_ns = _measure_arrival(soniq, tx, args, out, z_label=z_soniq,
-                                                          dur=dur, c_guess=c)
+                                                          dur=d, c_guess=c)
             if res is None:
                 logger.error("depth %.2f mm: no arrival found after %.1f us - CHECK signal / record window",
                              z_soniq, skip)
                 continue
             z_meas = res.arrival_us * c * 1e-3
             row = {"soniq_z_mm": z_soniq, "arrival_us": res.arrival_us, "skip_us": skip, "sos_m_s": c,
-                   "z_measured_mm": z_meas, "offset_mm": z_meas - z_soniq, "lag_spread_ns": lag_ns}
+                   "z_measured_mm": z_meas, "offset_mm": z_meas - z_soniq, "lag_spread_ns": lag_ns,
+                   "pulse_us": d}
             rows.append(row)
             out.rows.append(row)
             logger.info("depth: SONIQ z %.3f mm: arrival %.3f us x %.1f m/s = %.3f mm; offset %+.3f mm",
                         z_soniq, res.arrival_us, c, z_meas, z_meas - z_soniq)
+            if abs(z_meas - z_soniq) > 3.0:
+                logger.warning("CHECK: depth %.1f mm reads %+.1f mm off. Either the hydrophone is not "
+                               "where SONIQ says (check its z on the ruler) or the pick is on the wrong "
+                               "feature (see depth_%.1fmm.png)", z_soniq, z_meas - z_soniq, z_soniq)
             _plot_depth(t, mean, res, out.path / f"depth_{z_soniq:.1f}mm.png")
     finally:
         if args.depths:
@@ -523,6 +548,10 @@ def step_depth(soniq, tx, args, out: StepDir, v_per_mpa):
                     "z offset %+.3f mm (true z = SONIQ z + offset); residual RMS %.0f um",
                     len(rows), c_fit, c_soniq, offset, fit["residual_rms_um"])
         _plot_depth_fit(zs, ta, slope, icpt, fit, out.path / "depth_fit.png")
+        if fit["residual_rms_um"] > 100:
+            per = ", ".join(f"{z:g} mm {r:+.0f} um" for z, r in zip(zs, resid_um))
+            logger.warning("CHECK: fit residuals too large (%s); a depth is mispicked - see its png and "
+                           "re-run without it", per)
     if args.apply and rows:
         off = fit["offset_fit_mm"] if fit else rows[0]["offset_mm"]
         z_now = soniq.position()["z"]
