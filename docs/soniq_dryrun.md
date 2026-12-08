@@ -466,3 +466,63 @@ Each folder holds:
 - **The 11 mm plane:** a second method there, where the clean window is
   under 3 cycles. Such records are flagged.
 - **Validation:** formal validation of the script as test software.
+
+## 7. Carry into the scripted VER-14 / VER-15 procedure
+
+What the 7–8 Dec bench runs taught, to build into the real procedure:
+
+**Order of setup**
+1. Start deep, at 40–50 mm.
+2. Calibrate depth with plane waves at 30, 40 and 50 mm: the full 8 µs
+   pulse, 30 V, 16 repeats. Fit the speed of sound and the z offset
+   together, check that the residual is under 100 µm, then relabel z
+   (`--apply`).
+3. Then search x/y at the focus to align (SONIQ Search / Align Beam, or
+   `align`), and set x/y to 0, 0 there.
+4. Only then move to the measurement depths.
+
+**Shallow depths (under about 25 mm)**
+- Don't use plane waves there for depth. No element sits on the array
+  axis, so the arrival starts with the four nearest elements and builds
+  up over a few µs. The pulse also has to be cut to one cycle to clear
+  the transmit pickup. At 20 mm the pick landed one period late
+  (+4.8 mm).
+- Use the deep calibration, and focused pulses for measurements at
+  shallow depth. A matched filter (`plane_wave_match.py`, in progress for
+  155 kHz) could add a shallow check later; it needs a 400 kHz template
+  for each pulse length.
+- The first arrival comes from elements about 2.5 mm off axis in x and
+  y. That lengthens the path by about 0.2 mm at 30 mm and 0.13 mm at
+  50 mm, and the fit takes up most of it.
+
+**Scope and trigger (SONIQ + PicoScope 5000)**
+- **Resolution:** 14 bits, set by hand in SONIQ's scope dialog; the API
+  cannot set it. SONIQ falls back to 8 bits, apparently whenever a
+  channel's probe or inversion is written. Check the
+  `scope resolution seen in the record` line on every run, and refuse
+  data under about 12 bits.
+- **Trigger channel B:** a clean trigger source, not inverted, 1x probe.
+  The check that trigger and transmit delay are right is the median
+  `transmit pickup starts at` line: 0.00 µs, spread under 0.2 µs, after
+  the trigger fix.
+- **Trigger mode:** Normal only while records are taken, Auto between
+  (moves, a new pulse). Otherwise SONIQ times out in the gap.
+- **Unusable records:** refuse empty, flat (scope stopped) and repeated
+  (old record) records.
+- **Late arming:** the scope can arm late after a settings change, so
+  keep firing about every 0.5 s for up to about 4 s. That is inside
+  SONIQ's own wait of about 5 s.
+- **Record length:** the point count SONIQ reports is the requested one,
+  not what the PicoScope took. Don't use it as a check.
+
+**Signal processing**
+- **Depth pick:** level the trace on the quiet stretch just after the
+  skip, as `calibrate_hydrophone_depth` does, because the firing step
+  leaves a decaying offset. Search after that stretch, and refuse an
+  onset at the start of the search.
+- **Short pulses:** the SDK floors duration × frequency to whole cycles,
+  so ask for n + ½ cycles to get n.
+- **Intensity:** follow the Q14-5 method on the review page. That is the
+  band-passed mean square over whole cycles of the clean window,
+  effective pulse length from in-band noise, and PNP/PPP from the
+  unfiltered per-cycle peaks.
