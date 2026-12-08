@@ -123,12 +123,16 @@ and a plane-wave arrival is only about 5 mV.
 and to a 10x probe. Inverted, a rising-edge trigger fires on the console
 pulse's falling edge; at 10x, the trigger level is a tenth of what SONIQ
 shows. When the trigger source is a scope channel, each step sets that
-channel to not inverted and 1x. It also sets the hydrophone channel to 1x.
+channel to not inverted and 1x, writing only a setting that differs:
+after those writes SONIQ came back at 8 bits (8 Dec), so check the
+resolution again if the log shows `SONIQ channel … ->` lines. It also sets the hydrophone channel to 1x.
 It keeps those two settings when it puts SONIQ's other settings back. The
 `SONIQ trigger:` log line shows what SONIQ reads back.
 
-**Trigger mode between runs.** Each step sets SONIQ's trigger mode to
-Normal while it runs. When it connects, it saves SONIQ's scope settings,
+**Trigger mode.** Each step sets SONIQ's trigger mode to Normal only
+while it takes a batch of records, and back to Auto between batches
+(moves, a new pulse). Left in Normal through that gap, about 9 s, SONIQ's
+own acquisition timed out (8 Dec). When it connects, it saves SONIQ's scope settings,
 and before it disconnects it loads them back (log lines
 `SONIQ scope settings saved` / `restored`). Leave SONIQ in **Auto**
 trigger mode before a step, so that when SONIQ takes the scope back it

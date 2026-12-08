@@ -204,7 +204,7 @@ def test_scope_settings_restored_on_disconnect():
     fake.scope.update(tmode="Auto", tb=50.0, points=1000)
     with SoniqClient(fake) as s:
         s.configure(ScopeConfig(timebase_us=10.0, points=10000), freq_MHz=0.4, prf_Hz=50.0)
-        assert fake.scope["tmode"] == "Normal"
+        assert fake.scope["tb"] == 10.0  # configured; trigger mode is Normal only while capturing
     assert fake.scope["tmode"] == "Auto"
     assert fake.scope["tb"] == 50.0 and fake.scope["points"] == 1000
 
@@ -372,3 +372,40 @@ def test_trigger_channel_set_not_inverted_1x_and_kept_after_restore():
         assert rb["probe"] == 1.0
         assert not any("trigger_channel" in m or "probe" in m for m in rb["mismatches"])
     assert fake.chan[2] == {"inverted": False, "probe": 1.0}
+
+
+def test_scope_waits_in_auto_between_batches():
+    """Bench, 8 Dec: in Normal through a move and a new pulse (about 9 s) SONIQ's
+    own acquisition timed out between depths. Normal only while capturing."""
+    from openlifu_verification.soniq_client import ScopeConfig
+    fake = FakeSoniq(_noise)
+    modes = []
+    orig = fake.DigitizeWaveform
+
+    def digitize():
+        modes.append(fake.scope["tmode"])
+        return orig()
+
+    fake.DigitizeWaveform = digitize
+    with SoniqClient(fake) as s:
+        s.configure(ScopeConfig(channel=1), freq_MHz=0.4, prf_Hz=50)
+        assert fake.scope["tmode"] == "Auto"
+        capture_shot(s, fake.fire, arm_delay_s=0.06)
+        s.idle()
+        assert fake.scope["tmode"] == "Auto"
+    assert modes == ["Normal"]
+
+
+def test_channel_settings_written_only_when_they_differ():
+    """Writing probe/inversion seems to re-open the PicoScope at 8 bits."""
+    from openlifu_verification.soniq_client import ScopeConfig
+    fake = FakeSoniq(_noise)
+    fake.scope.update(tsrc="Channel2")
+    fake.chan = {1: {"probe": 1.0}, 2: {"inverted": False, "probe": 1.0}}
+    writes = []
+    for name in ("SetScopeProbe", "SetScopeInverted"):
+        orig = getattr(fake, name)
+        setattr(fake, name, lambda ch, v, _o=orig, _n=name: (writes.append((_n, ch)), _o(ch, v)))
+    with SoniqClient(fake) as s:
+        s.configure(ScopeConfig(channel=1), freq_MHz=0.4, prf_Hz=50)
+    assert writes == []

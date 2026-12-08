@@ -354,6 +354,7 @@ def _shoot(soniq, tx, out: StepDir, *, focus, label: str, repeats: int, v_per_mp
             plot_shot(arrays, res, out.path / f"{label}.png", title=label)
         if res.flags:
             logger.warning("%s #%d: %s", label, k, "; ".join(res.flags))
+    soniq.idle()  # Auto while the next point is set up
     _check_pickup(onsets, label)
     _check_identical(records, label)
     return rows
@@ -506,6 +507,7 @@ def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: floa
         t = wf.time_from_trigger_us() - args.transmit_delay_us
         traces.append(wf.volts - wf.volts[t < -0.5].mean())
         out.add_shot(wf, {"label": f"depth_{z_label:g}", "repeat": k, "capture": cap})
+    soniq.idle()  # Auto while the next depth is set up
     bits = _check_resolution(wf)
     _check_pickup(onsets, f"depth {z_label:g} mm")
     _check_identical(traces, f"depth {z_label:g} mm")

@@ -299,6 +299,8 @@ class SoniqClient:
         self.offset_to_first_div_us = 0.0
         self._saved_scope: Optional[str] = None
         self._saved_trigger_mode: Optional[str] = None
+        self._capture_mode = "Normal"
+        self._mode_now: Optional[str] = None
         #: scope channel the trigger is wired to (set to not inverted, 1x), if any
         self._trigger_channel: Optional[int] = None
         #: samples of the last record taken; a new record identical to it is stale
@@ -366,8 +368,7 @@ class SoniqClient:
             if self._saved_trigger_mode:
                 self.call("SetScopeTriggerMode", self._saved_trigger_mode)
             if self._trigger_channel is not None:  # a correction, not a preference: keep it
-                self.call("SetScopeInverted", self._trigger_channel, False)
-                self.call("SetScopeProbe", self._trigger_channel, 1.0)
+                self._set_channel(self._trigger_channel, inverted=False, probe=1.0)
             logger.info("SONIQ scope settings restored (trigger mode %s)", self.call("GetScopeTriggerMode"))
         except Exception as e:  # noqa: BLE001 - still close the connection
             logger.warning("could not restore SONIQ scope settings: %s", e)
@@ -454,8 +455,8 @@ class SoniqClient:
         c("SetScopeCoupling", ch, cfg.coupling)
         c("SetScopeSensitivity", ch, cfg.volts_per_div)
         c("SetScopeOffset", ch, 0.0)
-        c("SetScopeInverted", ch, cfg.inverted)
-        c("SetScopeProbe", ch, 1.0)  # the hydrophone preamp drives the BNC directly
+        # the hydrophone preamp drives the BNC directly: 1x
+        self._set_channel(ch, inverted=cfg.inverted, probe=1.0)
         c("SetScopeBWLimited", ch, cfg.bw_limited)
         c("SetScopeTimebase", cfg.timebase_us)
         c("SetScopeDelay", cfg.delay_us)
@@ -463,6 +464,7 @@ class SoniqClient:
         if cfg.trigger_source is not None:
             c("SetScopeTriggerSource", cfg.trigger_source)
         c("SetScopeTriggerMode", cfg.trigger_mode)
+        self._capture_mode = self._mode_now = cfg.trigger_mode
         if cfg.trigger_rising is not None:
             c("SetScopeTriggerSlope", cfg.trigger_rising)
         if cfg.trigger_level_v is not None:
@@ -478,8 +480,7 @@ class SoniqClient:
         trig_src = str(c("GetScopeTriggerSource"))
         trig_ch = int(trig_src[-1]) if trig_src.lower().startswith("channel") else None
         if trig_ch is not None and trig_ch != ch:
-            c("SetScopeInverted", trig_ch, False)
-            c("SetScopeProbe", trig_ch, 1.0)
+            self._set_channel(trig_ch, inverted=False, probe=1.0)
             self._trigger_channel = trig_ch
         rb = self.read_scope(ch)
         if trig_ch is not None and trig_ch != ch:
@@ -517,7 +518,35 @@ class SoniqClient:
                     f"; channel {trig_ch} set to not inverted, 1x probe (reads "
                     f"{'inverted' if rb['trigger_channel_inverted'] else 'not inverted'}, "
                     f"{rb['trigger_channel_probe']:g}x)" if "trigger_channel_inverted" in rb else "")
+        self.idle()
         return rb
+
+    def _set_channel(self, ch: int, *, inverted: bool, probe: float) -> None:
+        """Set a channel's inversion and probe factor, writing only what differs.
+
+        Bench, 8 Dec: after writing these SONIQ came back at 8 bits where it had
+        been at 14; the PicoScope is likely re-opened at its default resolution.
+        """
+        if bool(self.call("GetScopeInverted", ch)) != bool(inverted):
+            logger.info("SONIQ channel %d: inverted -> %s", ch, inverted)
+            self.call("SetScopeInverted", ch, bool(inverted))
+        if abs(float(self.call("GetScopeProbe", ch)) - probe) > 1e-9:
+            logger.info("SONIQ channel %d: probe %gx -> %gx", ch, self.call("GetScopeProbe", ch), probe)
+            self.call("SetScopeProbe", ch, float(probe))
+
+    # Trigger mode: Normal only while records are being taken. Left in Normal
+    # between batches (a move, a new pulse: about 9 s on the bench, 8 Dec), SONIQ's
+    # own acquisition waits for a trigger that never comes and times out.
+    def capture_mode(self) -> None:
+        if self._mode_now != self._capture_mode:
+            self.call("SetScopeTriggerMode", self._capture_mode)
+            self._mode_now = self._capture_mode
+
+    def idle(self) -> None:
+        """Put the scope in Auto between batches of records."""
+        if self._mode_now != "Auto":
+            self.call("SetScopeTriggerMode", "Auto")
+            self._mode_now = "Auto"
 
     # -- motion -----------------------------------------------------
     def position(self) -> dict:
@@ -624,6 +653,7 @@ def capture_shot(soniq: SoniqClient, fire: Callable[[], None], *, arm_delay_s: f
     """
     import time
 
+    soniq.capture_mode()
     t0 = time.perf_counter()
     fire_times: list[float] = []
     rejected: list[dict] = []
