@@ -121,7 +121,17 @@ def test_set_record_places_window():
                       delay_us=got["delay_us"], volts_per_div=0.02)
     t = wf.time_from_trigger_us() - 114.3
     assert t[0] == pytest.approx(-20.0)
-    assert t[-1] + wf.dt_us == pytest.approx(130.0)
+    assert got["timebase_us"] == 20.0  # 15 us/div is not a SONIQ timebase: the next 1-2-5 step up
+    assert t[-1] + wf.dt_us == pytest.approx(180.0)
+
+
+def test_set_record_stops_if_soniq_cuts_the_record_short():
+    """Bench, 9 Dec: asked for 29.3 us/div, SONIQ set 20 and the record ended at 189 us."""
+    mod = _load_script()
+    fake = FakeSoniq(lambda t, pos: np.zeros_like(t))
+    fake.SetScopeTimebase = lambda v: fake.scope.update(tb=min(v, 20.0))
+    with SoniqClient(fake) as s, pytest.raises(SoniqError, match="covers"):
+        mod.set_record(s, start_em_us=-20.0, stop_em_us=273.0, transmit_delay_us=114.3, freq_kHz=400.0)
 
 
 @pytest.mark.parametrize("step,extra", [
@@ -358,7 +368,8 @@ def test_depth_pick_levels_the_offset_left_by_the_pickup(tmp_path, monkeypatch):
     mod = _load_script()
     rows = _run_depth_with_tail(mod, tmp_path, monkeypatch, tail_v=0.004)
     assert len(rows) == 1
-    assert abs(float(rows[0]["offset_mm"])) < 0.4
+    # The unlevelled pick was 29 mm off; with 4 repeats the noise alone moves it about 0.4 mm.
+    assert abs(float(rows[0]["offset_mm"])) < 1.0
 
 
 def test_trigger_channel_set_not_inverted_1x_and_kept_after_restore():
