@@ -93,6 +93,7 @@ def test_tis_respects_break_point_depth():
     assert r["z_at_max_mm"] >= r["z_bp_mm"]
 
 
+@pytest.mark.slow
 def test_fake_session_end_to_end(tmp_path):
     """Every step on the simulated tank, tiny grids: the plumbing from session to report."""
     s = _script()
