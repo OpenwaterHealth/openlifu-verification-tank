@@ -601,10 +601,26 @@ def build_figures(report: TestReport) -> dict:
             depth = float(dc["distance_mm"])
             detail = (f"depth {depth:.2f} mm vs {nominal:g} \u00b1 {tol_mm:.2f} mm, "
                       f"margin {tol_mm - abs(depth - nominal):+.2f} mm")
+            r, gate = dc.get("match_correlation"), dc.get("match_min_correlation")
+            if r is not None and gate is not None and float(r) < float(gate):
+                detail = (f"pulse shape rejected (match r = {float(r):.2f} < "
+                          f"{float(gate):.2f}); depth {depth:.2f} mm not trusted")
         _plot_pulses(ax, t_us, dc.get("pulse_traces"))
         ax.plot(t_us, np.asarray(dc["mean_trace"], dtype=float), lw=0.9,
                 color="tab:blue",
                 label=f"median ({dc.get('n_pulses_used', '?')} pulses)")
+        if dc.get("match_template") is not None:
+            r = float(dc["match_correlation"])
+            gate = dc.get("match_min_correlation")
+            ax.plot(np.asarray(dc["match_t_us"], dtype=float),
+                    np.asarray(dc["match_template"], dtype=float),
+                    color="tab:purple", ls="--", lw=0.9,
+                    label=(f"matched template r={r:.2f}"
+                           + ("" if gate is None or r >= float(gate)
+                              else f" < {float(gate):.2f}: REJECTED")))
+            if dc.get("onset_arrival_us") is not None:
+                ax.axvline(float(dc["onset_arrival_us"]), color="0.4", ls=":",
+                           lw=0.9, label=f"onset pick {float(dc['onset_arrival_us']):.2f} us")
         if dc.get("threshold") is not None:
             ax.axhline(float(dc["threshold"]), color="tab:orange", ls=":",
                        lw=0.9, label="pick threshold")
@@ -612,7 +628,8 @@ def build_figures(report: TestReport) -> dict:
             ax.plot(dc["first_peak_us"], dc.get("first_peak_value", 0.0),
                     "ro", ms=5, label=f"first peak {dc['first_peak_us']:.2f} us")
         ax.axvline(float(dc["arrival_us"]), color="tab:red", lw=0.9,
-                   label=f"arrival {float(dc['arrival_us']):.2f} us")
+                   label=(f"{'matched-filter ' if dc.get('method') == 'matched' else ''}"
+                          f"arrival {float(dc['arrival_us']):.2f} us"))
         ax.legend(loc="upper right", fontsize=6.5, ncol=2)
         ax.set_xlabel("Time from emission (us)")
         ax.set_ylabel("Hydrophone (mV)")
@@ -945,6 +962,26 @@ def write_csv_bundle(report: TestReport, out_dir: Path,
         try:
             scan.save(raw_dir / f"{name}.npz")
         except Exception as e:
+            logger.warning("Could not save %s raw NPZ: %s", name, e)
+
+    # Depth-calibration traces, so the depth picks (and the plane-wave
+    # template) can be re-run offline.
+    for name, dc in (("depth_cal_plane_wave", report.depth_cal_plane_wave),
+                     ("depth_cal_focused", report.depth_cal_focused)):
+        if not dc or dc.get("t_us") is None:
+            continue
+        try:
+            arrays = {k: np.asarray(dc[k], dtype=float)
+                      for k in ("t_us", "mean_trace", "pulse_traces",
+                                "match_t_us", "match_template")
+                      if dc.get(k) is not None}
+            scalars = {k: v for k, v in dc.items()
+                       if k not in arrays and isinstance(v, (int, float, str))
+                       and not isinstance(v, bool)}
+            scalars.update({k: np.asarray(v, dtype=float) for k, v in dc.items()
+                            if k.endswith("window_us") and v is not None})
+            np.savez_compressed(raw_dir / f"{name}.npz", **arrays, **scalars)
+        except Exception as e:  # noqa: BLE001 - raw dump is best-effort
             logger.warning("Could not save %s raw NPZ: %s", name, e)
 
     # Waveform at peak (single trace).

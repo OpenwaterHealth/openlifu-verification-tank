@@ -243,6 +243,7 @@ class DryRunTank:
                                     expected_mm=None,
                                     search_half_width_mm: float = 10.0,
                                     min_snr=None,
+                                    method: str = "auto",
                                     ) -> dict:
         """Synthetic stand-in for the real depth calibration.
 
@@ -288,6 +289,7 @@ class DryRunTank:
             skip_us = float(duration_usec) + max_delay_us + 6.0
         return {
             "distance_mm": float(distance_mm),
+            "method": "onset",
             "arrival_us": float(arrival_us),
             "first_peak_us": float(first_peak_us),
             "first_peak_value": 1.0,

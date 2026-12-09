@@ -41,7 +41,8 @@ from .pnp import clean_pnp_window_us, emitted_duration_us, scan_window_pnp, wind
 from .scan_config import PICOSCOPE_RANGES_MV, ScanConfig, choose_range_mv
 from .scan_results import ScanResult
 from .verificationtank import (
-    DEPTH_CAL_MIN_SNR, DepthNotFound, ScanAborted, VerificationTank,
+    DEPTH_CAL_MIN_SNR, DepthNotFound, PlaneWaveShapeMismatch, ScanAborted,
+    VerificationTank,
 )
 
 logger = logging.getLogger(__name__)
@@ -564,11 +565,15 @@ class Characterization:
             unit="mm",
         )
         logger.info(
-            "%s depth: arrival=%.3f us, distance=%.3f mm, SNR=%s "
+            "%s depth: arrival=%.3f us, distance=%.3f mm, SNR=%s%s "
             "(hydrophone_position[2] updated)",
             "Focused-pulse" if focused else "Plane-wave",
             float(result["arrival_us"]), float(result["distance_mm"]),
             "n/a" if result.get("snr") is None else f"{float(result['snr']):.1f}",
+            "" if result.get("match_correlation") is None else
+            f", matched filter r={float(result['match_correlation']):.3f}"
+            + ("" if result.get("onset_distance_mm") is None else
+               f" (onset pick {float(result['onset_distance_mm']):.2f} mm)"),
         )
         # Grade D.3 inline so the operator sees the plane-wave depth
         # verdict alongside the raw measurement.
@@ -579,6 +584,25 @@ class Characterization:
         # the beam scans that follow don't fire the wrong pulse.
         self._apply_baseline_pulse()
         return result
+
+    def _record_plane_wave_mismatch(self, e: PlaneWaveShapeMismatch) -> None:
+        """Put a rejected (distorted) plane-wave calibration in the
+        report: its trace and template in Figure 8, and D.3 failed with
+        the match correlation."""
+        self.report.depth_cal_plane_wave = e.result
+        corr = float(e.details.get("correlation", float("nan")))
+        gate = e.result.get("match_min_correlation")
+        self.report.set_row(ROW["plane_wave_arrival_us"], "Plane-Wave Arrival Time",
+                            None, unit="us")
+        self.report.set_row(ROW["plane_wave_depth_mm"], "Plane-Wave Hydrophone Depth",
+                            None, unit="mm")
+        self.report.grade_row(
+            ROW["plane_wave_depth_mm"], passed=False,
+            note=(f"plane-wave shape distorted: matched-filter r = {corr:.2f}"
+                  + ("" if gate is None else f" (healthy >= {float(gate):.2f})")
+                  + f"; untrusted depth {float(e.result['distance_mm']):.2f} mm. "
+                  "Check the hydrophone tip and transducer face."))
+        logger.error("Plane-wave depth calibration rejected: %s", e)
 
     def find_peak_xy(self, *, x0: float = 0.0, y0: float = 0.0,
                      **kw) -> tuple[float, float]:
@@ -1689,6 +1713,11 @@ class Characterization:
         passed = abs(depth - nominal) <= tol_mm
         note = (f"depth = {depth:.3f} mm (nominal {nominal:.1f} @ "
                 f"{self.frequency_kHz:g} kHz)")
+        dc = self.report.depth_cal_plane_wave or {}
+        if dc.get("match_correlation") is not None:
+            note += (f"; matched filter, r = {float(dc['match_correlation']):.3f}")
+            if dc.get("onset_distance_mm") is not None:
+                note += f"; onset pick {float(dc['onset_distance_mm']):.2f} mm"
         focused_reason = getattr(self, "_depth_focused_reason", None)
         if focused_reason is not None:
             note += (f"; from a pulse focused at {nominal:g} mm - plane wave "
@@ -1983,6 +2012,13 @@ class Characterization:
         failure = None
         try:
             self.calibrate_depth_plane_wave()
+        except PlaneWaveShapeMismatch as e:
+            # A distorted plane wave is a tank problem (hydrophone tip /
+            # array face), not a weak signal: a focused retry would just
+            # measure the same bad state. Keep the trace for the report
+            # and stop.
+            self._record_plane_wave_mismatch(e)
+            failure = (f"Plane-wave depth calibration failed: {e}", e)
         except DepthNotFound as e:
             # Weak plane wave: retry with a pulse focused at the nominal
             # depth, whose signal at the hydrophone is far stronger.

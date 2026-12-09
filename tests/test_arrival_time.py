@@ -251,7 +251,11 @@ def _noisy_tank(*, bursts=(), noise_mv=0.0, freq_kHz=155.0, seed=0):
 
 
 def _cal(tank, **kw):
+    """Depth calibration with the onset picker: these synthetic boxcar
+    bursts are not real plane waves, so the 155 kHz matched filter
+    (tested in test_plane_wave_match.py) would rightly reject them."""
     from openlifu_verification.verificationtank import VerificationTank
+    kw.setdefault("method", "onset")
     return VerificationTank.calibrate_hydrophone_depth(
         tank, voltage_V=40.0, align=False, **kw)
 

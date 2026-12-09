@@ -154,6 +154,27 @@ class DepthNotFound(RuntimeError):
         self.details = details
 
 
+class PlaneWaveShapeMismatch(RuntimeError):
+    """The plane-wave depth-calibration trace does not have the shape of
+    a healthy plane wave (matched-filter correlation below the
+    template's ``min_correlation``).
+
+    Unlike :class:`DepthNotFound` this is not a weak signal: the arrival
+    is there, but its waveform is distorted -- seen at 155 kHz with
+    something on the hydrophone tip or the array face, the same state
+    that pulls the focus shallow and the focal pressure ~20 % low.
+    Retrying with a focused pulse would measure that state, not the
+    module, so callers should stop and have the operator inspect the
+    tank. ``result`` holds the full calibration dict (trace, template,
+    correlation) for the report.
+    """
+
+    def __init__(self, message: str, *, result: dict, **details):
+        super().__init__(message)
+        self.result = result
+        self.details = details
+
+
 class HardwareNotConnectedError(ConnectionError):
     """Raised on ``VerificationTank`` startup when a required piece of
     hardware (Transducer, HV supply, etc.) is not connected.
@@ -2753,6 +2774,7 @@ class VerificationTank:
                                     expected_mm: float | None = None,
                                     search_half_width_mm: float = DEPTH_CAL_SEARCH_HALF_WIDTH_MM,
                                     min_snr: float | None = None,
+                                    method: str = "auto",
                                     ) -> dict:
         """Estimate the array\u2192hydrophone axial distance from a plane-wave pulse.
 
@@ -2765,6 +2787,16 @@ class VerificationTank:
         :func:`~openlifu_verification.arrival_time.find_first_arrival_us`),
         and that time is multiplied by the
         speed of sound to yield the axial distance.
+
+        For a plane wave at a frequency with a stored pulse template
+        (:mod:`~openlifu_verification.plane_wave_match`, currently
+        155 kHz) the depth instead comes from matching the whole
+        averaged trace against the template, which does not depend on
+        the small first crest and so is far less noise-sensitive.
+        The match's correlation is also a check on the tank: below the
+        template's ``min_correlation`` :class:`PlaneWaveShapeMismatch`
+        is raised. The onset pick is still made and returned
+        (``onset_*`` keys) for comparison.
 
         This method updates ``self.hydrophone_position[2]`` in place
         when ``store=True`` (default). It does *not* touch x/y --
@@ -2822,19 +2854,39 @@ class VerificationTank:
                 arrival picked at the very start of the search window
                 (noise, not an onset). Failing either raises
                 :class:`DepthNotFound`.
+            method: ``"auto"`` (default) uses the matched filter for a
+                plane wave when a template exists for the frequency and
+                burst length and ``expected_mm`` is given, else the
+                onset picker. ``"onset"`` forces the onset picker;
+                ``"matched"`` requires the matched filter (``ValueError``
+                if it can't be used).
 
         Raises:
             DepthNotFound: No trustworthy arrival (signal below the
                 plane-wave amplitude gate, below ``min_snr``, not found,
                 or only at the edge of the search window).
+            PlaneWaveShapeMismatch: Matched filter used and the trace's
+                correlation with the template is below its
+                ``min_correlation`` (distorted plane wave).
 
         Returns:
             Dict with:
 
               - ``distance_mm``: Estimated array\u2192hydrophone
                 distance in mm.
-              - ``arrival_us``: Estimated arrival (onset) time (us,
-                **before** the max-delay adjustment).
+              - ``method``: ``"matched"`` or ``"onset"`` -- which
+                estimate ``distance_mm`` is.
+              - ``arrival_us``: Estimated arrival time (us, **before**
+                the max-delay adjustment): the onset pick, or with the
+                matched filter the on-axis arrival ``distance_mm / SoS``.
+              - ``onset_arrival_us``, ``onset_distance_mm``: The onset
+                picker's result (``None`` if it found none while the
+                matched filter did).
+              - ``match_correlation``, ``match_min_correlation``,
+                ``match_t_us``, ``match_template``, ``match_window_us``:
+                Matched-filter correlation, its gate, and the
+                best-fitting template scaled to the trace (``None``
+                when not used).
               - ``first_peak_us``: First qualifying RF crest.
               - ``onset_to_peak_us``: ``first_peak_us - arrival_us``
                 (a quarter cycle for an ideal hard-onset sinusoid).
@@ -2859,8 +2911,11 @@ class VerificationTank:
                 ``min_snr``).
         """
         from .arrival_time import find_first_arrival_us
+        from .plane_wave_match import load_template, match_plane_wave_depth
         from .pulse_align import align_pulse_traces
 
+        if method not in ("auto", "onset", "matched"):
+            raise ValueError(f"method must be auto, onset or matched, not {method!r}")
         if self.arr is None:
             raise RuntimeError(
                 "Transducer array not loaded; cannot compute delays.",
@@ -3061,6 +3116,47 @@ class VerificationTank:
                 f"{win_peak_mv:.2f} mV, noise {noise_rms_mv:.3f} mV rms).",
                 snr=snr, peak_mv=win_peak_mv, noise_rms_mv=noise_rms_mv,
             )
+        # Matched filter (plane wave, stored template for this frequency
+        # and burst length, depth range known).
+        template = None
+        if method != "onset" and z_focus_mm is None:
+            template = load_template(float(self.frequency))
+            if template is not None and abs(template.duration_usec - float(duration_usec)) > 1e-6:
+                logger.info(
+                    "calibrate_hydrophone_depth: %g kHz template is for %g us "
+                    "bursts, not %g us; using the onset picker.",
+                    float(self.frequency), template.duration_usec, float(duration_usec))
+                template = None
+            if template is not None and expected_mm is None:
+                template = None
+        if method == "matched" and template is None:
+            raise ValueError(
+                "Matched-filter depth needs a plane wave, expected_mm and a "
+                f"{float(self.frequency):g} kHz template for {float(duration_usec):g} us bursts.")
+        match = None
+        if template is not None:
+            tx_delay = template.system_transmit_delay_us
+            if tx_delay is not None and abs(float(tx_delay) - float(self.system_transmit_delay_us)) > 0.05:
+                logger.warning(
+                    "Plane-wave template was learned with a %.2f us transmit "
+                    "delay, now %.2f us: the matched-filter depth shifts by "
+                    "about the difference x SoS.",
+                    float(tx_delay), float(self.system_transmit_delay_us))
+            half = float(search_half_width_mm)
+            match = match_plane_wave_depth(
+                t_us, mean_trace,
+                np.asarray(self.arr.get_positions(units="mm"), dtype=float),
+                template,
+                z_lo_mm=float(expected_mm) - half,
+                z_hi_mm=float(expected_mm) + half,
+                sos_m_per_s=float(SPEED_OF_SOUND),
+            )
+            if match is None:
+                raise DepthNotFound(
+                    "The capture does not cover the matched-filter window.",
+                    snr=snr, peak_mv=win_peak_mv, noise_rms_mv=noise_rms_mv,
+                )
+
         keep = t_us <= win_hi
         # The picker's first-crest threshold is a fraction of the
         # window's positive peak; with detection on, keep it above the
@@ -3084,7 +3180,7 @@ class VerificationTank:
             min_prominence_frac=prominence,
             noise_k=walk_back_k,
         )
-        if arr is None:
+        if arr is None and match is None:
             raise DepthNotFound(
                 "Could not locate a first-arrival RF peak in "
                 f"[{win_lo:.1f}, {win_hi:.1f}] us. "
@@ -3095,41 +3191,62 @@ class VerificationTank:
         # An "onset" within one carrier period of the window start is
         # the window edge cutting into noise (or into a signal that was
         # already ringing), not an arrival.
-        if min_snr is not None and arr.arrival_us - win_lo < edge_us:
-            raise DepthNotFound(
-                f"The only arrival found is at the start of the search window "
-                f"({arr.arrival_us:.1f} us); no clear onset.",
-                snr=snr, peak_mv=win_peak_mv, noise_rms_mv=noise_rms_mv,
-            )
+        if (arr is not None and min_snr is not None
+                and arr.arrival_us - win_lo < edge_us):
+            if match is not None:
+                arr = None
+            else:
+                raise DepthNotFound(
+                    f"The only arrival found is at the start of the search window "
+                    f"({arr.arrival_us:.1f} us); no clear onset.",
+                    snr=snr, peak_mv=win_peak_mv, noise_rms_mv=noise_rms_mv,
+                )
 
-        distance_mm = (
+        onset_distance_mm = (
+            None if arr is None else
             (arr.arrival_us - max_delay_us) * 1e-6 * SPEED_OF_SOUND * 1e3
         )
+        if match is not None:
+            distance_mm = match.distance_mm
+            arrival_us = distance_mm / mm_per_us + max_delay_us
+        else:
+            distance_mm = onset_distance_mm
+            arrival_us = arr.arrival_us
         logger.info(
-            "calibrate_hydrophone_depth: first_peak=%.3f us, "
-            "onset_to_peak=%.3f us, arrival=%.3f us, "
-            "max_delay=%.3f us, distance=%.3f mm, peak=%.2f mV, SNR=%s "
-            "(SoS=%d m/s, %d pulses, focus=%s)",
-            arr.first_peak_us, arr.onset_to_peak_us, arr.arrival_us,
-            max_delay_us, distance_mm, peak_mv,
+            "calibrate_hydrophone_depth: %s distance=%.3f mm "
+            "(onset pick %s, matched filter %s), max_delay=%.3f us, "
+            "peak=%.2f mV, SNR=%s (SoS=%d m/s, %d pulses, focus=%s)",
+            "matched-filter" if match is not None else "onset",
+            distance_mm,
+            "none" if arr is None else
+            f"{arr.arrival_us:.3f} us / {onset_distance_mm:.3f} mm "
+            f"(first peak {arr.first_peak_us:.3f} us)",
+            "n/a" if match is None else
+            f"{match.distance_mm:.3f} mm, r={match.correlation:.3f}",
+            max_delay_us, peak_mv,
             "n/a" if snr is None else f"{snr:.1f}", SPEED_OF_SOUND, n_pulses,
             "plane wave" if z_focus_mm is None
             else f"z={float(z_focus_mm):.1f} mm",
         )
-        if store:
-            self.hydrophone_position[2] = distance_mm
-        if save:
-            self.save_calibration()
-
-        return {
+        result = {
             "distance_mm": float(distance_mm),
-            "arrival_us": float(arr.arrival_us),
-            "first_peak_us": float(arr.first_peak_us),
-            "first_peak_value": float(arr.first_peak_value),
-            "onset_to_peak_us": float(arr.onset_to_peak_us),
+            "method": "matched" if match is not None else "onset",
+            "arrival_us": float(arrival_us),
+            "onset_arrival_us": None if arr is None else float(arr.arrival_us),
+            "onset_distance_mm": (None if onset_distance_mm is None
+                                  else float(onset_distance_mm)),
+            "first_peak_us": None if arr is None else float(arr.first_peak_us),
+            "first_peak_value": None if arr is None else float(arr.first_peak_value),
+            "onset_to_peak_us": None if arr is None else float(arr.onset_to_peak_us),
             "peak_mv": peak_mv,
-            "threshold": float(arr.threshold),
-            "noise_gate": float(arr.noise_gate),
+            "threshold": None if arr is None else float(arr.threshold),
+            "noise_gate": None if arr is None else float(arr.noise_gate),
+            "match_correlation": None if match is None else float(match.correlation),
+            "match_min_correlation": (None if template is None
+                                      else float(template.min_correlation)),
+            "match_t_us": None if match is None else match.t_us,
+            "match_template": None if match is None else match.template,
+            "match_window_us": None if match is None else tuple(match.window_us),
             "max_delay_us": float(max_delay_us),
             "z_focus_mm": None if z_focus_mm is None else float(z_focus_mm),
             "sos_m_per_s": float(SPEED_OF_SOUND),
@@ -3149,6 +3266,22 @@ class VerificationTank:
             "noise_rms_mv": noise_rms_mv,
             "search_window_us": (float(win_lo), float(win_hi)),
         }
+        if match is not None and match.correlation < template.min_correlation:
+            raise PlaneWaveShapeMismatch(
+                f"The plane-wave pulse shape is distorted (match {match.correlation:.2f}, "
+                f"healthy tank >= {template.min_correlation:.2f}), so the hydrophone "
+                "depth can't be trusted. This is the tank state that pulls the "
+                "focus shallow and the pressure low: check the hydrophone tip and "
+                "the transducer face for bubbles or debris, and the hydrophone "
+                "mounting, then try again.",
+                result=result, correlation=float(match.correlation),
+                distance_mm=float(distance_mm),
+            )
+        if store:
+            self.hydrophone_position[2] = distance_mm
+        if save:
+            self.save_calibration()
+        return result
 
     def find_peak(self, *,
                   x0=None, y0=None, z=None,

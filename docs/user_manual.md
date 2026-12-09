@@ -298,6 +298,20 @@ graded **WARN** (amber): the module is not failed for it, and D.3's
 note gives the plane-wave signal level. A weak module still fails the
 pressure checks (e.g. D.14) if its output is out of specification.
 
+**Distorted plane wave (155 kHz).** At 155 kHz the depth comes from
+matching the whole plane-wave pulse against a stored reference shape,
+which tolerates noise far better than picking its first crest. The
+match also checks the tank: if the pulse shape matches poorly (match
+r below 0.85; a good tank gives 0.90 or more), the test stops with
+*The plane-wave pulse shape is distorted*. It does not retry with a
+focused pulse. A distorted plane wave came with a focus about 10–20 mm
+shallow and pressure about 20 % low: every later measurement would
+be wrong, and modules would fail D.3, D.5, D.12 and D.14 for a tank
+problem. Check the hydrophone tip and the transducer face for bubbles
+or debris, and the hydrophone mounting, then run the test again.
+Figure 8 shows the measured pulse with the reference shape over it,
+and D.3's note gives the match r.
+
 **Depth or peak not found.** If the focused pulse doesn't find the
 hydrophone either, if the depth is out of tolerance, or if the peak
 search fails, the test pauses and asks what to do:
@@ -345,7 +359,7 @@ module passes only if every graded check passes.
 |---|---|
 | Firmware versions (B.4, C.3) | TXM ≥ 2.0.8 and console ≥ 1.2.7 |
 | Calibration dates (A.7, A.11) | Hydrophone and PicoScope calibrations ≤ 5 years old |
-| Hydrophone depth (D.3) | Plane-wave depth within 50.0 ± 2.0 mm. If the plane wave is too weak, the focused-pulse depth is used and an in-range result is **WARN** (does not fail) |
+| Hydrophone depth (D.3) | Plane-wave depth within 50.0 ± 2.0 mm (at 155 kHz from a match to the reference pulse shape; a match below 0.85 stops the test). If the plane wave is too weak, the focused-pulse depth is used and an in-range result is **WARN** (does not fail) |
 | Peak X/Y position (D.5, D.6) | Peak within ±1.0 mm of center on each axis (offset from center ≤ 3 mm) |
 | Lateral / elevation 1-D peak offset (D.8, D.10) | 1-D peak within 1.0 mm (155 kHz) or 0.5 mm (400 kHz) of the 2-D peak |
 | Axial 1-D peak offset (D.12) | Axial peak between −5 and +10 mm of the hydrophone depth |
