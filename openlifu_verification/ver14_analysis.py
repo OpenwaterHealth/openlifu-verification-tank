@@ -276,7 +276,8 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
                  "drive_voltage_v": v_drive, "energy_fraction": ef, "notes": []}
     for k in ("frequency", "pulse_check", "pulse_check_ok", "tilt", "tilt_ok", "depth_fit", "depth_ok",
               "train_check_ok", "acq_ok", "jitter_ns_rms", "rfcheck_ok", "clean_start_margin_us", "noise_random",
-              "emission_ok", "scope_bits", "water_temp_c", "water_do_mg_l", "array_serial"):
+              "emission_ok", "pickup_ok", "pickup_records_needed", "pulse_fit", "pulse_drift", "scope_bits",
+              "water_temp_c", "water_do_mg_l", "array_serial"):
         if k in st:
             res[k] = st[k]
     if "frequency" in st:
@@ -390,6 +391,10 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
     if balance_power_w is not None:
         res["power_w"] = float(balance_power_w)
         res["power_source"] = "radiation-force balance (P_120)"
+        if "power_plane_sum_w" in res:
+            # The plane sum comes from 100 us pulses extrapolated to the clinical pulse (`pulse`); the balance
+            # sees the clinical pulse itself, so the two differ by any drift over the clinical pulse.
+            res["plane_sum_vs_balance_pct"] = 100.0 * (res["power_plane_sum_w"] / float(balance_power_w) - 1)
     elif "power_plane_sum_w" in res:
         res["power_w"] = res["power_plane_sum_w"]
         res["power_source"] = "11 mm plane sum (no balance value given)"
@@ -561,7 +566,8 @@ def report(res: dict, st: dict, spec2: dict | None, budget: dict | None) -> str:
               "mi_derated_full_z_max", "isppa_max_w_cm2", "isppa_derated_max_w_cm2", "pnp_spread_pct", "ispta_w_cm2",
               "ispta_derated_w_cm2", "ispta_sf_w_cm2", "z_peak_mm", "z_peak_below_pad_mm", "width_6db_x_mm",
               "width_6db_y_mm", "axial_length_3db_mm", "axial_length_6db_mm", "sidelobe_ratio", "post_target_ratio",
-              "power_w", "power_source", "power_plane_sum_w", "era_cm2", "bnr", "bnr_abs", "i_e_w_cm2",
+              "power_w", "power_source", "power_plane_sum_w", "plane_sum_vs_balance_pct", "era_cm2", "bnr", "bnr_abs",
+              "i_e_w_cm2",
               "i_e_plane_sum_w_cm2", "i_e_balance_w_cm2", "i_e_sf_w_cm2", "tis"):
         if k in res:
             L.append(f"| {k} | {_fmt(res[k])} |")

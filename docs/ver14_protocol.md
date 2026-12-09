@@ -1,7 +1,10 @@
 # VER-14 acoustic output — scripted procedure on the AIMS tank
 
-Draft, 9 Dec 2026 (rev. 3: the pickup is switching noise; clean window
-with measured margins near the array; no dithering), for Peter's review. Replaces the hand-run ONDA/SONIQ
+Draft, 9 Dec 2026 (rev. 4: a `pickup` step tests whether averaging and
+band-pass filtering take the switching pickup out of the emission window;
+`pulse` fits pulse lengths 20–500 µs and reports drift. Rev. 3: the pickup
+is switching noise; clean window with measured margins near the array; no
+dithering), for Peter's review. Replaces the hand-run ONDA/SONIQ
 procedure (P14 in the VER-14 v5 draft) for everything measured with the
 hydrophone. The balance, mains, stability, pulse-timing, display and drive-log
 parts stay manual and are listed in [Manual parts](#manual-parts-unchanged).
@@ -32,9 +35,24 @@ Templates: `docs/ver14_spec2_nominal.json`, `docs/ver14_uncertainty_budget.json`
    outside the preset's 25–35 V range.
 4. **Short pulses, clinical intensity.** The hydrophone never sees the 50 ms
    clinical pulse. Each record is a 100 µs pulse (40 cycles) at the clinical
-   drive. The `pulse` step shows the body intensity does not depend on pulse
-   length (50–500 µs), so the clinical time-average is built from the body
-   intensity × (50 ms − ring-up shortfall) / 100 ms per focus.
+   drive. The `pulse` step fires 20, 50, 100, 200 and 500 µs pulses at the
+   focus. For a steady pulse the pulse intensity integral (PII) is a straight
+   line in pulse length D:
+
+   PII = I_body × (D − shortfall)
+
+   The slope is the body intensity and the intercept gives the ring-up /
+   ring-down shortfall. The mean intensity over the clinical pulse D_c is then
+   I_body × (1 − shortfall / D_c), so the clinical time-average per focus is
+   I_body × (50 ms − shortfall) / 100 ms. The step also follows I_PA through
+   the 500 µs pulse (emission window, pickup subtracted, records averaged as
+   many times as `pickup` says) to look for drift. What the hydrophone
+   cannot do is bound drift over 50 ms: even ±0.5 % per ms of slope
+   uncertainty is ±12 % over the clinical pulse. The radiation-force balance
+   sees the clinical pulse itself, so `analyze` compares the 11 mm plane-sum
+   power (built from short pulses) with the balance power
+   (`plane_sum_vs_balance_pct`); that comparison is the check on drift over
+   the clinical pulse.
 5. **Train mode: all 16 foci in one record.** The preset is loaded whole and
    fired as one 16-pulse train per record, cycling profiles at pulse
    boundaries exactly as the released preset does, but with 100 µs pulses
@@ -153,8 +171,9 @@ prints `OK` or `CHECK:`/`ERROR` lines; do not go on past an ERROR.
 | depth | Plane waves (8 µs, 30 V) at SONIQ z 30, 40, 50 mm, 16 shots each; fits arrival time against z for the speed of sound and the z offset; relabels SONIQ z to the true distance from the array face. | Fit residual ≤ 100 µm RMS; speed of sound 1450–1530 m/s. | 2 min |
 | align | Finds the focus-1 (centre) peak by z, x, y line searches, coarse then fine; relabels SONIQ x/y = 0, 0 there. Tilt: the focus-1 lateral peak at 5 mm before and 10 mm past the peak. | Tilt ≤ 1.5° in x and y (about 0.4 mm over 15 mm). | 4 min |
 | acq | At the focus-1 peak: 16 single records (time per record, trigger jitter), then 4 records each with SONIQ averaging 4 and 16 (one fire = 4 or 16 pulses 50 ms apart), then 2 single records to read the resolution again; then 4 single trains against 2 trains averaged 4 (100 ms apart). | Averaged I_PA and PNP within 2 % of single records (train: I_PA within 3 % per focus); no more fires per averaged record than per single record; scope still ≥ 12 bits. Jitter reported (SONIQ correlation only if over 5 ns). | 3 min |
-| pulse | At the focus-1 peak: 50, 100, 200 and 500 µs pulses, 4 averaged records each. Body intensity, shortfall; working frequency by zero crossings over the 500 µs body. | Body ISPPA within 3 % of the 500 µs value at every length; shortfall within 2 µs across lengths; frequency 360–440 kHz. | 2 min |
 | rfcheck | (1) Focus 1 at 65 mm, a 10 µs pulse, 16 single records: time from the last switching edge until the pickup falls to the quiet level; sets the clean-window start margin for the session. (2) Same point, 100 µs pulse, 16 single records: pickup rms while switching with no sound yet, in the mean of 1, 2, 4, 8, 16 records. (3) Foci 1 and 2 at their own x/y, z = 10, 11, 13, 15, 18, 22, 28, 35 mm, averaged records: clean-window I_PA and PNP, the same from the first and the last single cycle of the window, and the emission-window reading. | Settle time measured in every record; where the window holds 3+ cycles, one cycle (first and last) within 2 % of the whole window in I_PA and PNP, at 3 depths or more. Reported: clean cycles at each depth, noise vs averages (not repeated if the mean of 16 is under 1.5/√16 of one), emission window vs clean. | 4 min |
+| pickup | Focus 1 on axis at 35, 50 and 65 mm (long clean windows), 100 µs pulse, 32 single records each. Offline, records are averaged in disjoint groups of 1, 2, 4 … 32 and each group mean is band-passed 0.05–2.0 MHz (the reporting band), 0.05–1.0 and 0.3–0.5 MHz. Per group, the steady body read while elements still switch (emission window) against the clean window of the same record: I_PA raw, I_PA with the pickup's mean square (measured before the sound arrives) subtracted, the same over the last 10 cycles before switching stops, and the median PNP and PPP. | Reported per band: the fewest records averaged for which every group at every depth reads within 2 % of the clean window in I_PA (subtracted), PNP and PPP. OK if the reporting band gets there with 32 or fewer. If not, intensity comes only from the clean window and `pulse` cannot follow drift. | 2 min |
+| pulse | At the focus-1 peak: 20, 50, 100, 200 and 500 µs pulses, 4 averaged records each. Clean-window body intensity at the end of each pulse; PII from the mean of the records; straight-line fit of PII against length (body intensity, shortfall, mean intensity over the clinical pulse); I_PA through the 500 µs pulse in 10-cycle slices and its slope; working frequency by zero crossings over the 500 µs body. | Body ISPPA within 3 % of the 500 µs value at every length; PII within 2 % of the line at every length (3 lengths or more); I_PA changes by under 1 % through the 500 µs pulse (or by less than twice its standard error); frequency 360–440 kHz. Reported: drift in % per ms and how far that range could move the mean over the clinical pulse. | 3 min |
 | train | At 4 points (centre peak, focus 2 and its opposite ring focus at the peak depth, centre 15 mm deeper): 4 averaged train records and 4 averaged single-focus records of each focus. | Per focus within 6 dB of the strongest at that point: I_PA within 3 %, PNP within 3 %; the strongest focus at each point the same in both; each pulse's pickup in its slot. | 10 min |
 | peaks | For each of the 16 foci: line searches from the preset's own focus position (z ±15 mm step 1, x/y ±3 mm step 0.25, then fine; single records), then 4 averaged records at the peak. | Reported: position against the preset, PNP (median, SD), PPP, ISPPA, MI in water and derated. | 40 min |
 | maps | Train mode, 4 averages per point. Axial xz and yz planes (±12 mm step 1, z 10–65 mm step 2.5); the z_peak plane (±15 mm step 1, out to ±75 mm step 5); the 11 mm plane (±20 mm step 1, out to ±40 mm step 5); the post-target plane at z = 58 mm (as z_peak). Points with a 1–3 cycle clean window are marked `clean_short` and need a passed `rfcheck`. | All points taken; flags reviewed. | about 4 h (`--estimate-only` gives it from the `acq` timing) |
@@ -196,6 +215,10 @@ one 50 ms pulse each every 100 ms). From the I_TA maps and the peaks:
   = 1.354 × A_BCS, plane power (sum of I_TA × area), effective intensity
   = power / ERA (from the balance power when `--balance-power-w` is given,
   and from the plane sum; the larger goes to the ≤ 3 W/cm² limit), BNR.
+  With a balance power, the plane-sum power against it
+  (`plane_sum_vs_balance_pct`): the plane sum is built from 100 µs pulses,
+  the balance sees the 50 ms clinical pulse, so this is the check that the
+  pulse stays steady over the clinical length.
 - **TIS**: IEC 62359 non-scanning form, max over z ≥ z_bp of
   min(P_α(z), I_TA,α(z) × 1 cm²) × f / 210 mW·MHz, with z_bp = 1.69 √A_aprt
   and A_aprt from the mean active element count × 25 mm². The value over all
@@ -245,7 +268,7 @@ Rehearse on the simulated tank first (about 10 minutes; three foci and one
 map plane to keep it short):
 
 ```powershell
-$f = "runs\ver14\fake"; foreach ($st in "session","depth","align","acq","pulse","rfcheck","train","peaks") { .\.venv\Scripts\python scripts\ver14_acoustic.py $st --fake --session $f --water-temp-c 22 --water-do-mg-l 3 --foci 1-3 --peak-repeats 2 --train-repeats 2 }
+$f = "runs\ver14\fake"; foreach ($st in "session","depth","align","acq","rfcheck","pickup","pulse","train","peaks") { .\.venv\Scripts\python scripts\ver14_acoustic.py $st --fake --session $f --water-temp-c 22 --water-do-mg-l 3 --foci 1-3 --peak-repeats 2 --train-repeats 2 }
 ```
 
 ```powershell
@@ -283,11 +306,15 @@ $s = "runs\ver14\ARRAY-SN_20261209"; $p = "C:\path\to\release\preset_settings\cl
 ```
 
 ```powershell
-.\.venv\Scripts\python scripts\ver14_acoustic.py pulse --session $s
+.\.venv\Scripts\python scripts\ver14_acoustic.py rfcheck --session $s
 ```
 
 ```powershell
-.\.venv\Scripts\python scripts\ver14_acoustic.py rfcheck --session $s
+.\.venv\Scripts\python scripts\ver14_acoustic.py pickup --session $s
+```
+
+```powershell
+.\.venv\Scripts\python scripts\ver14_acoustic.py pulse --session $s
 ```
 
 ```powershell
@@ -338,7 +365,11 @@ Notes:
 - The released preset is the authority on the focus pattern; SPEC-2 item 5
   is reported against, not used.
 - 100 µs pulses at clinical drive give the clinical body intensity (checked
-  by the `pulse` step at the focus; not checked at every map point).
+  by the `pulse` step at the focus for 20–500 µs; not checked at every map
+  point). The pulse stays steady from 500 µs to 50 ms: the hydrophone cannot
+  show this; the plane-sum power against the balance power does.
+- Offline means of single records stand for SONIQ-averaged records in
+  `pickup` (true if the trigger jitter `acq` measures is small).
 - Train firing reproduces single-focus firing (checked by the `train` step
   at four points).
 - SONIQ's averaging of N triggers equals the mean of N single records
@@ -378,6 +409,18 @@ Notes:
   partly repeated (averaging leaves a floor), the emission-window reading
   and the effective-pulse-length correction are biased by that floor; the
   clean-window results are not affected.
+- **Pickup on the bench.** The simulated tank's pickup is small (about
+  10 kPa rms in one record), so `pickup` passes there with 4 records
+  averaged; the real level decides. With a larger pickup (unit test, about
+  150 kPa rms) one record reads I_PA 13 % high raw, and the peaks 19 % high:
+  subtracting the pickup's mean square removes the intensity bias, but
+  nothing removes the peak bias except averaging records. The narrow
+  0.3–0.5 MHz band also spreads the sound into the window where the pickup
+  is measured, so it over-subtracts slightly; it is there to compare, not
+  to report.
+- **Drift over the clinical pulse.** How close must the plane-sum power be
+  to the balance power before the short-pulse extrapolation counts as
+  checked? Both carry the hydrophone and balance uncertainties.
 - **SONIQ averaging spacing.** 50 ms between pulses and 100 ms between
   trains are guesses at SONIQ's re-arm time; `acq` shows whether they hold,
   and shorter spacing would cut the map time.

@@ -374,3 +374,126 @@ def averaging_gain(traces: list, mask: np.ndarray) -> list[tuple[int, float]]:
         out.append((n, float(np.sqrt(np.mean(np.mean(traces[:n], axis=0)[mask] ** 2)))))
         n *= 2
     return out
+
+
+def _switching_noise_ms(t: np.ndarray, pf: np.ndarray, timing: ShotTiming) -> float:
+    """Mean-square band-passed pickup while every element switches and no sound has
+    arrived (after the largest delay, before the first arrival); nan if under a cycle."""
+    m = (t > timing.max_delay_us + 0.5) & (t < timing.first_arrival_us - 1.0)
+    return float(np.mean(pf[m] ** 2)) if m.sum() >= MIN_BASELINE_SAMPLES else float("nan")
+
+
+def emission_vs_clean(t_us: np.ndarray, p_mpa: np.ndarray, timing: ShotTiming, *, frequency_kHz: float,
+                      rho_c: float = RHO_C_WATER, band_mhz=BAND_MHZ, start_margin_us: float = CLEAN_START_MARGIN_US,
+                      end_margin_us: float = CLEAN_END_MARGIN_US, late_cycles: int = 10) -> dict:
+    """The steady body read while elements switch, against the clean window of the same record.
+
+    For one record (or the mean of several), baseline already removed, after
+    the band-pass ``band_mhz``. The emission window runs from RINGUP_US after
+    the last wavefront arrives to when the first element stops switching, so
+    every element switches throughout it, as in the noise window before the
+    sound arrives. Returns the clean-window I_PA, PNP and PPP (median of the
+    per-cycle peaks); the emission window's I_PA raw and with the pickup's
+    mean square subtracted; the same over its last ``late_cycles`` cycles
+    (nearest the clean window, so a drift through the pulse does not count);
+    its PNP and PPP; each as a percentage of the clean value.
+    """
+    t, p = np.asarray(t_us, float), np.asarray(p_mpa, float)
+    pf = bandpass(p, float(t[1] - t[0]), band_mhz)
+    period = 1000.0 / frequency_kHz
+    to_w = 1e12 / rho_c / 1e4
+    nan = float("nan")
+    out = {"band_mhz": f"{band_mhz[0]:g}-{band_mhz[1]:g}", "ipa_clean": nan, "pnp_clean": nan, "ppp_clean": nan,
+           "ipa_em_raw": nan, "ipa_em_sub": nan, "ipa_em_late_sub": nan, "pnp_em": nan, "ppp_em": nan,
+           "noise_kpa_rms": nan, "clean_cycles": 0, "em_cycles": 0}
+
+    def peaks(lo, hi):
+        neg = windowed_pnp(t, pf, (lo, hi), frequency_kHz=frequency_kHz)
+        pos = windowed_pnp(t, -pf, (lo, hi), frequency_kHz=frequency_kHz)
+        return neg["median"], pos["median"]
+
+    lo, hi = clean_pnp_window_us(duration_us=timing.duration_us, arrival_us=timing.first_arrival_us,
+                                 last_arrival_us=timing.last_arrival_us, max_delay_us=timing.max_delay_us,
+                                 start_margin_us=start_margin_us, end_margin_us=end_margin_us)
+    n_c = int(np.floor((hi - lo) / period))
+    e_lo = timing.last_arrival_us + RINGUP_US
+    n_e = int(np.floor((timing.duration_us + timing.emission_start_us - e_lo) / period))
+    ms_noise = _switching_noise_ms(t, pf, timing)
+    if n_c < 3 or n_e < late_cycles or not np.isfinite(ms_noise):
+        return out
+    clean = (t >= lo) & (t < lo + n_c * period)
+    em = (t >= e_lo) & (t < e_lo + n_e * period)
+    late = (t >= e_lo + (n_e - late_cycles) * period) & (t < e_lo + n_e * period)
+    out.update(clean_cycles=n_c, em_cycles=n_e, noise_kpa_rms=float(np.sqrt(ms_noise) * 1e3),
+               ipa_clean=float(np.mean(pf[clean] ** 2)) * to_w,
+               ipa_em_raw=float(np.mean(pf[em] ** 2)) * to_w,
+               ipa_em_sub=(float(np.mean(pf[em] ** 2)) - ms_noise) * to_w,
+               ipa_em_late_sub=(float(np.mean(pf[late] ** 2)) - ms_noise) * to_w)
+    out["pnp_clean"], out["ppp_clean"] = peaks(lo, lo + n_c * period)
+    out["pnp_em"], out["ppp_em"] = peaks(e_lo, e_lo + n_e * period)
+    for k in ("ipa_em_raw", "ipa_em_sub", "ipa_em_late_sub"):
+        out[k + "_pct"] = 100.0 * (out[k] / out["ipa_clean"] - 1)
+    out["pnp_em_pct"] = 100.0 * (out["pnp_em"] / out["pnp_clean"] - 1)
+    out["ppp_em_pct"] = 100.0 * (out["ppp_em"] / out["ppp_clean"] - 1)
+    return out
+
+
+def intensity_envelope(t_us: np.ndarray, p_filt: np.ndarray, timing: ShotTiming, *, frequency_kHz: float,
+                       rho_c: float = RHO_C_WATER, slice_cycles: int = 10,
+                       start_margin_us: float = CLEAN_START_MARGIN_US,
+                       end_margin_us: float = CLEAN_END_MARGIN_US) -> tuple[np.ndarray, np.ndarray]:
+    """I_PA through the pulse, in slices of ``slice_cycles`` cycles.
+
+    From RINGUP_US after the last wavefront arrives to the end of the clean
+    window, on the band-passed pressure of one record (best the mean of
+    several). While every element switches the pickup's mean square is
+    subtracted; slices that overlap the stretch while elements stop switching
+    and the pickup settles are left out. Returns slice centres (us) and I_PA.
+    """
+    t, pf = np.asarray(t_us, float), np.asarray(p_filt, float)
+    period = 1000.0 / frequency_kHz
+    ms_noise = _switching_noise_ms(t, pf, timing)
+    w = slice_cycles * period
+    stop_lo = timing.duration_us + timing.emission_start_us
+    stop_hi = timing.duration_us + timing.max_delay_us + start_margin_us
+    end = timing.first_arrival_us + timing.duration_us - end_margin_us
+    mids, vals = [], []
+    s = timing.last_arrival_us + RINGUP_US
+    while s + w <= end:
+        if not (s < stop_hi and s + w > stop_lo):
+            m = (t >= s) & (t < s + w)
+            ms = float(np.mean(pf[m] ** 2)) - (ms_noise if s + w <= stop_lo else 0.0)
+            mids.append(s + w / 2)
+            vals.append(ms * 1e12 / rho_c / 1e4)
+        s += w
+    return np.array(mids), np.array(vals)
+
+
+def pulse_length_fit(durations_us, pii, *, clinical_us: float) -> dict:
+    """Pulse intensity integral against pulse length, for lengths that reach steady state.
+
+    A steady pulse gives PII = I_body x (D - shortfall): a straight line whose
+    slope is the body intensity and whose intercept gives the ring-up /
+    ring-down shortfall. Extrapolated to the clinical length ``clinical_us``,
+    the pulse-average intensity over the clinical pulse is I_body x
+    (1 - shortfall / clinical length). ``residual_pct`` is how far each
+    measured PII sits off the line: a drift through the pulse bends it.
+    """
+    d, e = np.asarray(durations_us, float), np.asarray(pii, float)
+    a, c = np.polyfit(d, e, 1)
+    shortfall = -c / a
+    return {"body_ipa_w_cm2": float(a), "shortfall_us": float(shortfall),
+            "residual_pct": [float(x) for x in 100.0 * (e - (a * d + c)) / e],
+            "clinical_us": float(clinical_us), "clinical_ipa_factor": float(1.0 - shortfall / clinical_us),
+            "clinical_ipa_w_cm2": float(a * (1.0 - shortfall / clinical_us))}
+
+
+def drift_fit(t_us, ipa) -> dict:
+    """Straight-line drift of I_PA through a pulse: % of the mean per ms, with its standard error."""
+    t, y = np.asarray(t_us, float), np.asarray(ipa, float)
+    if t.size < 4:
+        return {"drift_pct_per_ms": float("nan"), "drift_se_pct_per_ms": float("nan"), "n_slices": int(t.size)}
+    (b, a), cov = np.polyfit(t, y, 1, cov=True)
+    scale = 100.0 * 1000.0 / float(np.mean(y))
+    return {"drift_pct_per_ms": float(b * scale), "drift_se_pct_per_ms": float(np.sqrt(cov[0, 0]) * scale),
+            "n_slices": int(t.size), "span_us": float(t[-1] - t[0])}

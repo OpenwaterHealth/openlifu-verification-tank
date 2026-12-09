@@ -102,9 +102,10 @@ def test_fake_session_end_to_end(tmp_path):
     s.main(["depth", *common, "--repeats", "4"])
     s.main(["align", *common])
     s.main(["acq", *common, "--acq-singles", "4", "--acq-averages", "4", "--acq-records", "2", "--averages", "4"])
-    s.main(["pulse", *common, "--pulse-lengths-us", "100", "200", "--pulse-repeats", "2", "--averages", "2"])
     s.main(["rfcheck", *common, "--rf-depths", "11", "25", "30", "35", "--rf-foci", "1", "--rf-records", "4",
             "--averages", "2"])
+    s.main(["pickup", *common, "--pk-depths", "50", "--pk-records", "4"])
+    s.main(["pulse", *common, "--pulse-lengths-us", "20", "50", "100", "--pulse-repeats", "2", "--averages", "2"])
     s.main(["train", *common, "--train-repeats", "3", "--averages", "2"])
     s.main(["peaks", *common, "--foci", "1-2", "--peak-repeats", "3", "--averages", "2"])
     plan = tmp_path / "plan.json"
@@ -118,6 +119,8 @@ def test_fake_session_end_to_end(tmp_path):
     assert st["depth_ok"] and st["tilt_ok"] and st["pulse_check_ok"] and st["train_check_ok"]
     assert st["acq_ok"] and st["rfcheck_ok"] and st["noise_random"] and st["emission_ok"]
     assert 0.5 <= st["clean_start_margin_us"] <= 3.0
+    assert st["pickup_ok"] and st["pickup_records_needed_wide"] <= 4
+    assert 0.0 < st["pulse_fit"]["shortfall_us"] < 3.0 and st["shortfall_us"] == st["pulse_fit"]["shortfall_us"]
     assert st["frequency"]["frequency_khz"] == pytest.approx(400.0, abs=1.0)
     res = s.main(["analyze", "--session", str(sess)])
     assert res["map_sources"]["plane11"] == {k: "measured" for k in range(1, 17)}
@@ -156,3 +159,70 @@ def test_switching_noise_settle_and_averaging():
     assert 1.0 < s < 8.0  # the spike rings ~1 us; the band-pass spreads it a few us more
     # A record whose pickup never dies away before `until` gives nan.
     assert np.isnan(switching_settle_us(t, recs[0], last_switch_us=0.0, until_us=9.0, frequency_kHz=f))
+
+
+def _burst_with_pickup(rng, *, droop_pct_per_ms=0.0, spike=0.05):
+    """A steady 400 kHz burst at the hydrophone with switching spikes while elements switch."""
+    from openlifu_verification.soniq_shot import ShotTiming
+    f, dt, D, arr, dmax = 400.0, 0.0625, 100.0, 30.0, 5.0
+    tm = ShotTiming(D, arr, arr, dmax, emission_start_us=3.0)
+    t = np.arange(-20, 180, dt)
+    tau = t - arr
+    env = np.clip(tau / 1.5, 0, 1) * np.clip((D + 1.5 - tau) / 1.5, 0, 1)
+    env *= 1 - droop_pct_per_ms / 200 * np.clip(tau, 0, D) / 1000
+    p = 0.5 * env * np.sin(2 * np.pi * f / 1000 * tau)
+    T = 1000 / f
+    edges = (np.linspace(3.0, dmax, 8)[:, None, None] + np.arange(int(D * f / 1000))[None, :, None] * T
+             + np.array([0, T / 3, T / 2, 5 * T / 6])[None, None, :]).ravel()
+    imp = np.zeros_like(t)
+    np.add.at(imp, np.round((edges - t[0]) / dt).astype(int), rng.normal(0, 1, edges.size))
+    th = np.arange(0, 2.4, dt)
+    p += spike * np.convolve(imp, np.exp(-th / 0.3) * np.sin(2 * np.pi * 1.5 * th))[:t.size]
+    return t, p + rng.normal(0, 1e-3, t.size), tm
+
+
+def test_emission_window_reads_the_clean_window_once_averaged():
+    """Pickup in the emission window. One record reads I_PA high (the pickup adds power) and the
+    peaks high (subtraction cannot fix a peak); the mean of 16 with the pickup's mean square
+    subtracted reads the clean window within 1.5 % in I_PA and 2.5 % in PNP and PPP."""
+    from openlifu_verification.soniq_shot import emission_vs_clean
+    rng = np.random.default_rng(5)
+    recs = [_burst_with_pickup(rng, spike=0.2) for _ in range(16)]
+    t, tm = recs[0][0], recs[0][2]
+    one = emission_vs_clean(t, recs[0][1], tm, frequency_kHz=400.0, start_margin_us=2.0)
+    assert one["ipa_em_raw_pct"] > 5.0 and one["pnp_em_pct"] > 5.0
+    mean = emission_vs_clean(t, np.mean([r[1] for r in recs], axis=0), tm, frequency_kHz=400.0, start_margin_us=2.0)
+    assert mean["noise_kpa_rms"] < 0.4 * one["noise_kpa_rms"]  # about 1/sqrt(16)
+    assert abs(mean["ipa_em_sub_pct"]) < 1.5 and abs(mean["pnp_em_pct"]) < 2.5 and abs(mean["ppp_em_pct"]) < 2.5
+    assert mean["clean_cycles"] >= 3 and mean["em_cycles"] >= 10
+
+
+def test_pulse_length_fit_and_drift():
+    """PII on a line gives the body intensity and shortfall; the envelope's slope gives the drift."""
+    from openlifu_verification.soniq_shot import bandpass, drift_fit, intensity_envelope, pulse_length_fit
+    fit = pulse_length_fit([20, 50, 100, 200, 500], [4.0 * (d - 1.5) for d in (20, 50, 100, 200, 500)],
+                           clinical_us=50000.0)
+    assert fit["body_ipa_w_cm2"] == pytest.approx(4.0) and fit["shortfall_us"] == pytest.approx(1.5)
+    assert fit["clinical_ipa_factor"] == pytest.approx(1 - 1.5 / 50000) and max(map(abs, fit["residual_pct"])) < 1e-9
+    rng = np.random.default_rng(7)
+    for droop in (0.0, 20.0):
+        recs = [_burst_with_pickup(rng, droop_pct_per_ms=droop) for _ in range(8)]
+        t, tm = recs[0][0], recs[0][2]
+        pf = bandpass(np.mean([r[1] for r in recs], axis=0), t[1] - t[0])
+        te, ie = intensity_envelope(t, pf, tm, frequency_kHz=400.0, slice_cycles=5, start_margin_us=2.0)
+        assert te.size >= 6
+        d = drift_fit(te, ie)
+        assert d["drift_pct_per_ms"] == pytest.approx(-droop, abs=max(4.0, 3 * d["drift_se_pct_per_ms"]))
+
+
+def test_pulse_step_flags_drift_on_the_fake_tank(tmp_path):
+    """A simulated drop of 8 % per ms in I_PA through each pulse: `pulse` sees it and fails the check."""
+    s = _script()
+    sess = tmp_path / "sess"
+    common = ["--fake", "--session", str(sess), "--arm-delay-s", "0", "--refire-after-s", "0.01"]
+    s.main(["session", *common, "--water-temp-c", "22", "--water-do-mg-l", "3"])
+    s.main(["pulse", *common, "--pulse-lengths-us", "50", "100", "500", "--pulse-repeats", "4", "--averages", "1",
+            "--fake-droop-pct-per-ms", "8"])
+    st = json.loads((sess / "session.json").read_text())
+    assert st["pulse_drift"]["drift_pct_per_ms"] == pytest.approx(-8.0, abs=3.0)
+    assert not st["pulse_check_ok"]

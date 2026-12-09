@@ -40,9 +40,11 @@ Run the steps in order into one session folder:
   session  record configuration; check scope resolution and drive
   depth    plane-wave depth calibration at 30/40/50 mm; relabels SONIQ z
   align    find the focus-1 peak, relabel SONIQ x/y = 0 there; tilt check
-  pulse    pulse-length check (50-500 us) and working frequency at focus 1
   acq      SONIQ averaging vs single records, timing, trigger jitter (gate for --averages > 1)
   rfcheck  pickup settle time, noise vs averages, short clean windows (gate for shallow points)
+  pickup   deep on axis: does averaging / band-pass bring the emission window to the clean window?
+  pulse    pulse lengths 20-500 us at focus 1: PII line, shortfall, drift, clinical-pulse extrapolation;
+           working frequency
   train    train vs focus firing at four points (gate for `maps --mode train`)
   peaks    per-focus peak search and a 32-shot point at each peak
   maps     axial planes, z_peak plane, 11 mm plane, post-target plane
@@ -80,8 +82,9 @@ from openlifu_verification.preset_foci import (  # noqa: E402
 from openlifu_verification.pulse_align import estimate_lag_samples  # noqa: E402
 from openlifu_verification.soniq_client import SoniqClient, SoniqError, Waveform, capture_shot  # noqa: E402
 from openlifu_verification.soniq_shot import (  # noqa: E402
-    MIN_WINDOW_CYCLES, ShotTiming, analyze_shot, averaging_gain, bandpass, emission_window_intensity, pickup_onset_us,
-    plot_shot, switching_settle_us)
+    MIN_WINDOW_CYCLES, PRE_EMISSION_GUARD_US, ShotTiming, analyze_shot, averaging_gain, bandpass, drift_fit,
+    emission_vs_clean, emission_window_intensity, intensity_envelope, pickup_onset_us, plot_shot, pulse_length_fit,
+    switching_settle_us)
 from openlifu_verification.pnp import clean_pnp_window_us, windowed_pnp  # noqa: E402
 
 logger = logging.getLogger("ver14")
@@ -306,6 +309,7 @@ class FakePresetWorld(sd.FakeWorld):
         self.c_mm_us = SOS_WATER_DEFAULT * 1e-3
         self.spike_v = 3e-4  # rms of one switching spike, per element at 30 V
         self.spike_tau_us = 0.3
+        self.droop_pct_per_ms = float(getattr(args, "fake_droop_pct_per_ms", 0.0) or 0.0)
 
     def _row(self, k, t, h, v_out):
         s = self.state
@@ -321,6 +325,7 @@ class FakePresetWorld(sd.FakeWorld):
         for di, ri in zip(d, r):
             tau = tt - di - ri / self.c_mm_us
             env = np.clip(tau / ramp, 0, 1) * np.clip((D + ramp - tau) / ramp, 0, 1)  # rings down after the drive stops
+            env *= 1.0 - self.droop_pct_per_ms / 200.0 * np.clip(tau, 0, D) / 1000.0  # pressure: half the I_PA droop
             p += self.k_mpa_mm_per_v * s["voltage"] / ri * env * np.sin(2 * np.pi * f * tau)
         v_out[lo:hi] += p * self.v_per_mpa
         # Transmit pickup: a spike at every level change of every element (up, ground,
@@ -789,7 +794,16 @@ def step_align(parts, args, step: Step):
 
 
 def step_pulse(parts, args, step: Step):
-    """Body intensity must not depend on pulse length once the pulse is steady (Q14-5)."""
+    """Pulse length (Q14-5): the hydrophone sees at most 500 us; the clinical pulse
+    is the preset's (50 ms). At the focus-1 peak, for each of --pulse-lengths-us:
+    the clean-window body intensity at the end of the pulse, and the pulse
+    intensity integral (PII) from the mean of the records. A steady pulse gives
+    PII = I_body x (D - shortfall), a straight line in D; its slope and
+    intercept give the body intensity and the shortfall, and the mean intensity
+    over the clinical pulse is I_body x (1 - shortfall / clinical length). On
+    the longest pulse, I_PA through the pulse (emission window, pickup
+    subtracted; `pickup` says how many records that needs) shows any drift.
+    """
     soniq, tx, preset, v_per_mpa, info = parts
     ctx = Ctx(soniq, tx, args, preset, v_per_mpa, step)
     st = session_state(Path(args.session))
@@ -799,30 +813,77 @@ def step_pulse(parts, args, step: Step):
     for d in args.pulse_lengths_us:
         prepare_record(ctx, duration_us=d, z_max_mm=40.0)
         rows = take(ctx, 1, duration_us=d, repeats=args.pulse_repeats, label=f"pulse_{d:g}us", plot=True)
-        summary.append({"duration_us": d, "isppa_w_cm2": median_of(rows, "isppa_w_cm2"),
-                        "isppa_em_w_cm2": median_of(rows, "isppa_em_w_cm2"), "pnp_mpa": median_of(rows, "pnp_mpa"),
-                        "effective_pulse_us": median_of(rows, "effective_pulse_us"),
-                        "shortfall_us": median_of(rows, "ringup_shortfall_us")})
+        # The mean of the records (each already averaged by SONIQ) lowers the pickup further.
+        recs = step.records[-args.pulse_repeats:]
+        n_s = min(len(v) for v in recs)
+        mean_wf = replace(ctx.last_wf, volts=np.mean([np.asarray(v[:n_s], float) for v in recs], axis=0),
+                          soniq_params={})
+        timing = ShotTiming(**step.meta[-1]["timing"])
+        mrow, arrays, mres = _analyze(ctx, mean_wf, timing, {"label": f"pulse_{d:g}us_mean"})
+        s = {"duration_us": timing.duration_us, "isppa_w_cm2": median_of(rows, "isppa_w_cm2"),
+             "isppa_em_w_cm2": median_of(rows, "isppa_em_w_cm2"), "pnp_mpa": median_of(rows, "pnp_mpa"),
+             "effective_pulse_us": mrow["effective_pulse_us"], "shortfall_us": mrow["ringup_shortfall_us"],
+             "pii_w_cm2_us": mrow["effective_pulse_us"] * mrow["isppa_w_cm2"],
+             "records_averaged": args.pulse_repeats * ctx.averages}
+        summary.append(s)
+        last = (timing, arrays)
     ref = summary[-1]
     for s in summary:
         s["isppa_vs_longest_pct"] = 100 * (s["isppa_w_cm2"] / ref["isppa_w_cm2"] - 1)
         s["em_vs_clean_pct"] = 100 * (s["isppa_em_w_cm2"] / s["isppa_w_cm2"] - 1)
-        logger.info("  %6g us: body ISPPA %.4g W/cm2 (%+.1f %% vs %g us), emission-window %+.1f %%, "
-                    "shortfall %.2f us", s["duration_us"], s["isppa_w_cm2"], s["isppa_vs_longest_pct"],
-                    ref["duration_us"], s["em_vs_clean_pct"], s["shortfall_us"])
-    sf = np.array([s["shortfall_us"] for s in summary])
+    fit = pulse_length_fit([s["duration_us"] for s in summary], [s["pii_w_cm2_us"] for s in summary],
+                           clinical_us=preset.pulse_length_us)
+    for s, res in zip(summary, fit["residual_pct"]):
+        s["pii_residual_pct"] = res
+        logger.info("  %6g us: body ISPPA %.4g W/cm2 (%+.1f %% vs %g us), emission-window %+.1f %%, PII %.4g "
+                    "W/cm2 us (%+.2f %% off the line)", s["duration_us"], s["isppa_w_cm2"],
+                    s["isppa_vs_longest_pct"], ref["duration_us"], s["em_vs_clean_pct"], s["pii_w_cm2_us"], res)
+    # Drift through the longest pulse, from the mean record's emission window.
+    timing, arrays = last
+    t_env, i_env = intensity_envelope(arrays["t_us"], arrays["p_filt_mpa"], timing,
+                                      frequency_kHz=preset.frequency_khz, rho_c=ctx.rho_c,
+                                      start_margin_us=ctx.start_margin_us, end_margin_us=args.clean_end_margin_us)
+    drift = drift_fit(t_env, i_env)
+    n_avg = ref["records_averaged"]
+    need = st.get("pickup_records_needed_wide")
+    env_ok = bool(st.get("pickup_ok")) and need is not None and n_avg >= need
+    span_ms = drift.get("span_us", 0.0) / 1000.0
+    change = drift["drift_pct_per_ms"] * span_ms
+    drift_seen = bool(np.isfinite(change) and abs(change) > args.pulse_drift_limit_pct
+                      and abs(drift["drift_pct_per_ms"]) > 2 * drift["drift_se_pct_per_ms"])
+    if not env_ok:
+        logger.warning("CHECK: the drift reading uses the emission window with %d records averaged; `pickup` %s",
+                       n_avg, f"needs {need}" if need is not None else "has not shown the emission window can be read")
+    # What the hydrophone can say about the clinical pulse: a straight-line drift anywhere in the
+    # 95 % range would move the mean over it by up to this much. It cannot see further.
+    slope_95 = abs(drift["drift_pct_per_ms"]) + 2 * drift["drift_se_pct_per_ms"]
+    drift["clinical_mean_bound_pct"] = slope_95 * preset.pulse_length_us / 2000.0
+    (logger.warning if drift_seen else logger.info)(
+        "pulse drift through the %g us pulse: %+.2f %% per ms (+- %.2f), %+.2f %% over the %.0f us measured. "
+        "Over the clinical %g ms pulse a straight-line drift in that range could move the mean I_PA by up to %.0f %%: "
+        "the hydrophone cannot bound drift over the clinical pulse; the balance (clinical pulse) does",
+        ref["duration_us"], drift["drift_pct_per_ms"], drift["drift_se_pct_per_ms"], change,
+        drift.get("span_us", 0.0), preset.pulse_length_us / 1000.0, drift["clinical_mean_bound_pct"])
     ok_i = all(abs(s["isppa_vs_longest_pct"]) <= 3 for s in summary)
-    ok_s = bool(np.nanmax(sf) - np.nanmin(sf) <= 2.0)
+    ok_line = len(summary) >= 3 and all(abs(r) <= 2 for r in fit["residual_pct"])
+    logger.info("pulse fit: body I_PA %.4g W/cm2, shortfall %.2f us; over the clinical %g us pulse the mean I_PA "
+                "is %.4f x the body (%.4g W/cm2), if the pulse stays steady", fit["body_ipa_w_cm2"],
+                fit["shortfall_us"], fit["clinical_us"], fit["clinical_ipa_factor"], fit["clinical_ipa_w_cm2"])
     freq = working_frequency(step)
-    (logger.info if ok_i and ok_s else logger.error)(
-        "pulse-length check %s: body intensity within 3 %% across lengths: %s; shortfall within 2 us: %s",
-        "OK" if ok_i and ok_s else "CHECK", ok_i, ok_s)
+    ok = ok_i and ok_line and not drift_seen
+    (logger.info if ok else logger.error)(
+        "pulse-length check %s: body intensity within 3 %% across lengths: %s; PII on a straight line within 2 %% "
+        "(3+ lengths): %s; no drift over %g %% through the longest pulse: %s", "OK" if ok else "CHECK", ok_i,
+        ok_line, args.pulse_drift_limit_pct, not drift_seen)
     f_ok = 360 <= freq["frequency_khz"] <= 440
     (logger.info if f_ok else logger.error)("acoustic working frequency %.2f kHz over %d cycles (360-440 kHz)",
                                             freq["frequency_khz"], freq["cycles"])
-    update_session(Path(args.session), pulse_check=summary, pulse_check_ok=bool(ok_i and ok_s),
-                   shortfall_us=float(np.nanmedian(sf)), frequency=freq)
-    step.json("pulse_check.json", {"summary": summary, "frequency": freq})
+    write_csv(step.path / "pulse.csv", summary)
+    write_csv(step.path / "envelope.csv", [{"t_us": a, "ipa_w_cm2": b} for a, b in zip(t_env, i_env)])
+    update_session(Path(args.session), pulse_check=summary, pulse_check_ok=bool(ok), pulse_fit=fit,
+                   pulse_drift=drift, shortfall_us=fit["shortfall_us"], frequency=freq)
+    step.json("pulse_check.json", {"summary": summary, "fit": fit, "drift": drift, "envelope_trusted": env_ok,
+                                   "frequency": freq})
 
 
 def working_frequency(step: Step) -> dict:
@@ -1080,6 +1141,129 @@ def step_rfcheck(parts, args, step: Step):
         "OK" if ok else "FAILED", settle_ok, len(judged), within)
     update_session(Path(args.session), rfcheck_ok=bool(ok), noise_avg_ratio=ratio, noise_avg_records=n_max,
                    noise_random=noise_random, emission_ok=emission_ok)
+
+
+def _parse_band(s: str) -> tuple[float, float]:
+    lo, hi = (float(x) for x in s.split("-"))
+    return lo, hi
+
+
+def step_pickup(parts, args, step: Step):
+    """Does averaging and band-pass filtering take the switching pickup out of the
+    emission window? Deep on axis, where the clean window after switching stops
+    is long, the steady body read while elements still switch must match the
+    clean window of the same record, in I_PA and in the per-cycle peaks.
+
+    At each depth: ``--pk-records`` single records of focus 1 at the working
+    pulse. Offline, records are averaged in disjoint groups of n = 1, 2, 4 ...
+    (as SONIQ's averaging would) and each group mean is band-passed with each
+    of ``--pk-bands``. Per group: emission-window I_PA raw and with the
+    pickup's mean square (measured before the sound arrives) subtracted, the
+    same over the last 10 cycles before switching stops, and the median PNP
+    and PPP; each against the clean window. The step reports, per band, the
+    fewest records averaged for which every group at every depth reads within
+    ``--pk-tolerance-pct`` of the clean window.
+    """
+    soniq, tx, preset, v_per_mpa, info = parts
+    ctx = Ctx(soniq, tx, args, preset, v_per_mpa, step)
+    focus1 = fit_foci(preset)[0]
+    d = args.pk_pulse_us
+    bands = [_parse_band(b) for b in args.pk_bands]
+    wide = bands[0]
+    ctx.set_averages(1, gated=False)
+    R = args.pk_records
+    ns = [n for n in (2 ** i for i in range(12)) if n <= R]
+    table = []
+    for z in args.pk_depths:
+        soniq.move_abs(x=focus1.x_mm, y=focus1.y_mm, z=float(z))
+        prepare_record(ctx, duration_us=d, z_max_mm=float(z) + 3.0)
+        take(ctx, 1, duration_us=d, repeats=R, label=f"pk_z{z:g}", plot=True)
+        recs, meta = step.records[-R:], step.meta[-R:]
+        timing = ShotTiming(**meta[0]["timing"])
+        n_s = min(len(v) for v in recs)
+        t = meta[0]["t_first_us"] + np.arange(n_s) * meta[0]["dt_us"]
+        pre = t < -PRE_EMISSION_GUARD_US
+        p = np.array([(np.asarray(v[:n_s], float) - np.mean(v[:n_s][pre])) / v_per_mpa for v in recs])
+        for band in bands:
+            for n in ns:
+                groups = [emission_vs_clean(t, p[g * n:(g + 1) * n].mean(axis=0), timing,
+                                            frequency_kHz=preset.frequency_khz, rho_c=ctx.rho_c, band_mhz=band,
+                                            start_margin_us=ctx.start_margin_us,
+                                            end_margin_us=args.clean_end_margin_us)
+                          for g in range(min(R // n, args.pk_max_groups))]
+                row = {"z_mm": z, "band_mhz": groups[0]["band_mhz"], "records_averaged": n, "groups": len(groups),
+                       "clean_cycles": groups[0]["clean_cycles"], "em_cycles": groups[0]["em_cycles"]}
+                for k in ("ipa_clean", "pnp_clean", "ppp_clean", "noise_kpa_rms"):
+                    row[k] = float(np.mean([g[k] for g in groups]))
+                for k in ("ipa_em_raw_pct", "ipa_em_sub_pct", "ipa_em_late_sub_pct", "pnp_em_pct", "ppp_em_pct"):
+                    v = np.array([g.get(k, np.nan) for g in groups], float)
+                    row[k] = float(np.mean(v))
+                    row[k.replace("_pct", "_worst_pct")] = float(v[np.nanargmax(np.abs(v))]) if np.isfinite(v).any() \
+                        else float("nan")
+                table.append(row)
+        here = [q for q in table if q["z_mm"] == z]
+        ref = here[len(ns) - 1]["ipa_clean"]  # the reporting band, most records averaged
+        for r in here:  # what a band leaves out of the clean-window intensity (harmonics)
+            r["ipa_clean_vs_wide_pct"] = 100 * (r["ipa_clean"] / ref - 1)
+        for r in (q for q in table if q["z_mm"] == z):
+            logger.info("pickup z %4.1f mm, %-9s band, mean of %2d (%d groups): emission vs clean I_PA raw %+6.1f %%, "
+                        "noise subtracted %+6.1f %% (worst %+6.1f), last 10 cycles %+6.1f %%; PNP %+5.1f %% (worst "
+                        "%+5.1f), PPP %+5.1f %%; pickup %.1f kPa rms", z, r["band_mhz"], r["records_averaged"],
+                        r["groups"], r["ipa_em_raw_pct"], r["ipa_em_sub_pct"], r["ipa_em_sub_worst_pct"],
+                        r["ipa_em_late_sub_pct"], r["pnp_em_pct"], r["pnp_em_worst_pct"], r["ppp_em_pct"],
+                        r["noise_kpa_rms"])
+    tol = args.pk_tolerance_pct
+    needed = {}
+    for band in {r["band_mhz"] for r in table}:
+        for n in ns:
+            rows = [r for r in table if r["band_mhz"] == band and r["records_averaged"] == n]
+            worst = [abs(r[k]) for r in rows for k in ("ipa_em_sub_worst_pct", "pnp_em_worst_pct", "ppp_em_worst_pct")]
+            if rows and all(np.isfinite(worst)) and max(worst) <= tol:
+                needed[band] = n
+                break
+    wide_key = f"{wide[0]:g}-{wide[1]:g}"
+    ok = wide_key in needed
+    for band in sorted({r["band_mhz"] for r in table}):
+        (logger.info if band in needed else logger.warning)(
+            "pickup %s band: %s", band, f"emission window within {tol:g} % of the clean window (I_PA noise "
+            f"subtracted, PNP, PPP) with {needed[band]} record(s) averaged" if band in needed else
+            f"NOT within {tol:g} % with up to {R} records averaged")
+    (logger.info if ok else logger.warning)(
+        "pickup %s: %s", "OK" if ok else "CHECK", f"the reporting band ({wide_key} MHz) needs {needed[wide_key]} "
+        "record(s) averaged to read the emission window" if ok else
+        "averaging does not bring the emission window to the clean window in the reporting band; "
+        "intensity comes from the clean window only")
+    write_csv(step.path / "pickup.csv", table)
+    step.json("pickup.json", {"table": table, "records_needed": needed, "tolerance_pct": tol})
+    _plot_pickup(table, step.path / "pickup.png")
+    update_session(Path(args.session), pickup_ok=bool(ok), pickup_records_needed=needed,
+                   pickup_records_needed_wide=needed.get(wide_key))
+
+
+def _plot_pickup(table: list[dict], path: Path) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    bands = sorted({r["band_mhz"] for r in table})
+    fig, axs = plt.subplots(1, 3, figsize=(14, 4.5), constrained_layout=True, sharex=True)
+    for ax, key, name in zip(axs, ("ipa_em_raw_pct", "ipa_em_sub_worst_pct", "pnp_em_worst_pct"),
+                             ("I_PA raw (mean of groups)", "I_PA pickup subtracted (worst group)",
+                              "PNP (worst group)")):
+        for i, band in enumerate(bands):
+            zs = sorted({r["z_mm"] for r in table})
+            for j, z in enumerate(zs):
+                rows = sorted((r for r in table if r["band_mhz"] == band and r["z_mm"] == z),
+                              key=lambda r: r["records_averaged"])
+                ax.plot([r["records_averaged"] for r in rows], [r[key] for r in rows], "o-",
+                        color=f"C{i}", alpha=0.35 + 0.65 * (j + 1) / len(zs), label=f"{band} MHz, z {z:g}")
+        ax.axhspan(-2, 2, color="0.9")
+        ax.set_xscale("log", base=2)
+        ax.set_xlabel("records averaged")
+        ax.set_ylabel("emission window vs clean window (%)")
+        ax.set_title(name)
+    axs[0].legend(fontsize=7)
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
 
 
 def step_train(parts, args, step: Step):
@@ -1340,7 +1524,7 @@ def parse_foci(text: str) -> list[int]:
     return out
 
 
-STEPS = ["session", "depth", "align", "acq", "pulse", "rfcheck", "train", "peaks", "maps", "analyze"]
+STEPS = ["session", "depth", "align", "acq", "rfcheck", "pickup", "pulse", "train", "peaks", "maps", "analyze"]
 
 
 def build_parser():
@@ -1399,10 +1583,22 @@ def build_parser():
                    help=f"override the measured clean-window start margin (default {CLEAN_START_MARGIN_US:g} "
                         "until rfcheck)")
     g.add_argument("--clean-end-margin-us", type=float, default=CLEAN_END_MARGIN_US)
+    g = p.add_argument_group("pickup (focus 1 on axis, single records, averaged offline)")
+    g.add_argument("--pk-depths", type=float, nargs="+", default=[35.0, 50.0, 65.0])
+    g.add_argument("--pk-records", type=int, default=32, help="single records per depth")
+    g.add_argument("--pk-pulse-us", type=float, default=DEFAULT_PLAN["pulse_us"])
+    g.add_argument("--pk-bands", nargs="+", default=["0.05-2.0", "0.05-1.0", "0.3-0.5"],
+                   help="band-passes to try, MHz; the first is the reporting band")
+    g.add_argument("--pk-max-groups", type=int, default=8, help="disjoint groups per number averaged")
+    g.add_argument("--pk-tolerance-pct", type=float, default=2.0)
+    g.add_argument("--fake-droop-pct-per-ms", type=float, default=0.0,
+                   help="--fake only: I_PA falls this much per ms through each pulse")
     g = p.add_argument_group("align, pulse, train, peaks")
     g.add_argument("--align-half-mm", type=float, default=6.0)
     g.add_argument("--align-from-here", action="store_true", help="start the search at the current x/y")
-    g.add_argument("--pulse-lengths-us", type=float, nargs="+", default=[50.0, 100.0, 200.0, 500.0])
+    g.add_argument("--pulse-lengths-us", type=float, nargs="+", default=[20.0, 50.0, 100.0, 200.0, 500.0])
+    g.add_argument("--pulse-drift-limit-pct", type=float, default=1.0,
+                   help="largest I_PA change through the longest pulse before it counts as drift")
     g.add_argument("--pulse-repeats", type=int, default=4, help="averaged records per pulse length")
     g.add_argument("--train-repeats", type=int, default=4, help="averaged records per point and mode")
     g.add_argument("--train-interval-ms", type=float, default=TRAIN_INTERVAL_MS)
@@ -1461,7 +1657,8 @@ def main(argv=None):
             tx = FakePresetTransmitter(args, world) if args.fake else PresetTransmitter(args)
             with tx:
                 fn = {"session": step_session, "depth": step_depth, "align": step_align, "acq": step_acq,
-                      "pulse": step_pulse, "rfcheck": step_rfcheck, "train": step_train, "peaks": step_peaks,
+                      "pulse": step_pulse, "rfcheck": step_rfcheck, "pickup": step_pickup, "train": step_train,
+                      "peaks": step_peaks,
                       "maps": step_maps}[args.step]
                 try:
                     fn((soniq, tx, preset, v_per_mpa, info), args, step)
