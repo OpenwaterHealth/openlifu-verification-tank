@@ -228,3 +228,38 @@ def test_pulse_step_flags_drift_on_the_fake_tank(tmp_path):
     st = json.loads((sess / "session.json").read_text())
     assert st["pulse_drift"]["drift_pct_per_ms"] == pytest.approx(-8.0, abs=3.0)
     assert not st["pulse_check_ok"]
+
+
+def test_axis_preset_foci_sit_on_the_array_axis():
+    """The tilt check's steered rows: focus 1's elements, focused on (0, 0, z), firing from focus 1's start."""
+    from openlifu_verification.preset_foci import axis_preset
+    p = load_preset()
+    a = axis_preset(p, [30.0, 40.0, 50.0], 1484.0)
+    assert a.n_foci == 3 and (a.apodization == p.apodization[0]).all()
+    foci = fit_foci(a)
+    assert [math.hypot(f.x_mm, f.y_mm) for f in foci] == pytest.approx([0, 0, 0], abs=0.01)
+    assert [f.z_mm for f in foci] == pytest.approx([30.0, 40.0, 50.0], rel=0.02)
+    assert [f.d_min_us for f in foci] == pytest.approx([fit_foci(p)[0].d_min_us] * 3, abs=1e-3)
+
+
+def test_line_fit_slope_and_error():
+    s = _script()
+    z = np.array([33.5, 30.0, 40.0, 50.0])
+    m, se, rms = s._line_fit(z, 0.03 * z + 0.2)
+    assert m == pytest.approx(0.03) and se == pytest.approx(0.0, abs=1e-9) and rms == pytest.approx(0.0, abs=1e-9)
+    m, se, rms = s._line_fit(z, 0.03 * z + np.array([0.02, -0.02, 0.02, -0.02]))
+    assert se > 0 and rms > 0
+
+
+@pytest.mark.slow
+def test_align_measures_a_tilted_array(tmp_path):
+    """The fake array leans 1.7 deg in x and 1.2 deg in y; align reads it back and fails the 1.5 deg limit."""
+    s = _script()
+    sess = tmp_path / "sess"
+    common = ["--fake", "--session", str(sess), "--arm-delay-s", "0", "--refire-after-s", "0.01"]
+    s.main(["session", *common, "--water-temp-c", "22", "--water-do-mg-l", "3"])
+    s.main(["align", *common, "--fake-tilt-deg", "1.7", "1.2"])
+    st = json.loads((sess / "session.json").read_text())
+    assert st["tilt"]["tilt_x_deg"] == pytest.approx(1.7, abs=0.3)
+    assert st["tilt"]["tilt_y_deg"] == pytest.approx(1.2, abs=0.3)
+    assert not st["tilt_ok"]

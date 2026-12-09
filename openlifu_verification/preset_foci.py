@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Optional
 
@@ -154,3 +154,27 @@ def arrival_timing_us(preset: Preset, k: int, hydrophone_mm, positions_mm: Optio
     a = d + r / (sos_m_s * 1e-3)
     return {"first_arrival_us": float(a.min()), "last_arrival_us": float(a.max()),
             "d_min_us": float(d.min()), "d_max_us": float(d.max())}
+
+
+def axis_preset(preset: Preset, z_mm, sos_m_s: float = 1484.0, positions_mm: Optional[np.ndarray] = None,
+                like_focus: int = 1) -> Preset:
+    """Foci on the array axis at depths ``z_mm``, one row each, for the tilt check.
+
+    Each row uses focus ``like_focus``'s elements (its apodization) with
+    delays focusing at (0, 0, z): ``d_i = t0 - r_i / c``, with t0 set so the
+    first element fires when focus ``like_focus``'s first element does. The
+    rows are not part of the released preset; everything else (voltage,
+    frequency, module_invert) is the preset's.
+    """
+    P = element_positions_mm() if positions_mm is None else np.asarray(positions_mm, float)
+    apod = preset.apodization[like_focus - 1]
+    on = apod > 0
+    d0 = float(preset.delays_s[like_focus - 1][on].min())
+    rows = []
+    for z in z_mm:
+        tof = np.linalg.norm(P - np.array([0.0, 0.0, float(z)]), axis=1) * 1e-3 / sos_m_s  # s
+        d = np.where(on, tof[on].max() - tof + d0, 0.0)
+        rows.append(d)
+    n = len(rows)
+    return replace(preset, path=f"{preset.path}#axis", delays_s=np.array(rows),
+                   apodization=np.repeat(apod[None, :], n, axis=0))

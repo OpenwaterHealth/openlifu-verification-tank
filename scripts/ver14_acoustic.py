@@ -77,7 +77,7 @@ sys.modules["soniq_dryrun"] = sd
 _spec.loader.exec_module(sd)
 
 from openlifu_verification.preset_foci import (  # noqa: E402
-    BUNDLED_PRESET, BUNDLED_PRESET_SOURCE, arrival_timing_us, element_positions_mm, fit_foci,
+    BUNDLED_PRESET, BUNDLED_PRESET_SOURCE, arrival_timing_us, axis_preset, element_positions_mm, fit_foci,
     load_preset)
 from openlifu_verification.pulse_align import estimate_lag_samples  # noqa: E402
 from openlifu_verification.soniq_client import SoniqClient, SoniqError, Waveform, capture_shot  # noqa: E402
@@ -95,8 +95,7 @@ VDIV_STEPS = (0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5)
 SECONDS_PER_RECORD = 0.8     # bench, 8 Dec: about 0.7 s per arm/fire/fetch, plus the move
 MIN_Z_MM = 9.0               # never bring the hydrophone closer to the array face than this
 MAX_PULSE_US = 500.0         # 7 Dec: 500 us pulses at clinical drive are agreed for the hydrophone
-TILT_DZ_MM = (-5.0, 10.0)    # align: where the tilt check looks, relative to the focus-1 peak
-TILT_LIMIT_DEG = 1.5         # about 0.4 mm over 15 mm
+TILT_LIMIT_DEG = 1.5         # about 0.5 mm over the 20 mm the tilt foci span
 MIN_INTERVAL_MS = 20.0       # single-focus repeat interval agreed for the hydrophone
 TRAIN_INTERVAL_MS = 1.25     # train mode: pulse + the firmware's 1 ms profile switch, with margin
 MAX_TRAIN_ON_US = 2000.0     # train mode: sound per record (16 x 100 us = 1.6 ms)
@@ -310,12 +309,15 @@ class FakePresetWorld(sd.FakeWorld):
         self.spike_v = 3e-4  # rms of one switching spike, per element at 30 V
         self.spike_tau_us = 0.3
         self.droop_pct_per_ms = float(getattr(args, "fake_droop_pct_per_ms", 0.0) or 0.0)
+        tx_deg, ty_deg = getattr(args, "fake_tilt_deg", None) or (0.0, 0.0)
+        self.tilt = (math.tan(math.radians(tx_deg)), math.tan(math.radians(ty_deg)))  # array axis per mm of z
 
     def _row(self, k, t, h, v_out):
         s = self.state
         f = self.args.frequency_khz / 1000.0
-        on = self.preset.apodization[k - 1] > 0
-        d = self.preset.delays_s[k - 1][on] * 1e6
+        pre = s.get("preset") or self.preset  # the tilt check loads steered rows
+        on = pre.apodization[k - 1] > 0
+        d = pre.delays_s[k - 1][on] * 1e6
         r = np.linalg.norm(self.P[on] - h, axis=1)
         D, ramp = s["duration"], 1.5
         lo = np.searchsorted(t, d.min() - 1.0)
@@ -350,7 +352,8 @@ class FakePresetWorld(sd.FakeWorld):
         if s.get("row") is None and not s.get("train"):
             return super().signal(t_trig, pos)
         t = t_trig - self.args.transmit_delay_us
-        h = np.array([pos["x"], pos["y"], pos["z"]])
+        # A tilted array: its axis drifts sideways in the stage frame by tilt x z.
+        h = np.array([pos["x"] - self.tilt[0] * pos["z"], pos["y"] - self.tilt[1] * pos["z"], pos["z"]])
         v = np.zeros_like(t)
         if s.get("train"):
             T = s["interval_ms"] * 1e3
@@ -372,14 +375,15 @@ class FakePresetTransmitter(sd.FakeTransmitter):
     def load_focus(self, preset, k, *, voltage, duration_us, interval_ms=MIN_INTERVAL_MS, shots=1):
         check_focus_drive(preset, voltage, duration_us, interval_ms)
         n, _ = whole_cycles(duration_us, preset.frequency_khz)
-        self.world.state.update(row=k, train=False, voltage=voltage, duration=n * 1000.0 / preset.frequency_khz)
+        self.world.state.update(row=k, train=False, voltage=voltage, duration=n * 1000.0 / preset.frequency_khz,
+                                preset=preset)
         return {"mode": "focus", "focus": k, "cycles": n, "voltage": voltage, "shots": shots}
 
     def load_train(self, preset, *, voltage, duration_us, interval_ms=TRAIN_INTERVAL_MS, shots=1,
                    repeat_ms=TRAIN_REPEAT_MS):
         check_train_drive(preset, voltage, duration_us, interval_ms, repeat_ms)
         n, _ = whole_cycles(duration_us, preset.frequency_khz)
-        self.world.state.update(row=None, train=True, voltage=voltage, interval_ms=interval_ms,
+        self.world.state.update(row=None, train=True, preset=None, voltage=voltage, interval_ms=interval_ms,
                                 duration=n * 1000.0 / preset.frequency_khz)
         return {"mode": "train", "cycles": n, "voltage": voltage, "interval_ms": interval_ms}
 
@@ -781,27 +785,47 @@ def step_align(parts, args, step: Step):
     soniq.set_position_label("y", 0.0)
     logger.info("align: focus-1 peak at SONIQ x %.3f, y %.3f, z %.2f mm; x/y relabelled 0, 0 there",
                 peak["x"], peak["y"], peak["z"])
-    # Tilt: the centre focus is on the array axis, so its lateral peak must not walk with z.
-    # Checked beyond the array's near field: 5 mm before the peak to 10 mm past it.
-    z_lo, z_hi = TILT_DZ_MM
-    shifts = {}
-    for dz in (z_lo, z_hi):
-        c = {"x": 0.0, "y": 0.0, "z": peak["z"] + dz}
-        shifts[dz] = (line_search(ctx, 1, "x", c, 3.0, 0.25, f"tilt_z{dz:+g}", d),
-                      line_search(ctx, 1, "y", c, 3.0, 0.25, f"tilt_z{dz:+g}", d))
-    span = z_hi - z_lo
-    dx = shifts[z_hi][0] - shifts[z_lo][0]
-    dy = shifts[z_hi][1] - shifts[z_lo][1]
-    tilt = {"dz_mm": span, "dx_mm": dx, "dy_mm": dy,
-            "tilt_x_deg": math.degrees(math.atan2(dx, span)), "tilt_y_deg": math.degrees(math.atan2(dy, span))}
+    # Tilt: foci steered onto the array axis at several depths with focus 1's elements. Each
+    # one's lateral peak at its own focal depth lies on the axis, so a straight line through
+    # them (and the focus-1 peak) gives the axis direction in the stage frame.
+    axis = axis_preset(preset, args.tilt_depths_mm, ctx.sos, ctx.positions)
+    actx = Ctx(soniq, tx, args, axis, v_per_mpa, step)
+    prepare_record(actx, duration_us=d, z_max_mm=max(args.tilt_depths_mm) + 5.0)
+    pts = [(0.0, 0.0, peak["z"])]  # focus 1: x/y were just relabelled 0, 0 at its peak
+    for j, z in enumerate(args.tilt_depths_mm, start=1):
+        c = {"x": 0.0, "y": 0.0, "z": float(z)}
+        for half, stp in ((3.0, 0.5), (1.0, 0.25)):
+            c["x"] = line_search(actx, j, "x", c, half, stp, f"tilt_axis_z{z:g}", d)
+            c["y"] = line_search(actx, j, "y", c, half, stp, f"tilt_axis_z{z:g}", d)
+        pts.append((c["x"], c["y"], float(z)))
+    P = np.array(pts)
+    tilt = {"points_mm": P.tolist(), "z_span_mm": float(np.ptp(P[:, 2]))}
+    for ax, col in (("x", 0), ("y", 1)):
+        slope, se, rms = _line_fit(P[:, 2], P[:, col])
+        tilt[f"tilt_{ax}_deg"] = math.degrees(math.atan(slope))
+        tilt[f"tilt_{ax}_se_deg"] = math.degrees(se)
+        tilt[f"residual_{ax}_um"] = rms * 1e3
     ok = max(abs(tilt["tilt_x_deg"]), abs(tilt["tilt_y_deg"])) <= TILT_LIMIT_DEG
     (logger.info if ok else logger.error)(
-        "tilt %s: the focus-1 peak moves %+.2f mm in x and %+.2f mm in y over %g mm of z (%.2f, %.2f deg)%s",
-        "OK" if ok else "CHECK", dx, dy, span, tilt["tilt_x_deg"], tilt["tilt_y_deg"],
+        "tilt %s: the array axis leans %+.2f deg (+- %.2f) in x and %+.2f deg (+- %.2f) in y, from %d on-axis foci "
+        "over %.0f mm of z (line residual %.0f / %.0f um rms)%s", "OK" if ok else "CHECK", tilt["tilt_x_deg"],
+        tilt["tilt_x_se_deg"], tilt["tilt_y_deg"], tilt["tilt_y_se_deg"], len(P), tilt["z_span_mm"],
+        tilt["residual_x_um"], tilt["residual_y_um"],
         "" if ok else f" (limit {TILT_LIMIT_DEG:g} deg): level the array fixture and run align again")
     soniq.move_abs(x=0.0, y=0.0, z=peak["z"])
     update_session(Path(args.session), focus1_peak_z_mm=peak["z"], tilt=tilt, tilt_ok=ok)
     step.json("align.json", {"peak_before_relabel": peak, "tilt": tilt})
+
+
+def _line_fit(z, v) -> tuple[float, float, float]:
+    """Slope of v against z, its standard error (nan with only two points) and the rms residual."""
+    z, v = np.asarray(z, float), np.asarray(v, float)
+    A = np.vstack([z, np.ones_like(z)]).T
+    (m, c), *_ = np.linalg.lstsq(A, v, rcond=None)
+    r = v - (m * z + c)
+    dof = z.size - 2
+    se = math.sqrt(float(r @ r) / dof / float(np.sum((z - z.mean()) ** 2))) if dof > 0 else float("nan")
+    return float(m), se, float(np.sqrt(np.mean(r ** 2)))
 
 
 def step_pulse(parts, args, step: Step):
@@ -1605,6 +1629,10 @@ def build_parser():
     g = p.add_argument_group("align, pulse, train, peaks")
     g.add_argument("--align-half-mm", type=float, default=6.0)
     g.add_argument("--align-from-here", action="store_true", help="start the search at the current x/y")
+    g.add_argument("--tilt-depths-mm", type=float, nargs="+", default=[30.0, 40.0, 50.0],
+                   help="on-axis foci (focus 1's elements, steered) whose lateral peaks give the tilt")
+    g.add_argument("--fake-tilt-deg", type=float, nargs=2, default=None, metavar=("X", "Y"),
+                   help="--fake only: tilt the simulated array's axis")
     g.add_argument("--pulse-lengths-us", type=float, nargs="+", default=[20.0, 50.0, 100.0, 200.0, 500.0])
     g.add_argument("--pulse-drift-limit-pct", type=float, default=1.0,
                    help="largest I_PA change through the longest pulse before it counts as drift")
