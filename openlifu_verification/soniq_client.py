@@ -919,7 +919,9 @@ class FakeSoniq:
                 self._record = None
                 return
             raise SoniqError("fake scope timed out")
-        self._record = self._record_now()
+        n = int(self.scope.get("avg", 1)) if self.scope.get("avg_on") else 1
+        # SONIQ's averaging: n triggers per record (one fire here stands for all n pulses).
+        self._record = np.mean([self._record_now() for _ in range(max(1, n))], axis=0)
 
     def GetWaveformPoints(self): return 0 if self._record is None else len(self._record)
 

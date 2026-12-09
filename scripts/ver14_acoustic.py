@@ -16,14 +16,29 @@ Two ways to fire the preset:
          on its own. About 16x faster for the maps. The `train` step must
          show it agrees with `focus` before the maps use it.
 
+Repeats: SONIQ's API has no segmented (rapid-block) capture; its one
+built-in repeat mode is its own waveform averaging, which collects N scope
+triggers inside one DigitizeWaveform call. So, as the mini tank does with
+rapid block, one fire sends N pulses (focus mode) or N whole trains (train
+mode) and SONIQ averages the N records it triggers on. The `acq` step
+checks that against single records before anything else uses it.
+
+Transmit pickup close to the array (no absorber): where the pickup-free
+window after transmission holds under 3 cycles, the point is taken at
+z - 1/3, z and z + 1/3 wavelength and correlation-averaged
+(soniq_shot.dither_average): the sound moves with the hydrophone and the
+pickup does not, so lining up the sound and averaging cancels the pickup.
+The `rfcheck` step tests that against the clean window on axis.
+
 Run the steps in order into one session folder:
 
   session  record configuration; check scope resolution and drive
   depth    plane-wave depth calibration at 30/40/50 mm; relabels SONIQ z
   align    find the focus-1 peak, relabel SONIQ x/y = 0 there; tilt check
   pulse    pulse-length check (50-500 us) and working frequency at focus 1
-  pickup   pickup level with an absorber between array and hydrophone
-  train    train vs focus firing at two points (gate for `maps --mode train`)
+  acq      SONIQ averaging vs single records, timing, trigger jitter (gate for --averages > 1)
+  rfcheck  dithered correlation averaging vs the clean window on axis (gate for shallow points)
+  train    train vs focus firing at four points (gate for `maps --mode train`)
   peaks    per-focus peak search and a 32-shot point at each peak
   maps     axial planes, z_peak plane, 11 mm plane, post-target plane
   analyze  every VER-14 quantity from the saved data, acceptance table, report
@@ -57,9 +72,11 @@ _spec.loader.exec_module(sd)
 from openlifu_verification.preset_foci import (  # noqa: E402
     BUNDLED_PRESET, BUNDLED_PRESET_SOURCE, arrival_timing_us, element_positions_mm, fit_foci,
     load_preset)
-from openlifu_verification.soniq_client import SoniqClient, SoniqError, Waveform  # noqa: E402
+from openlifu_verification.pulse_align import estimate_lag_samples  # noqa: E402
+from openlifu_verification.soniq_client import SoniqClient, SoniqError, Waveform, capture_shot  # noqa: E402
 from openlifu_verification.soniq_shot import (  # noqa: E402
-    ShotTiming, analyze_shot, bandpass, emission_window_intensity, pickup_onset_us, plot_shot)
+    ShotTiming, analyze_shot, bandpass, dither_average, emission_window_intensity, needs_dither, pickup_onset_us,
+    plot_shot)
 
 logger = logging.getLogger("ver14")
 
@@ -75,12 +92,15 @@ MIN_INTERVAL_MS = 20.0       # single-focus repeat interval agreed for the hydro
 TRAIN_INTERVAL_MS = 1.25     # train mode: pulse + the firmware's 1 ms profile switch, with margin
 MAX_TRAIN_ON_US = 2000.0     # train mode: sound per record (16 x 100 us = 1.6 ms)
 TRAIN_SAMPLES_PER_CYCLE = 25
+SHOT_INTERVAL_MS = 50.0      # SONIQ averaging, focus mode: one pulse per scope trigger (>= MIN_INTERVAL_MS)
+TRAIN_REPEAT_MS = 100.0      # SONIQ averaging, train mode: one whole train per scope trigger
+DITHER_WAVELENGTHS = 1 / 3   # pickup rejection: z offsets of -1/3, 0, +1/3 wavelength
 
 # The default scan plan (Q14-9, Q14-10). Every grid is in SONIQ positions in the
 # array frame once `depth` and `align` have relabelled SONIQ.
 DEFAULT_PLAN = {
     "pulse_us": 100.0,
-    "axial": {"lateral_half_mm": 12.0, "lateral_step_mm": 1.0, "z_from_mm": 10.0, "z_to_mm": 65.0,
+    "axial": {"lateral_half_mm": 12.0, "lateral_step_mm": 1.0, "z_from_mm": 11.0, "z_to_mm": 66.0,
               "z_step_mm": 2.5},
     "zpeak": {"inner_half_mm": 15.0, "inner_step_mm": 1.0, "outer_half_mm": 75.0, "outer_step_mm": 5.0},
     "plane11": {"z_mm": 11.0, "inner_half_mm": 20.0, "inner_step_mm": 1.0, "outer_half_mm": 40.0,
@@ -192,7 +212,8 @@ def check_focus_drive(preset, voltage: float, duration_us: float, interval_ms: f
                          f"hydrophone ({MAX_PULSE_US:g} us, >= {MIN_INTERVAL_MS:g} ms)")
 
 
-def check_train_drive(preset, voltage: float, duration_us: float, interval_ms: float) -> None:
+def check_train_drive(preset, voltage: float, duration_us: float, interval_ms: float,
+                      repeat_ms: float = TRAIN_REPEAT_MS) -> None:
     check_voltage(preset, voltage)
     if duration_us * preset.n_foci > MAX_TRAIN_ON_US:
         raise SystemExit(f"train: {preset.n_foci} x {duration_us:g} us is more sound per record than "
@@ -200,6 +221,9 @@ def check_train_drive(preset, voltage: float, duration_us: float, interval_ms: f
     if interval_ms * 1e3 < duration_us + 1000.0:
         raise SystemExit("train: the pulse interval must exceed the pulse by the firmware's 1 ms "
                          "profile-switch time")
+    if repeat_ms < 2 * preset.n_foci * interval_ms:
+        raise SystemExit(f"train: repeat trains at least {2 * preset.n_foci * interval_ms:g} ms apart, so the "
+                         "scope has re-armed before the next train's first pulse")
 
 
 def _pulse(preset, duration_us: float) -> tuple[dict, int]:
@@ -220,7 +244,9 @@ class PresetTransmitter(sd.Transmitter):
         self.tank.lifu.txdevice.set_module_invert(self._preset.data.get("module_invert", False))
 
     def load_focus(self, preset, k: int, *, voltage: float, duration_us: float,
-                   interval_ms: float = MIN_INTERVAL_MS) -> dict:
+                   interval_ms: float = MIN_INTERVAL_MS, shots: int = 1) -> dict:
+        """Focus k's row; one fire sends ``shots`` pulses ``interval_ms`` apart
+        (one scope trigger each, for SONIQ's averaging)."""
         check_focus_drive(preset, voltage, duration_us, interval_ms)
         self._preset = preset
         self._prepare(voltage)
@@ -228,30 +254,34 @@ class PresetTransmitter(sd.Transmitter):
         delays, apod = preset.row(k)
         self.tank.lifu.txdevice.set_solution(
             pulse=pulse, delays=delays, apodizations=apod,
-            sequence={"pulse_interval": interval_ms * 1e-3, "pulse_count": 1,
+            sequence={"pulse_interval": interval_ms * 1e-3, "pulse_count": int(shots),
                       "pulse_train_interval": 0.0, "pulse_train_count": 1},
             trigger_mode="single", profile_index=1, profile_increment=False)
         self.tank.enable_hv_output(wait=True)
-        logger.info("loaded preset focus %d: %d cycles, %g V, %d elements on", k, n, voltage, int(apod.sum()))
-        return {"mode": "focus", "focus": k, "cycles": n, "voltage": voltage}
+        logger.info("loaded preset focus %d: %d cycles, %g V, %d elements on, %d pulse(s) per fire",
+                    k, n, voltage, int(apod.sum()), shots)
+        return {"mode": "focus", "focus": k, "cycles": n, "voltage": voltage, "shots": shots}
 
     def load_train(self, preset, *, voltage: float, duration_us: float,
-                   interval_ms: float = TRAIN_INTERVAL_MS) -> dict:
+                   interval_ms: float = TRAIN_INTERVAL_MS, shots: int = 1,
+                   repeat_ms: float = TRAIN_REPEAT_MS) -> dict:
         """All rows, cycled at pulse boundaries as the released preset runs them
-        (compile_preset: execution_order 1..N, pulse_count N), one train per trigger."""
-        check_train_drive(preset, voltage, duration_us, interval_ms)
+        (compile_preset: execution_order 1..N, pulse_count N); one fire sends
+        ``shots`` whole trains ``repeat_ms`` apart."""
+        check_train_drive(preset, voltage, duration_us, interval_ms, repeat_ms)
         self._preset = preset
         self._prepare(voltage)
         pulse, n = _pulse(preset, duration_us)
         self.tank.lifu.txdevice.set_solution(
             pulse=pulse, delays=preset.delays_s, apodizations=preset.apodization,
             sequence={"pulse_interval": interval_ms * 1e-3, "pulse_count": preset.n_foci,
-                      "pulse_train_interval": 0.0, "pulse_train_count": 1},
+                      "pulse_train_interval": repeat_ms * 1e-3 if shots > 1 else 0.0,
+                      "pulse_train_count": int(shots)},
             trigger_mode="single", profile_index=1)
         self.tank.enable_hv_output(wait=True)
-        logger.info("loaded the %d-focus train: %d cycles per pulse, %g ms apart, %g V", preset.n_foci, n,
-                    interval_ms, voltage)
-        return {"mode": "train", "cycles": n, "voltage": voltage, "interval_ms": interval_ms}
+        logger.info("loaded the %d-focus train: %d cycles per pulse, %g ms apart, %g V, %d train(s) per fire",
+                    preset.n_foci, n, interval_ms, voltage, shots)
+        return {"mode": "train", "cycles": n, "voltage": voltage, "interval_ms": interval_ms, "shots": shots}
 
 
 class FakePresetWorld(sd.FakeWorld):
@@ -267,6 +297,7 @@ class FakePresetWorld(sd.FakeWorld):
         self.soniq.label_off = {0: 0.7, 1: -0.5, 2: 0.4}
         self.k_mpa_mm_per_v = 0.4 * 35.0 / (34 * 30.0)  # about 0.4 MPa at the focus at 30 V
         self.c_mm_us = SOS_WATER_DEFAULT * 1e-3
+        self.pickup_v = 1.5e-4  # per element at 30 V
 
     def _row(self, k, t, h, v_out):
         s = self.state
@@ -284,8 +315,11 @@ class FakePresetWorld(sd.FakeWorld):
             env = np.clip(tau / ramp, 0, 1) * np.clip((D - tau) / ramp, 0, 1)
             p += self.k_mpa_mm_per_v * s["voltage"] / ri * env * np.sin(2 * np.pi * f * tau)
         v_out[lo:hi] += p * self.v_per_mpa
-        emitting = (tt >= d.min()) & (tt <= d.max() + D)
-        v_out[lo:hi] += emitting * 0.004 * np.sin(2 * np.pi * 2.0 * tt)  # transmit pickup
+        # Transmit pickup: an electrical copy of every element's drive, so at the drive
+        # frequency and in step with it, and the same wherever the hydrophone is.
+        for di in d:
+            on_i = (tt >= di) & (tt <= di + D)
+            v_out[lo:hi] += on_i * self.pickup_v * s["voltage"] / 30.0 * np.sin(2 * np.pi * f * (tt - di))
 
     def signal(self, t_trig, pos):
         s = self.state
@@ -311,14 +345,15 @@ class FakePresetTransmitter(sd.FakeTransmitter):
         self.world.state.update(row=None, train=False)
         return super().configure(**kw)
 
-    def load_focus(self, preset, k, *, voltage, duration_us, interval_ms=MIN_INTERVAL_MS):
+    def load_focus(self, preset, k, *, voltage, duration_us, interval_ms=MIN_INTERVAL_MS, shots=1):
         check_focus_drive(preset, voltage, duration_us, interval_ms)
         n, _ = whole_cycles(duration_us, preset.frequency_khz)
         self.world.state.update(row=k, train=False, voltage=voltage, duration=n * 1000.0 / preset.frequency_khz)
-        return {"mode": "focus", "focus": k, "cycles": n, "voltage": voltage}
+        return {"mode": "focus", "focus": k, "cycles": n, "voltage": voltage, "shots": shots}
 
-    def load_train(self, preset, *, voltage, duration_us, interval_ms=TRAIN_INTERVAL_MS):
-        check_train_drive(preset, voltage, duration_us, interval_ms)
+    def load_train(self, preset, *, voltage, duration_us, interval_ms=TRAIN_INTERVAL_MS, shots=1,
+                   repeat_ms=TRAIN_REPEAT_MS):
+        check_train_drive(preset, voltage, duration_us, interval_ms, repeat_ms)
         n, _ = whole_cycles(duration_us, preset.frequency_khz)
         self.world.state.update(row=None, train=True, voltage=voltage, interval_ms=interval_ms,
                                 duration=n * 1000.0 / preset.frequency_khz)
@@ -341,17 +376,49 @@ class Ctx:
         self.loaded = None
         self.last_wf = None
         self.positions = element_positions_mm()
+        self.frequency_khz = float((st.get("frequency") or {}).get("frequency_khz") or preset.frequency_khz)
+        if not np.isfinite(self.frequency_khz):
+            self.frequency_khz = preset.frequency_khz
+        self.state = st
+        self.averages = 1
+
+    def set_averages(self, n: int, *, gated: bool = True) -> None:
+        """SONIQ averages ``n`` triggers per record; one fire then sends n pulses (or trains)."""
+        n = max(1, int(n))
+        if gated and n > 1 and not self.state.get("acq_ok") and not self.args.fake:
+            raise SystemExit(f"--averages {n} needs a passed `acq` step in this session (or use --averages 1)")
+        if n != self.averages:
+            self.averages = n
+            self.write_averages()
+
+    def write_averages(self) -> None:
+        self.soniq.call("SetScopeWFAverage", self.averages > 1)
+        self.soniq.call("SetScopeWFAveraging", self.averages)
+        self.soniq.call("SetScopeMedianWF", False)
+        self.soniq.call("SetScopeUseCorrelation", bool(self.args.soniq_correlation))
+
+    def fire_period_s(self) -> float:
+        """Time for one fire's worth of pulses or trains."""
+        if self.loaded and self.loaded[0] == "train":
+            return self.averages * self.args.train_repeat_ms * 1e-3
+        return self.averages * self.args.shot_interval_ms * 1e-3
 
     def load(self, k: int, duration_us: float) -> None:
-        if self.loaded != (k, duration_us):
-            self.tx.load_focus(self.preset, k, voltage=self.voltage, duration_us=duration_us)
-            self.loaded = (k, duration_us)
+        if self.loaded != (k, duration_us, self.averages):
+            iv = self.args.shot_interval_ms if self.averages > 1 else MIN_INTERVAL_MS
+            self.tx.load_focus(self.preset, k, voltage=self.voltage, duration_us=duration_us, interval_ms=iv,
+                               shots=self.averages)
+            self.loaded = (k, duration_us, self.averages)
 
     def load_train(self, duration_us: float) -> None:
-        if self.loaded != ("train", duration_us):
+        if self.loaded != ("train", duration_us, self.averages):
             self.tx.load_train(self.preset, voltage=self.voltage, duration_us=duration_us,
-                               interval_ms=self.args.train_interval_ms)
-            self.loaded = ("train", duration_us)
+                               interval_ms=self.args.train_interval_ms, shots=self.averages,
+                               repeat_ms=self.args.train_repeat_ms)
+            self.loaded = ("train", duration_us, self.averages)
+
+    def wavelength_mm(self) -> float:
+        return self.sos / self.frequency_khz  # (m/s) / kHz = mm
 
     def set_vdiv(self, v: float) -> None:
         self.vdiv = v
@@ -371,6 +438,7 @@ def prepare_record(ctx: Ctx, *, duration_us: float, z_max_mm: float, train: bool
     """Scope set up from the start of emission to past the ring-down at z_max (whole train if train)."""
     ctx.soniq.configure(sd.scope_config_from_args(ctx.args), freq_MHz=ctx.preset.frequency_khz / 1000.0,
                         prf_Hz=50.0)
+    ctx.write_averages()  # configure() writes SONIQ's averaging off; this sets ctx.averages
     ctx.set_vdiv(ctx.vdiv)
     d_max = float(ctx.preset.delays_s.max() * 1e6)
     tof = math.hypot(z_max_mm, 25.0) / (ctx.sos * 1e-3)
@@ -391,8 +459,13 @@ def capture_ranged(ctx: Ctx, windows: list[tuple[float, float]]):
     """One record; the scope range steps up and the record is retaken if the
     acoustic part (``windows``, emission frame) clips, and steps down for the
     next record when it uses under 15 % of full scale."""
+    a = ctx.args
+    # One fire sends ctx.averages pulses (or trains); refire only once they are all out.
+    refire = max(a.refire_after_s, ctx.fire_period_s() + 0.5)
     for _ in range(len(VDIV_STEPS)):
-        wf, cap = sd.capture_fresh(ctx.soniq, ctx.tx, ctx.args, ctx.loaded[1])
+        wf, cap = capture_shot(ctx.soniq, ctx.tx.fire, arm_delay_s=a.arm_delay_s, refire_after_s=refire,
+                               max_fires=a.max_fires, timeout_s=refire * a.max_fires + 2.0)
+        cap["averages"] = ctx.averages
         t = wf.time_from_trigger_us() - ctx.args.transmit_delay_us
         acoustic = np.zeros(t.size, bool)
         for lo, hi in windows:
@@ -429,9 +502,11 @@ def _analyze(ctx: Ctx, wf, timing: ShotTiming, base: dict) -> tuple[dict, dict, 
                                frequency_kHz=ctx.preset.frequency_khz, v_per_mpa=ctx.v_per_mpa, rho_c=ctx.rho_c)
     em = emission_window_intensity(arrays, timing, frequency_kHz=ctx.preset.frequency_khz, rho_c=ctx.rho_c)
     clean_ok = res.window_cycles >= 3 and np.isfinite(res.isppa_w_cm2)
+    # Under 3 clean cycles the single record has no pickup-free reading: the caller
+    # dithers (take_point). The emission-window number stays as a comparison only.
     row = {**base, "duration_us": timing.duration_us, "vdiv": wf.volts_per_div,
-           "ipa_w_cm2": res.isppa_w_cm2 if clean_ok else em["isppa_em_w_cm2"],
-           "ipa_method": "clean" if clean_ok else "emission",
+           "ipa_w_cm2": res.isppa_w_cm2 if clean_ok else float("nan"),
+           "ipa_method": "clean" if clean_ok else "none",
            **{kk: v for kk, v in res.as_dict().items() if kk not in ("flags", "window_us")},
            **em, "flags": "; ".join(res.flags)}
     return row, arrays, res
@@ -449,7 +524,8 @@ def take(ctx: Ctx, k: int, *, duration_us: float, repeats: int, label: str, keep
     for r in range(repeats):
         wf, cap = capture_ranged(ctx, win)
         base = {"label": label, "mode": "focus", "focus": k, "repeat": r, "x_mm": h[0], "y_mm": h[1],
-                "z_mm": h[2], "fires": cap["fires"], "record_s": round(cap["record_s"], 3), **(extra or {})}
+                "z_mm": h[2], "averages": ctx.averages, "fires": cap["fires"], "record_s": round(cap["record_s"], 3),
+                **(extra or {})}
         row, arrays, res = _analyze(ctx, wf, timing, base)
         rows.append(row)
         ctx.last_wf = wf
@@ -482,7 +558,8 @@ def take_train(ctx: Ctx, *, duration_us: float, repeats: int, label: str, keep: 
         for k, tm in timings.items():
             seg = segment(wf, k, T, ctx.args.transmit_delay_us)
             base = {"label": label, "mode": "train", "focus": k, "repeat": r, "x_mm": h[0], "y_mm": h[1],
-                    "z_mm": h[2], "fires": cap["fires"], "record_s": round(cap["record_s"], 3), **(extra or {})}
+                    "z_mm": h[2], "averages": ctx.averages, "fires": cap["fires"],
+                    "record_s": round(cap["record_s"], 3), **(extra or {})}
             row, arrays, res = _analyze(ctx, seg, tm, base)
             ts = seg.time_from_trigger_us() - ctx.args.transmit_delay_us
             # The pickup starts when this focus's first element fires (preset delays start above 0).
@@ -499,6 +576,92 @@ def take_train(ctx: Ctx, *, duration_us: float, repeats: int, label: str, keep: 
     ctx.soniq.idle()
     ctx.step.rows.extend(rows)
     return rows
+
+
+def dither_offsets(ctx: Ctx) -> list[float]:
+    d = DITHER_WAVELENGTHS * ctx.wavelength_mm()
+    return [-d, 0.0, d]
+
+
+def take_dithered(ctx: Ctx, k: int | None, *, duration_us: float, label: str, keep: bool = True,
+                  plot: bool = False, extra: dict | None = None) -> list[dict]:
+    """One point taken at z - 1/3, z, z + 1/3 wavelength and correlation-averaged
+    (soniq_shot.dither_average) so the transmit pickup cancels; ``k`` None = train.
+    One row per focus, at the centre position, with ipa/pnp from the average."""
+    train = k is None
+    ctx.load_train(duration_us) if train else ctx.load(k, duration_us)
+    pos = ctx.soniq.position()
+    dzs = dither_offsets(ctx)
+    if pos["z"] + min(dzs) < MIN_Z_MM:
+        raise SoniqError(f"{label}: dithering at z {pos['z']:.2f} mm would go under {MIN_Z_MM:g} mm")
+    T = ctx.args.train_interval_ms * 1e3
+    foci = list(range(1, ctx.preset.n_foci + 1)) if train else [k]
+    wfs, hs = [], []
+    for dz in dzs:
+        ctx.soniq.move_abs(x=pos["x"], y=pos["y"], z=pos["z"] + dz)
+        h = (pos["x"], pos["y"], pos["z"] + dz)
+        tms = {f: shot_timing(ctx, f, h, duration_us) for f in foci}
+        win = [((f - 1) * T * train + tm.first_arrival_us - 2.0,
+                (f - 1) * T * train + tm.last_arrival_us + tm.duration_us + 5.0) for f, tm in tms.items()]
+        wf, cap = capture_ranged(ctx, win)
+        wfs.append((wf, cap))
+        hs.append(h)
+        if keep:
+            ctx.step.add_shot(wf, {"label": label, "mode": "train" if train else "focus", "focus": k, "dz_mm": dz,
+                                   "position": h, "interval_us": T, "capture": cap, "dt_us": wf.dt_us,
+                                   "t_first_us": float(wf.time_from_trigger_us()[0] - ctx.args.transmit_delay_us)})
+    ctx.soniq.move_abs(**pos)
+    ctx.soniq.idle()
+    ctx.last_wf = wfs[1][0]
+    rows = []
+    for f in foci:
+        ts, ps, tms = [], [], []
+        for (wf, cap), h in zip(wfs, hs):
+            seg = segment(wf, f, T, ctx.args.transmit_delay_us) if train else wf
+            tm = shot_timing(ctx, f, h, duration_us)
+            res, arrays = analyze_shot(seg, tm, transmit_delay_us=ctx.args.transmit_delay_us,
+                                       frequency_kHz=ctx.preset.frequency_khz, v_per_mpa=ctx.v_per_mpa,
+                                       rho_c=ctx.rho_c)
+            ts.append(arrays["t_us"])
+            ps.append(arrays["p_filt_mpa"])
+            tms.append(tm)
+        n = min(len(x) for x in ts)
+        wf_c, cap_c = wfs[1]
+        seg_c = segment(wf_c, f, T, ctx.args.transmit_delay_us) if train else wf_c
+        base = {"label": label, "mode": "train" if train else "focus", "focus": f, "repeat": 0, "x_mm": pos["x"],
+                "y_mm": pos["y"], "z_mm": pos["z"], "averages": ctx.averages,
+                "fires": sum(c["fires"] for _, c in wfs), "record_s": round(sum(c["record_s"] for _, c in wfs), 3),
+                **(extra or {})}
+        row, arrays, res = _analyze(ctx, seg_c, tms[1], base)
+        dith = dither_average(ts[1][:n], [p[:n] for p in ps], tms, dz_mm=dzs, sos_m_s=ctx.sos,
+                              frequency_kHz=ctx.frequency_khz, rho_c=ctx.rho_c)
+        row.update({kk: (json.dumps(v) if isinstance(v, list) else v) for kk, v in dith.items()})
+        row.update(pnp_single_mpa=row["pnp_mpa"], ppp_single_mpa=row["ppp_mpa"], ipa_single_w_cm2=row["ipa_w_cm2"],
+                   ipa_w_cm2=dith["isppa_dither_w_cm2"], pnp_mpa=dith["pnp_dither_mpa"],
+                   ppp_mpa=dith["ppp_dither_mpa"], ipa_method="dither")
+        if dith["dither_flag"]:
+            row["flags"] = "; ".join(x for x in (row.get("flags"), dith["dither_flag"]) if x)
+        rows.append(row)
+        if plot and f in (1, 2):
+            plot_shot(arrays, res, ctx.step.path / f"{label}_f{f:02d}.png", title=f"{label} focus {f} (centre)")
+    ctx.step.rows.extend(rows)
+    return rows
+
+
+def point_needs_dither(ctx: Ctx, k: int | None, p: dict, duration_us: float) -> bool:
+    h = (p["x"], p["y"], p["z"])
+    foci = range(1, ctx.preset.n_foci + 1) if k is None else [k]
+    return any(needs_dither(shot_timing(ctx, f, h, duration_us), ctx.preset.frequency_khz) for f in foci)
+
+
+def take_point(ctx: Ctx, k: int | None, p: dict, *, duration_us: float, label: str, keep: bool,
+               extra: dict | None = None) -> list[dict]:
+    """One map point (already moved there): dithered where the clean window is too short."""
+    if point_needs_dither(ctx, k, p, duration_us):
+        return take_dithered(ctx, k, duration_us=duration_us, label=label, keep=keep, extra=extra)
+    if k is None:
+        return take_train(ctx, duration_us=duration_us, repeats=1, label=label, keep=keep, extra=extra)
+    return take(ctx, k, duration_us=duration_us, repeats=1, label=label, keep=keep, extra=extra)
 
 
 def median_of(rows, key):
@@ -664,6 +827,7 @@ def step_pulse(parts, args, step: Step):
     ctx = Ctx(soniq, tx, args, preset, v_per_mpa, step)
     st = session_state(Path(args.session))
     soniq.move_abs(x=0.0, y=0.0, z=float(st.get("focus1_peak_z_mm", fit_foci(preset)[0].z_mm)))
+    ctx.set_averages(args.averages)
     summary = []
     for d in args.pulse_lengths_us:
         prepare_record(ctx, duration_us=d, z_max_mm=40.0)
@@ -720,18 +884,137 @@ def working_frequency(step: Step) -> dict:
             "n_records": len(est)}
 
 
-def step_pickup(parts, args, step: Step):
+def record_lags_ns(step: Step, n: int) -> np.ndarray:
+    """Trigger jitter: lag of each of the last n kept records against the first, over the arrival."""
+    recs, meta = step.records[-n:], step.meta[-n:]
+    tm = meta[0]["timing"]
+    t = meta[0]["t_first_us"] + np.arange(len(recs[0])) * meta[0]["dt_us"]
+    w = (t >= tm["first_arrival_us"] - 2.0) & (t <= tm["last_arrival_us"] + tm["duration_us"] + 5.0)
+    return np.array([estimate_lag_samples(np.asarray(r)[w], np.asarray(recs[0])[w], max_shift=20)
+                     * meta[0]["dt_us"] * 1e3 for r in recs])
+
+
+def step_acq(parts, args, step: Step):
+    """SONIQ's averaging (N triggers per DigitizeWaveform, N pulses per fire) must
+    read the same as single records, catch every pulse, and leave the scope at
+    full resolution. Also measures the trigger jitter and the time per record."""
     soniq, tx, preset, v_per_mpa, info = parts
     ctx = Ctx(soniq, tx, args, preset, v_per_mpa, step)
+    st = ctx.state
     d = DEFAULT_PLAN["pulse_us"]
+    soniq.move_abs(x=0.0, y=0.0, z=float(st.get("focus1_peak_z_mm", fit_foci(preset)[0].z_mm)))
     prepare_record(ctx, duration_us=d, z_max_mm=40.0)
-    rows = take(ctx, 1, duration_us=d, repeats=16, label=f"pickup_{args.pickup_label}", plot=True)
-    res = {"label": args.pickup_label, "noise_inband_kpa_rms": median_of(rows, "noise_inband_kpa_rms"),
-           "ipa_w_cm2": median_of(rows, "ipa_w_cm2"), "pnp_mpa": median_of(rows, "pnp_mpa")}
-    logger.info("pickup (%s): in-band pickup %.3g kPa rms; intensity read %.3g W/cm2; PNP read %.3g MPa",
-                args.pickup_label, res["noise_inband_kpa_rms"], res["ipa_w_cm2"], res["pnp_mpa"])
-    st = session_state(Path(args.session))
-    update_session(Path(args.session), pickup={**st.get("pickup", {}), args.pickup_label: res})
+    ns = args.acq_singles
+    singles = take(ctx, 1, duration_us=d, repeats=ns, label="acq_single", plot=True)
+    lags = record_lags_ns(step, ns)
+    ref = {"ipa": median_of(singles, "ipa_w_cm2"), "pnp": median_of(singles, "pnp_mpa"),
+           "record_s": median_of(singles, "record_s"), "fires": median_of(singles, "fires")}
+    jitter = float(np.std(lags, ddof=1))
+    logger.info("acq: %d single records, %.2f s each; I_PA %.4g W/cm2, PNP %.4g MPa; trigger jitter %.2f ns rms "
+                "(%.3f deg at %g kHz)", ns, ref["record_s"], ref["ipa"], ref["pnp"], jitter,
+                jitter * 1e-3 * ctx.frequency_khz * 360 / 1000, ctx.frequency_khz)
+    table, ok = [], True
+    for n in args.acq_averages:
+        ctx.set_averages(n, gated=False)
+        rows = take(ctx, 1, duration_us=d, repeats=args.acq_records, label=f"acq_avg{n}", plot=True)
+        r = {"mode": "focus", "averages": n, "interval_ms": args.shot_interval_ms,
+             "record_s": median_of(rows, "record_s"), "fires_per_record": median_of(rows, "fires"),
+             "ipa_diff_pct": 100 * (median_of(rows, "ipa_w_cm2") / ref["ipa"] - 1),
+             "pnp_diff_pct": 100 * (median_of(rows, "pnp_mpa") / ref["pnp"] - 1)}
+        r["ok"] = bool(abs(r["ipa_diff_pct"]) <= 2 and abs(r["pnp_diff_pct"]) <= 2
+                       and r["fires_per_record"] <= ref["fires"])
+        table.append(r)
+    ctx.set_averages(1, gated=False)
+    after = take(ctx, 1, duration_us=d, repeats=2, label="acq_single_after", keep=False)
+    bits = sd._check_resolution(ctx.last_wf)
+    if not args.acq_skip_train:
+        prepare_record(ctx, duration_us=d, z_max_mm=40.0, train=True)
+        tr1 = take_train(ctx, duration_us=d, repeats=args.acq_records, label="acq_train_single", keep=False)
+        ctx.set_averages(args.averages, gated=False)
+        trn = take_train(ctx, duration_us=d, repeats=2, label=f"acq_train_avg{args.averages}", keep=False)
+        ctx.set_averages(1, gated=False)
+        top = max(median_of([q for q in tr1 if q["focus"] == f], "ipa_w_cm2") for f in range(1, preset.n_foci + 1))
+        diffs = []
+        for f in range(1, preset.n_foci + 1):
+            a1 = median_of([q for q in tr1 if q["focus"] == f], "ipa_w_cm2")
+            an = median_of([q for q in trn if q["focus"] == f], "ipa_w_cm2")
+            if a1 >= 0.25 * top:
+                diffs.append(100 * (an / a1 - 1))
+        r = {"mode": "train", "averages": args.averages, "interval_ms": args.train_repeat_ms,
+             "record_s": median_of(trn, "record_s"), "fires_per_record": median_of(trn, "fires"),
+             "ipa_diff_pct": float(max(diffs, key=abs)) if diffs else float("nan"), "pnp_diff_pct": float("nan"),
+             "foci_judged": len(diffs)}
+        r["ok"] = bool(diffs and abs(r["ipa_diff_pct"]) <= 3 and r["fires_per_record"] <= median_of(tr1, "fires"))
+        table.append(r)
+    for r in table:
+        (logger.info if r["ok"] else logger.error)(
+            "acq %s: %s x%d (%g ms apart): %.2f s per record, %.1f fires per record, I_PA %+.2f %%, PNP %+.2f %% "
+            "vs single records", "OK" if r["ok"] else "CHECK", r["mode"], r["averages"], r["interval_ms"],
+            r["record_s"], r["fires_per_record"], r["ipa_diff_pct"], r["pnp_diff_pct"])
+        if r["fires_per_record"] > ref["fires"]:
+            logger.error("CHECK: SONIQ needed more fires per averaged record than per single record: it is "
+                         "missing pulses at this spacing; raise --shot-interval-ms / --train-repeat-ms and run "
+                         "acq again")
+    bits_ok = np.isfinite(bits) and bits >= 12
+    if not bits_ok:
+        logger.error("CHECK: after the averaging settings the scope digitizes at %.1f bits: SONIQ's averaging "
+                     "write resets the resolution; set 14 bits by hand and keep --averages 1", bits)
+    corr = jitter > args.jitter_limit_ns
+    if corr:
+        logger.warning("CHECK: trigger jitter %.1f ns rms is above %g ns: pass --soniq-correlation so SONIQ lines "
+                       "records up before averaging", jitter, args.jitter_limit_ns)
+    focus_ok = all(r["ok"] for r in table if r["mode"] == "focus") and bits_ok
+    train_rows = [r for r in table if r["mode"] == "train"]
+    write_csv(step.path / "acq.csv", table)
+    step.json("acq.json", {"singles": ref, "jitter_ns_rms": jitter, "lags_ns": lags.tolist(), "table": table,
+                           "bits_after": bits})
+    sec = {r["averages"]: r["record_s"] for r in table if r["mode"] == "focus"}
+    update_session(Path(args.session), acq_ok=bool(focus_ok and (not train_rows or train_rows[0]["ok"])),
+                   acq_focus_ok=bool(focus_ok), acq_train_ok=bool(train_rows and train_rows[0]["ok"]),
+                   jitter_ns_rms=jitter, seconds_per_record=ref["record_s"],
+                   seconds_per_train_record=train_rows[0]["record_s"] if train_rows else None,
+                   seconds_per_record_by_averages=sec)
+    logger.info("acq %s", "OK: --averages may be used" if focus_ok else "FAILED: use --averages 1")
+
+
+def step_rfcheck(parts, args, step: Step):
+    """Correlation averaging over z offsets (take_dithered) must read the same as
+    the clean window wherever the clean window holds 3 cycles or more. On the
+    preset's own foci 1 and 2, from 11 mm to the focus."""
+    soniq, tx, preset, v_per_mpa, info = parts
+    ctx = Ctx(soniq, tx, args, preset, v_per_mpa, step)
+    ctx.set_averages(args.averages)
+    d = DEFAULT_PLAN["pulse_us"]
+    foci = {f.index: f for f in fit_foci(preset)}
+    table = []
+    for z in args.rf_depths:
+        for k in args.rf_foci:
+            soniq.move_abs(x=foci[k].x_mm, y=foci[k].y_mm, z=float(z))
+            prepare_record(ctx, duration_us=d, z_max_mm=float(z) + 3.0)
+            (row,) = take_dithered(ctx, k, duration_us=d, label=f"rf_z{z:g}_f{k:02d}", plot=True)
+            r = {"z_mm": z, "focus": k, "clean_cycles": row.get("window_cycles"),
+                 "ipa_dither": row["ipa_w_cm2"], "ipa_clean": row["ipa_single_w_cm2"],
+                 "ipa_emission_uncorrected": row.get("isppa_em_w_cm2"),
+                 "pnp_dither": row["pnp_mpa"], "pnp_clean": row["pnp_single_mpa"],
+                 "pickup_to_sound": row["pickup_to_sound"], "fit_residual": row["dither_fit_residual"],
+                 "lags_us": row["dither_lags_us"], "geometric_us": row["dither_geometric_us"],
+                 "flag": row["dither_flag"]}
+            if np.isfinite(r["ipa_clean"]):
+                r["ipa_diff_pct"] = 100 * (r["ipa_dither"] / r["ipa_clean"] - 1)
+                r["pnp_diff_pct"] = 100 * (r["pnp_dither"] / r["pnp_clean"] - 1)
+            table.append(r)
+            logger.info("rfcheck z %5.1f mm focus %2d: dithered I_PA %.4g W/cm2, clean %s, pickup/sound %.2f%s",
+                        z, k, r["ipa_dither"], f"{r['ipa_clean']:.4g} ({r['ipa_diff_pct']:+.1f} %)"
+                        if np.isfinite(r["ipa_clean"]) else "none (under 3 cycles)", r["pickup_to_sound"],
+                        f"; {r['flag']}" if r["flag"] else "")
+    judged = [r for r in table if np.isfinite(r["ipa_clean"])]
+    ok = len({r["z_mm"] for r in judged}) >= 3 and all(
+        abs(r["ipa_diff_pct"]) <= 3 and abs(r["pnp_diff_pct"]) <= 3 for r in judged)
+    write_csv(step.path / "rfcheck.csv", table)
+    (logger.info if ok else logger.error)(
+        "rfcheck %s: %d point(s) with both readings; I_PA difference %s", "OK" if ok else "FAILED", len(judged),
+        ", ".join(f"{r['ipa_diff_pct']:+.1f} %" for r in judged))
+    update_session(Path(args.session), rfcheck_ok=bool(ok))
 
 
 def step_train(parts, args, step: Step):
@@ -746,6 +1029,7 @@ def step_train(parts, args, step: Step):
     # On axis and at two opposite ring foci at the focal depth (each focus strongest somewhere,
     # so a wrong firing order shows), and on axis 15 mm deeper, where the beams of all
     # foci overlap within a few dB and every focus is judged.
+    ctx.set_averages(args.averages)
     opp = min(foci[1:], key=lambda f: math.dist((f.x_mm, f.y_mm), (-foci[1].x_mm, -foci[1].y_mm)))
     points = [{"x": 0.0, "y": 0.0, "z": zp}, {"x": foci[1].x_mm, "y": foci[1].y_mm, "z": zp},
               {"x": opp.x_mm, "y": opp.y_mm, "z": zp}, {"x": 0.0, "y": 0.0, "z": zp + 15.0}]
@@ -804,9 +1088,11 @@ def step_peaks(parts, args, step: Step):
     for f in fit_foci(preset):
         if f.index not in args.foci_list or f.index in done:
             continue
+        ctx.set_averages(args.search_averages)
         pk = find_peak(ctx, f.index, {"x": f.x_mm, "y": f.y_mm, "z": f.z_mm}, lateral_half=3.0, lateral_step=0.25,
                        z_half=15.0, z_step=1.0, label=f"peak_f{f.index:02d}", duration_us=d)
         soniq.move_abs(**pk)
+        ctx.set_averages(args.averages)
         rows = take(ctx, f.index, duration_us=d, repeats=args.peak_repeats, label=f"peak_f{f.index:02d}_point",
                     plot=True)
         rec = per_focus_record(rows, f, pk, preset)
@@ -891,14 +1177,26 @@ def step_maps(parts, args, step: Step):
     train = args.mode == "train"
     if train and not st.get("train_check_ok") and not args.fake:
         raise SystemExit("maps --mode train needs a passed `train` step in this session (or use --mode focus)")
+    ctx.set_averages(args.averages)
     grids = [g for g in GRID_ORDER if g in args.grids]
     foci = args.foci_list
-    sps = float(st.get("seconds_per_record") or SECONDS_PER_RECORD) + 0.15  # + the move
     zp = st.get("z_peak_mm")
-    n_rec = sum(len(grid_points(g, plan, zp if zp is not None else 35.0)) for g in grids)
-    n_rec *= 1 if train else len(foci)
-    logger.info("maps (%s mode): %s, %s; about %d records, about %.1f h", args.mode, ", ".join(grids),
-                "all foci per record" if train else f"{len(foci)} foci", n_rec, n_rec * sps * (1.3 if train else 1) / 3600)
+    k0 = None if train else foci[0]
+    n_pts = n_dith = 0
+    for g in grids:
+        for p in grid_points(g, plan, zp if zp is not None else 35.0):
+            n_pts += 1
+            n_dith += point_needs_dither(ctx, k0, p, d)
+    if n_dith and not st.get("rfcheck_ok") and not args.fake:
+        raise SystemExit(f"maps: {n_dith} point(s) need pickup rejection by dithering; run `rfcheck` first")
+    n_rec = (n_pts + 2 * n_dith) * (1 if train else len(foci))
+    by_n = {int(k): v for k, v in (st.get("seconds_per_record_by_averages") or {}).items()}
+    sps = (st.get("seconds_per_train_record") if train else by_n.get(ctx.averages)) or \
+        (float(st.get("seconds_per_record") or SECONDS_PER_RECORD) + ctx.fire_period_s())
+    sps = float(sps) + 0.15  # + the move
+    logger.info("maps (%s mode, %d averages): %s, %s; %d points (%d dithered), about %d records, about %.1f h",
+                args.mode, ctx.averages, ", ".join(grids), "all foci per record" if train else f"{len(foci)} foci",
+                n_pts, n_dith, n_rec, n_rec * sps / 3600)
     if args.estimate_only:
         return
     step.json("plan.json", plan)
@@ -931,10 +1229,7 @@ def step_maps(parts, args, step: Step):
                 soniq.move_abs(**p)
                 keep = keep_every > 0 and i % keep_every == 0
                 extra = {"grid": g, "point": i}
-                if train:
-                    buf += take_train(ctx, duration_us=d, repeats=1, label=g, keep=keep, extra=extra)
-                else:
-                    buf += take(ctx, k, duration_us=d, repeats=1, label=g, keep=keep, extra=extra)
+                buf += take_point(ctx, k, p, duration_us=d, label=g, keep=keep, extra=extra)
                 n_done += 1
                 if len(buf) >= 50 * (preset.n_foci if train else 1):
                     write_csv(csv_path, buf, append=True)
@@ -974,7 +1269,7 @@ def parse_foci(text: str) -> list[int]:
     return out
 
 
-STEPS = ["session", "depth", "align", "pulse", "pickup", "train", "peaks", "maps", "analyze"]
+STEPS = ["session", "depth", "align", "acq", "pulse", "rfcheck", "train", "peaks", "maps", "analyze"]
 
 
 def build_parser():
@@ -1009,15 +1304,31 @@ def build_parser():
     g.add_argument("--depth-vdiv", type=float, default=0.005)
     g.add_argument("--repeats", type=int, default=16, help="shots per depth")
     g.add_argument("--sos", type=float, default=None)
-    g = p.add_argument_group("align, pulse, pickup, train, peaks")
+    g = p.add_argument_group("averaging (SONIQ collects N triggers per record; one fire sends N pulses or trains)")
+    g.add_argument("--averages", type=int, default=4, help="triggers SONIQ averages per record (1 = off)")
+    g.add_argument("--search-averages", type=int, default=1, help="averages for the peak line searches")
+    g.add_argument("--shot-interval-ms", type=float, default=SHOT_INTERVAL_MS,
+                   help="focus mode: pulse spacing while SONIQ averages")
+    g.add_argument("--train-repeat-ms", type=float, default=TRAIN_REPEAT_MS,
+                   help="train mode: train spacing while SONIQ averages")
+    g.add_argument("--soniq-correlation", action="store_true",
+                   help="let SONIQ line records up by correlation before averaging (if acq finds jitter)")
+    g = p.add_argument_group("acq, rfcheck")
+    g.add_argument("--acq-singles", type=int, default=16)
+    g.add_argument("--acq-averages", type=int, nargs="+", default=[4, 16])
+    g.add_argument("--acq-records", type=int, default=4)
+    g.add_argument("--acq-skip-train", action="store_true")
+    g.add_argument("--jitter-limit-ns", type=float, default=5.0)
+    g.add_argument("--rf-depths", type=float, nargs="+", default=[11.0, 13.0, 15.0, 18.0, 22.0, 28.0, 35.0])
+    g.add_argument("--rf-foci", type=int, nargs="+", default=[1, 2])
+    g = p.add_argument_group("align, pulse, train, peaks")
     g.add_argument("--align-half-mm", type=float, default=6.0)
     g.add_argument("--align-from-here", action="store_true", help="start the search at the current x/y")
     g.add_argument("--pulse-lengths-us", type=float, nargs="+", default=[50.0, 100.0, 200.0, 500.0])
-    g.add_argument("--pulse-repeats", type=int, default=16)
-    g.add_argument("--pickup-label", default="blocked")
-    g.add_argument("--train-repeats", type=int, default=8)
+    g.add_argument("--pulse-repeats", type=int, default=4, help="averaged records per pulse length")
+    g.add_argument("--train-repeats", type=int, default=4, help="averaged records per point and mode")
     g.add_argument("--train-interval-ms", type=float, default=TRAIN_INTERVAL_MS)
-    g.add_argument("--peak-repeats", type=int, default=32)
+    g.add_argument("--peak-repeats", type=int, default=4, help="averaged records at each focus peak")
     g.add_argument("--foci", default="1-16")
     g = p.add_argument_group("maps")
     g.add_argument("--mode", choices=["train", "focus"], default="train")
@@ -1071,8 +1382,9 @@ def main(argv=None):
             info = soniq.info()
             tx = FakePresetTransmitter(args, world) if args.fake else PresetTransmitter(args)
             with tx:
-                fn = {"session": step_session, "depth": step_depth, "align": step_align, "pulse": step_pulse,
-                      "pickup": step_pickup, "train": step_train, "peaks": step_peaks, "maps": step_maps}[args.step]
+                fn = {"session": step_session, "depth": step_depth, "align": step_align, "acq": step_acq,
+                      "pulse": step_pulse, "rfcheck": step_rfcheck, "train": step_train, "peaks": step_peaks,
+                      "maps": step_maps}[args.step]
                 try:
                     fn((soniq, tx, preset, v_per_mpa, info), args, step)
                 finally:
