@@ -830,16 +830,18 @@ def step_align(parts, args, step: Step):
 
 
 def tilt_decision(tilt: dict) -> tuple[bool, bool, str]:
-    """(ok, set beam coordinates, why). Over TILT_LIMIT_DEG is a bad mount. Known to
-    TILT_SE_LIMIT_DEG: SONIQ's beam coordinates take it out. Known less well but level within
-    TILT_LEVEL_DEG at 2 standard errors: left in machine coordinates. Otherwise too noisy."""
+    """(ok, set beam coordinates, why). Over TILT_LIMIT_DEG is a bad mount. Clearly there (over
+    2 standard errors on some axis) and known to TILT_SE_LIMIT_DEG: SONIQ's beam coordinates take
+    it out. Otherwise level within TILT_LEVEL_DEG at 2 standard errors: left in machine
+    coordinates (correcting a tilt lost in the noise only adds noise). Otherwise too noisy."""
     t = [abs(tilt[f"tilt_{a}_deg"]) for a in ("x", "y")]
     se = [tilt[f"tilt_{a}_se_deg"] for a in ("x", "y")]
     if max(t) > TILT_LIMIT_DEG:
         return False, False, f"over {TILT_LIMIT_DEG:g} deg: check the array mount and run align again"
-    if all(e <= TILT_SE_LIMIT_DEG for e in se):  # False for nan
-        return True, True, "setting SONIQ's beam coordinates to follow it"
     bound = max(a + 2 * e for a, e in zip(t, se))
+    real = any(a > 2 * e for a, e in zip(t, se))  # some axis clearly leans (False for nan)
+    if real and all(e <= TILT_SE_LIMIT_DEG for e in se):
+        return True, True, "setting SONIQ's beam coordinates to follow it"
     if bound <= TILT_LEVEL_DEG:
         return True, False, (f"level within {bound:.2f} deg (2 standard errors), under {TILT_LEVEL_DEG:g}: "
                              "staying in machine coordinates")
@@ -858,45 +860,91 @@ def axis_centre(actx: Ctx, j: int, c: dict, half: float, d: float, label: str) -
     return c
 
 
+def machine_position(soniq) -> dict:
+    """Stage position in SONIQ's machine axes, read without moving; beam coordinates back on."""
+    soniq.call("SetUseMachineCoordinates", True)
+    try:
+        return soniq.position()
+    finally:
+        soniq.call("SetUseMachineCoordinates", False)
+
+
+def soniq_angle_convention(soniq, z_peak: float, probe=(2.0, 3.0), dz: float = 10.0) -> dict:
+    """How SONIQ's X and Y angles lean its beam z axis, read from the stage (no sound).
+
+    The manual gives no sign convention. With X angle 2 and Y angle 3 deg set, a 10 mm move
+    along beam z is read back in machine axes: the axis that moved about sin(3 deg) per mm is
+    driven by the Y angle, the one that moved sin(2 deg) by the X angle, and the sign of each
+    move is the sign. Returns {"x": (angle, sign), "y": (angle, sign)}, angle "X" or "Y".
+    """
+    soniq.move_abs(x=0.0, y=0.0, z=z_peak)
+    soniq.set_beam_coordinates(*probe)
+    try:
+        m0 = machine_position(soniq)
+        p = soniq.position()
+        soniq.move_abs(z=p["z"] + dz)
+        m1 = machine_position(soniq)
+        soniq.move_abs(z=p["z"])
+    finally:
+        soniq.set_beam_coordinates(None)
+    lean = {ax: (m1[ax] - m0[ax]) / dz for ax in ("x", "y")}
+    want = {"X": math.sin(math.radians(probe[0])), "Y": math.sin(math.radians(probe[1]))}
+    conv = {}
+    for ax in ("x", "y"):
+        name = min(want, key=lambda k: abs(abs(lean[ax]) - want[k]))
+        if abs(abs(lean[ax]) - want[name]) > 0.2 * want[name]:
+            raise RuntimeError(f"SONIQ beam coordinates: a beam-z move of {dz:g} mm with X angle {probe[0]:g}, "
+                               f"Y angle {probe[1]:g} moved machine {ax} by {lean[ax] * dz:+.3f} mm, which matches "
+                               "neither angle")
+        conv[ax] = (name, 1.0 if lean[ax] > 0 else -1.0)
+    if conv["x"][0] == conv["y"][0]:
+        raise RuntimeError(f"SONIQ beam coordinates: one angle moved both x and y ({lean})")
+    logger.info("SONIQ angle convention: beam z leans in machine x with %s%s angle, in y with %s%s angle",
+                "+" if conv["x"][1] > 0 else "-", conv["x"][0], "+" if conv["y"][1] > 0 else "-", conv["y"][0])
+    return conv
+
+
 def apply_beam_coordinates(actx: Ctx, tilt: dict, z_peak: float, args, d: float) -> dict:
     """Turn SONIQ's beam axes onto the measured array axis, relabel at the focus-1 peak, and check.
 
-    The axis leans tilt_x in x per z (a rotation about Y) and tilt_y in y (about X). The
-    manual does not give SONIQ's sign convention, so the check decides it: the deepest
-    steered focus must then sit on the new z axis. An axis whose sign is wrong leaves about
-    twice the tilt; it is flipped once and checked again.
+    The angle signs come from the stage (soniq_angle_convention), not from sound. The check
+    then finds the deepest steered focus on the new z axis, within the scatter of one beam
+    centre (the line fit's residual) or --tilt-check-deg, whichever is larger.
     """
     soniq = actx.soniq
-    sign = {"x": 1.0, "y": 1.0}
-    z_chk = max(args.tilt_depths_mm)
-    j = len(args.tilt_depths_mm)
-    for attempt in range(2):
-        # Back to the focus-1 peak (its labels are consistent before the change), then turn the axes there.
+    try:
+        conv = soniq_angle_convention(soniq, z_peak)
+    except RuntimeError as e:
+        logger.error("CHECK: %s; staying in machine coordinates. Set SONIQ's beam coordinates by hand.", e)
         soniq.move_abs(x=0.0, y=0.0, z=z_peak)
-        ya, xa = sign["x"] * tilt["tilt_x_deg"], -sign["y"] * tilt["tilt_y_deg"]
-        soniq.set_beam_coordinates(xa, ya)
-        for ax, v in (("x", 0.0), ("y", 0.0), ("z", z_peak)):
-            soniq.set_position_label(ax, v)
-        c = axis_centre(actx, j, {"x": 0.0, "y": 0.0, "z": z_chk}, 2.0, d, f"beam_check_{attempt}")
-        res = {ax: math.degrees(math.atan2(c[ax], z_chk - z_peak)) for ax in ("x", "y")}
-        logger.info("beam coordinates: X angle %+.2f, Y angle %+.2f deg; the axis now leans %+.2f deg in x, "
-                    "%+.2f deg in y", xa, ya, res["x"], res["y"])
-        bad = [ax for ax in ("x", "y") if abs(res[ax]) > max(args.tilt_check_deg, 0.5 * abs(tilt[f"tilt_{ax}_deg"]))]
-        if not bad:
-            return {"applied": True, "x_angle_deg": xa, "y_angle_deg": ya, "residual_x_deg": res["x"],
-                    "residual_y_deg": res["y"], "sign": sign}
-        if attempt == 0:
-            logger.info("beam coordinates: %s left over; trying the other sign", ", ".join(bad))
-            soniq.move_abs(x=0.0, y=0.0, z=z_peak)
-            for ax in bad:
-                sign[ax] = -sign[ax]
-    logger.error("CHECK: SONIQ's beam coordinates do not follow the measured axis (still %+.2f, %+.2f deg); "
-                 "back to machine coordinates. Run align again.", res["x"], res["y"])
-    soniq.move_abs(x=0.0, y=0.0, z=z_peak)
-    soniq.set_beam_coordinates(None)
+        return {"applied": False, "error": str(e)}
+    ang = {"X": 0.0, "Y": 0.0}
+    for ax in ("x", "y"):
+        name, sign = conv[ax]
+        ang[name] = sign * tilt[f"tilt_{ax}_deg"]
+    soniq.move_abs(x=0.0, y=0.0, z=z_peak)  # the focus-1 peak: labels are consistent here
+    soniq.set_beam_coordinates(ang["X"], ang["Y"])
     for ax, v in (("x", 0.0), ("y", 0.0), ("z", z_peak)):
         soniq.set_position_label(ax, v)
-    return {"applied": False, "residual_x_deg": res["x"], "residual_y_deg": res["y"]}
+    z_chk = max(args.tilt_depths_mm)
+    c = axis_centre(actx, len(args.tilt_depths_mm), {"x": 0.0, "y": 0.0, "z": z_chk}, 2.0, d, "beam_check")
+    lever = z_chk - z_peak
+    res = {ax: math.degrees(math.atan2(c[ax], lever)) for ax in ("x", "y")}
+    tol = {ax: max(args.tilt_check_deg, 3 * math.degrees(math.atan2(tilt[f"residual_{ax}_um"] * 1e-3, lever)))
+           for ax in ("x", "y")}
+    ok = all(abs(res[ax]) <= tol[ax] for ax in ("x", "y"))
+    (logger.info if ok else logger.error)(
+        "beam coordinates: X angle %+.2f, Y angle %+.2f deg; the axis now leans %+.2f deg in x, %+.2f deg in y "
+        "(allowed %.2f, %.2f: three times one beam centre's scatter)%s", ang["X"], ang["Y"], res["x"], res["y"],
+        tol["x"], tol["y"], "" if ok else "; back to machine coordinates. Run align again.")
+    out = {"x_angle_deg": ang["X"], "y_angle_deg": ang["Y"], "convention": conv, "residual_x_deg": res["x"],
+           "residual_y_deg": res["y"], "allowed_x_deg": tol["x"], "allowed_y_deg": tol["y"], "applied": ok}
+    if not ok:
+        soniq.move_abs(x=0.0, y=0.0, z=z_peak)
+        soniq.set_beam_coordinates(None)
+        for ax, v in (("x", 0.0), ("y", 0.0), ("z", z_peak)):
+            soniq.set_position_label(ax, v)
+    return out
 
 
 def beam_centre(offs, vals) -> float:
@@ -1736,7 +1784,7 @@ def build_parser():
                    help="on-axis foci (focus 1's elements, steered) whose lateral peaks give the tilt")
     g.add_argument("--tilt-half-mm", type=float, default=4.0, help="lateral scan half-width for the tilt foci")
     g.add_argument("--tilt-check-deg", type=float, default=0.2,
-                   help="largest tilt left after SONIQ's beam coordinates are set")
+                   help="smallest allowed tilt left after SONIQ's beam coordinates are set (the line fit's scatter can allow more)")
     g.add_argument("--fake-tilt-deg", type=float, nargs=2, default=None, metavar=("X", "Y"),
                    help="--fake only: tilt the simulated array's axis")
     g.add_argument("--pulse-lengths-us", type=float, nargs="+", default=[20.0, 50.0, 100.0, 200.0, 500.0])

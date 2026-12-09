@@ -308,6 +308,19 @@ def test_tilt_decision():
     s = _script()
     t = lambda x, sx, y, sy: {"tilt_x_deg": x, "tilt_x_se_deg": sx, "tilt_y_deg": y, "tilt_y_se_deg": sy}
     assert s.tilt_decision(t(0.39, 0.26, 0.12, 0.41))[:2] == (True, False)
+    assert s.tilt_decision(t(0.37, 0.23, 0.13, 0.26))[:2] == (True, False)  # 10:03 run: not clearly there
     assert s.tilt_decision(t(1.7, 0.1, 1.2, 0.1))[:2] == (True, True)
     assert s.tilt_decision(t(0.9, 0.5, 0.1, 0.1))[:2] == (False, False)
     assert s.tilt_decision(t(6.0, 0.1, 0.0, 0.1))[:2] == (False, False)
+
+
+def test_soniq_angle_convention_is_read_from_the_stage():
+    from openlifu_verification.soniq_client import FakeSoniq, SoniqClient
+    s = _script()
+    fs = FakeSoniq(lambda t, p: np.zeros_like(t))
+    with SoniqClient(fs) as c:
+        c.move_abs(x=0.0, y=0.0, z=33.4)
+        conv = s.soniq_angle_convention(c, 33.4)
+        assert conv == {"x": ("Y", 1.0), "y": ("X", -1.0)}  # the fake's R = Ry(Y) Rx(X)
+        assert fs.GetUseMachineCoordinates()
+        assert c.position() == pytest.approx({"x": 0.0, "y": 0.0, "z": 33.4}, abs=1e-9)
