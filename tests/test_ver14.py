@@ -252,14 +252,58 @@ def test_line_fit_slope_and_error():
 
 
 @pytest.mark.slow
-def test_align_measures_a_tilted_array(tmp_path):
-    """The fake array leans 1.7 deg in x and 1.2 deg in y; align reads it back and fails the 1.5 deg limit."""
+def test_tilted_array_is_measured_and_corrected(tmp_path):
+    """The fake array leans 4 deg in x and -3 deg in y. align reads the tilt back; at 65 mm on the
+    axis the corrected stage reads the same I_PA as an untilted array, the uncorrected one less."""
     s = _script()
-    sess = tmp_path / "sess"
-    common = ["--fake", "--session", str(sess), "--arm-delay-s", "0", "--refire-after-s", "0.01"]
-    s.main(["session", *common, "--water-temp-c", "22", "--water-do-mg-l", "3"])
-    s.main(["align", *common, "--fake-tilt-deg", "1.7", "1.2"])
-    st = json.loads((sess / "session.json").read_text())
-    assert st["tilt"]["tilt_x_deg"] == pytest.approx(1.7, abs=0.3)
-    assert st["tilt"]["tilt_y_deg"] == pytest.approx(1.2, abs=0.3)
-    assert not st["tilt_ok"]
+
+    def ipa_at_65(name, tilt, correct=True):
+        sess = tmp_path / name
+        common = ["--fake", "--session", str(sess), "--arm-delay-s", "0", "--refire-after-s", "0.01",
+                  "--fake-tilt-deg", *tilt]
+        s.main(["session", *common, "--water-temp-c", "22", "--water-do-mg-l", "3"])
+        s.main(["align", *common])
+        st = json.loads((sess / "session.json").read_text())
+        if not correct:
+            st.pop("tilt")
+            (sess / "session.json").write_text(json.dumps(st))
+        s.main(["pickup", *common, "--pk-depths", "65", "--pk-records", "2"])
+        rows = s.read_csv(sess / "pickup" / "pickup.csv")
+        return st, [r["ipa_clean"] for r in rows if r["records_averaged"] == 2][0]
+
+    _, level = ipa_at_65("level", ["0", "0"])
+    st, tilted = ipa_at_65("tilted", ["4", "-3"])
+    assert st["tilt"]["tilt_x_deg"] == pytest.approx(4.0, abs=0.3)
+    assert st["tilt"]["tilt_y_deg"] == pytest.approx(-3.0, abs=0.3)
+    assert st["tilt_ok"]
+    _, uncorrected = ipa_at_65("uncorrected", ["4", "-3"], correct=False)
+    assert tilted == pytest.approx(level, rel=0.03)
+    assert uncorrected < 0.9 * level
+
+
+def test_fake_soniq_beam_coordinates_follow_the_tilted_axis():
+    """Beam coordinates in the fake SONIQ: a move along the new z axis drifts in machine x and y."""
+    from openlifu_verification.soniq_client import FakeSoniq, SoniqClient
+    fs = FakeSoniq(lambda t, p: np.zeros_like(t))
+    c = SoniqClient(fs)
+    with c:
+        c.move_abs(x=0.0, y=0.0, z=33.5)
+        c.set_beam_coordinates(1.0, 2.0)  # 1 deg about X, 2 deg about Y
+        c.set_position_label("x", 0.0)
+        c.set_position_label("y", 0.0)
+        c.set_position_label("z", 33.5)
+        c.move_abs(z=53.5)
+        assert c.position() == pytest.approx({"x": 0.0, "y": 0.0, "z": 53.5}, abs=1e-9)
+        assert fs.pos[0] == pytest.approx(20 * math.sin(math.radians(2)) * math.cos(math.radians(1)), abs=1e-3)
+        assert fs.pos[1] == pytest.approx(-20 * math.sin(math.radians(1)), abs=1e-3)
+        c.set_beam_coordinates(None)
+        assert fs.GetUseMachineCoordinates()
+
+
+def test_beam_centre_fits_the_main_lobe():
+    s = _script()
+    x = np.arange(-4, 4.01, 0.5)
+    rng = np.random.default_rng(2)
+    v = np.exp(-(x - 0.37) ** 2 / (2 * 2.5 ** 2)) * (1 + rng.normal(0, 0.01, x.size))
+    assert s.beam_centre(x, v) == pytest.approx(0.37, abs=0.05)
+    assert s.beam_centre(x, np.where(x == 1.0, 1.0, 0.01)) == 1.0  # one point above half: the largest
