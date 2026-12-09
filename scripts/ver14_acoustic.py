@@ -42,7 +42,7 @@ Run the steps in order into one session folder:
   align    find the focus-1 peak, relabel SONIQ x/y = 0 there; measure the array tilt and set
            SONIQ's beam coordinates to follow the array axis
   acq      SONIQ averaging vs single records, timing, trigger jitter (gate for --averages > 1)
-  rfcheck  pickup settle time, noise vs averages, short clean windows (gate for shallow points)
+  rfcheck  pickup settle time, short clean windows (gate for shallow points)
   pickup   deep on axis: does averaging / band-pass bring the emission window to the clean window?
   pulse    pulse lengths 20-500 us at focus 1: PII line, shortfall, drift, clinical-pulse extrapolation;
            working frequency
@@ -551,9 +551,11 @@ def _analyze(ctx: Ctx, wf, timing: ShotTiming, base: dict) -> tuple[dict, dict, 
     em = emission_window_intensity(arrays, timing, frequency_kHz=ctx.preset.frequency_khz, rho_c=ctx.rho_c)
     # Between one and three clean cycles it is a short window, which `rfcheck` shows reads
     # the same as a long one. Under one cycle, the emission-window reading (switching-noise
-    # power subtracted) stands in, if `rfcheck` showed it agrees with the clean window.
+    # power subtracted) stands in, if `rfcheck` showed it agrees with the clean window and
+    # `pickup` showed averaging lowers the pickup.
     clean_ok = res.window_cycles >= MIN_WINDOW_CYCLES and np.isfinite(res.isppa_w_cm2)
-    em_ok = not clean_ok and ctx.state.get("emission_ok") and np.isfinite(em["isppa_em_w_cm2"])
+    em_ok = (not clean_ok and ctx.state.get("emission_ok") and ctx.state.get("noise_random")
+             and np.isfinite(em["isppa_em_w_cm2"]))
     row = {**base, "duration_us": timing.duration_us, "vdiv": wf.volts_per_div,
            "ipa_w_cm2": res.isppa_w_cm2 if clean_ok else em["isppa_em_w_cm2"] if em_ok else float("nan"),
            "ipa_method": ("clean" if res.window_cycles >= 3 else "clean_short") if clean_ok
@@ -1192,18 +1194,14 @@ def step_acq(parts, args, step: Step):
 
 
 def step_rfcheck(parts, args, step: Step):
-    """Transmit pickup without an absorber, in three parts.
+    """Transmit pickup without an absorber, in two parts. (Whether averaging lowers the
+    pickup is the `pickup` step's job.)
 
     1. Settle: far from the array with a short pulse there is a long stretch
        after the last switching edge and before the sound arrives. How long
        the pickup takes to die away there sets the clean window's start
        margin (kept in the session for every later step).
-    2. Noise vs averages: at the same point with the working pulse, the
-       stretch while elements switch and no sound has arrived yet holds only
-       the pickup. Its rms in the mean of 1, 2, 4 ... single records shows
-       whether it is repeated pulse to pulse (averaging does not lower it)
-       or not (falls as 1/sqrt(n)).
-    3. Short windows: on axis for foci 1 and 2 from 11 mm to the focus,
+    2. Short windows: on axis for foci 1 and 2 from 11 mm to the focus,
        the first and the last whole cycle of the clean window must each read
        the same I_PA and PNP as the whole window, wherever it holds 3 cycles
        or more; so a 1-3 cycle window nearer the array can be trusted. The
@@ -1237,6 +1235,7 @@ def step_rfcheck(parts, args, step: Step):
     ctx.set_averages(1, gated=False)
     soniq.move_abs(**far)
     d_short = args.rf_short_us
+    d = DEFAULT_PLAN["pulse_us"]
     prepare_record(ctx, duration_us=d_short, z_max_mm=far["z"] + 3.0)
     tm, recs = records(1, d_short, args.rf_records, "rf_settle")
     settles = []
@@ -1253,24 +1252,7 @@ def step_rfcheck(parts, args, step: Step):
         settle, margin, "" if settle_ok else " (NOT measured: some records did not settle before the sound)")
     ctx.state = update_session(Path(args.session), clean_start_margin_us=margin, switching_settle_us=settle)
 
-    # 2. Noise vs averages while elements switch and no sound has arrived.
-    d = DEFAULT_PLAN["pulse_us"]
-    prepare_record(ctx, duration_us=d, z_max_mm=far["z"] + 3.0)
-    tm, recs = records(1, d, args.rf_records, "rf_noise")
-    n = min(len(a["t_us"]) for _, a, _ in recs)
-    t = recs[0][1]["t_us"][:n]
-    quiet = (t > tm.max_delay_us + 1.0) & (t < tm.first_arrival_us - 2.0)
-    gain = averaging_gain([a["p_filt_mpa"][:n] for _, a, _ in recs], quiet)
-    n_max, rms_1, rms_n = gain[-1][0], gain[0][1], gain[-1][1]
-    ratio = rms_n / rms_1 if rms_1 > 0 else float("nan")
-    ideal = 1.0 / math.sqrt(n_max)
-    noise_random = bool(ratio <= 1.5 * ideal)
-    logger.info("rfcheck noise while switching, no sound (%.1f-%.1f us): %s; mean of %d records %.2f x one "
-                "record (%.2f if not repeated pulse to pulse): %s", t[quiet][0], t[quiet][-1],
-                ", ".join(f"{k}: {v * 1e3:.2f} kPa" for k, v in gain), n_max, ratio, ideal,
-                "not repeated, averaging lowers it" if noise_random else "PARTLY REPEATED, averaging leaves a floor")
-
-    # 3. Short clean windows on axis.
+    # 2. Short clean windows on axis.
     ctx.set_averages(args.averages)
     table = []
     for z in args.rf_depths:
@@ -1312,21 +1294,20 @@ def step_rfcheck(parts, args, step: Step):
     short = [r for r in table if r["clean_cycles"] < 1]
     ok = settle_ok and within and len({r["z_mm"] for r in judged}) >= 3
     em = [r["emission_vs_clean_pct"] for r in table if np.isfinite(r.get("emission_vs_clean_pct", np.nan))]
-    emission_ok = bool(ok and noise_random and len(em) >= 3 and max(abs(x) for x in em) <= 3)
+    emission_ok = bool(ok and len(em) >= 3 and max(abs(x) for x in em) <= 3)
     (logger.info if emission_ok else logger.warning)(
         "rfcheck emission window vs clean window: %s; %s", ", ".join(f"{x:+.1f} %" for x in em),
-        "may stand in where the clean window holds under one cycle" if emission_ok else
+        "may stand in where the clean window holds under one cycle (if `pickup` shows averaging lowers the "
+        "pickup)" if emission_ok else
         "NOT used: points with under one clean cycle get no I_PA")
     write_csv(step.path / "rfcheck.csv", table)
-    write_csv(step.path / "rfcheck_noise.csv", [{"records_averaged": k, "kpa_rms": v * 1e3} for k, v in gain])
     if short:
         logger.warning("rfcheck: under one clean cycle at %s with a %.2f us start margin: no I_PA there",
                        ", ".join(f"z {r['z_mm']:g} focus {r['focus']}" for r in short), margin)
     (logger.info if ok else logger.error)(
         "rfcheck %s: settle measured %s; one cycle within 2 %% of the whole window at %d point(s) (3+ cycles): %s",
         "OK" if ok else "FAILED", settle_ok, len(judged), within)
-    update_session(Path(args.session), rfcheck_ok=bool(ok), noise_avg_ratio=ratio, noise_avg_records=n_max,
-                   noise_random=noise_random, emission_ok=emission_ok)
+    update_session(Path(args.session), rfcheck_ok=bool(ok), emission_ok=emission_ok)
 
 
 def _parse_band(s: str) -> tuple[float, float]:
@@ -1359,7 +1340,7 @@ def step_pickup(parts, args, step: Step):
     ctx.set_averages(1, gated=False)
     R = args.pk_records
     ns = [n for n in (2 ** i for i in range(12)) if n <= R]
-    table = []
+    table, noise_rows = [], []
     for z in args.pk_depths:
         soniq.move_abs(x=focus1.x_mm, y=focus1.y_mm, z=float(z))
         prepare_record(ctx, duration_us=d, z_max_mm=float(z) + 3.0)
@@ -1370,6 +1351,19 @@ def step_pickup(parts, args, step: Step):
         t = meta[0]["t_first_us"] + np.arange(n_s) * meta[0]["dt_us"]
         pre = t < -PRE_EMISSION_GUARD_US
         p = np.array([(np.asarray(v[:n_s], float) - np.mean(v[:n_s][pre])) / v_per_mpa for v in recs])
+        # Noise vs averages: while elements switch and before the sound arrives the record holds only
+        # the pickup. Not repeated pulse to pulse, its rms in the mean of n records falls as 1/sqrt(n).
+        quiet = (t > timing.max_delay_us + 1.0) & (t < timing.first_arrival_us - 2.0)
+        gain = averaging_gain([bandpass(r, meta[0]["dt_us"], wide) for r in p], quiet) if quiet.sum() > 10 else []
+        if gain:
+            ratio, ideal = gain[-1][1] / gain[0][1], 1.0 / math.sqrt(gain[-1][0])
+            noise_rows.append({"z_mm": z, "ratio": ratio, "ideal": ideal, "random": bool(ratio <= 1.5 * ideal),
+                               **{f"kpa_rms_{k}": v * 1e3 for k, v in gain}})
+            logger.info("pickup z %4.1f mm noise while switching, no sound (%.1f-%.1f us): %s; mean of %d records "
+                        "%.2f x one record (%.2f if not repeated pulse to pulse): %s", z, t[quiet][0], t[quiet][-1],
+                        ", ".join(f"{k}: {v * 1e3:.2f} kPa" for k, v in gain), gain[-1][0], ratio, ideal,
+                        "not repeated, averaging lowers it" if noise_rows[-1]["random"] else
+                        "PARTLY REPEATED, averaging leaves a floor")
         for band in bands:
             for n in ns:
                 groups = [emission_vs_clean(t, p[g * n:(g + 1) * n].mean(axis=0), timing,
@@ -1419,11 +1413,19 @@ def step_pickup(parts, args, step: Step):
         "record(s) averaged to read the emission window" if ok else
         "averaging does not bring the emission window to the clean window in the reporting band; "
         "intensity comes from the clean window only")
+    noise_random = bool(noise_rows) and all(r["random"] for r in noise_rows)
+    if not noise_random:
+        logger.warning("pickup: %s", "part of the pickup repeats pulse to pulse; averaging leaves a floor, so the "
+                       "emission window does not stand in for a short clean window" if noise_rows else
+                       "no stretch before the sound to test averaging on")
     write_csv(step.path / "pickup.csv", table)
-    step.json("pickup.json", {"table": table, "records_needed": needed, "tolerance_pct": tol})
+    write_csv(step.path / "pickup_noise.csv", noise_rows)
+    step.json("pickup.json", {"table": table, "records_needed": needed, "tolerance_pct": tol, "noise": noise_rows})
     _plot_pickup(table, step.path / "pickup.png")
     update_session(Path(args.session), pickup_ok=bool(ok), pickup_records_needed=needed,
-                   pickup_records_needed_wide=needed.get(wide_key))
+                   pickup_records_needed_wide=needed.get(wide_key), noise_random=noise_random,
+                   noise_avg_ratio=max((r["ratio"] for r in noise_rows), default=float("nan")),
+                   noise_avg_records=R)
 
 
 def _plot_pickup(table: list[dict], path: Path) -> None:
@@ -1628,8 +1630,9 @@ def step_maps(parts, args, step: Step):
         raise SystemExit(f"maps: {n_short} point(s) have a clean window under 3 cycles; run `rfcheck` first")
     if n_none:
         logger.warning("maps: %d point(s) have under one clean cycle with a %.2f us start margin; %s",
-                       n_none, ctx.start_margin_us, "the emission-window reading stands in (rfcheck)"
-                       if st.get("emission_ok") else "they get no I_PA (rfcheck did not clear the emission window)")
+                       n_none, ctx.start_margin_us, "the emission-window reading stands in (rfcheck, pickup)"
+                       if st.get("emission_ok") and st.get("noise_random") else
+                       "they get no I_PA (rfcheck and pickup did not clear the emission window)")
     n_rec = n_pts * (1 if train else len(foci))
     by_n = {int(k): v for k, v in (st.get("seconds_per_record_by_averages") or {}).items()}
     sps = (st.get("seconds_per_train_record") if train else by_n.get(ctx.averages)) or \
@@ -1760,8 +1763,8 @@ def build_parser():
     g.add_argument("--jitter-limit-ns", type=float, default=5.0)
     g.add_argument("--rf-depths", type=float, nargs="+", default=[10.0, 11.0, 13.0, 15.0, 18.0, 22.0, 28.0, 35.0])
     g.add_argument("--rf-foci", type=int, nargs="+", default=[1, 2])
-    g.add_argument("--rf-records", type=int, default=16, help="single records for the settle and noise tests")
-    g.add_argument("--rf-far-z", type=float, default=65.0, help="depth for the settle and noise tests")
+    g.add_argument("--rf-records", type=int, default=16, help="single records for the settle test")
+    g.add_argument("--rf-far-z", type=float, default=65.0, help="depth for the settle test")
     g.add_argument("--rf-short-us", type=float, default=10.0, help="pulse for the settle test")
     g.add_argument("--clean-start-margin-us", type=float, default=None,
                    help=f"override the measured clean-window start margin (default {CLEAN_START_MARGIN_US:g} "
