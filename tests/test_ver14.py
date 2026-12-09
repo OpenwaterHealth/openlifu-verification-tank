@@ -253,32 +253,26 @@ def test_line_fit_slope_and_error():
 
 @pytest.mark.slow
 def test_tilted_array_is_measured_and_corrected(tmp_path):
-    """The fake array leans 4 deg in x and -3 deg in y. align reads the tilt back; at 65 mm on the
-    axis the corrected stage reads the same I_PA as an untilted array, the uncorrected one less."""
+    """The fake array leans 4 deg in x and -3 deg in y. align reads the tilt back and sets SONIQ's
+    beam coordinates; at 65 mm on the new axis the I_PA matches an untilted array's."""
     s = _script()
 
-    def ipa_at_65(name, tilt, correct=True):
+    def ipa_at_65(name, tilt):
         sess = tmp_path / name
         common = ["--fake", "--session", str(sess), "--arm-delay-s", "0", "--refire-after-s", "0.01",
                   "--fake-tilt-deg", *tilt]
         s.main(["session", *common, "--water-temp-c", "22", "--water-do-mg-l", "3"])
         s.main(["align", *common])
-        st = json.loads((sess / "session.json").read_text())
-        if not correct:
-            st.pop("tilt")
-            (sess / "session.json").write_text(json.dumps(st))
         s.main(["pickup", *common, "--pk-depths", "65", "--pk-records", "2"])
         rows = s.read_csv(sess / "pickup" / "pickup.csv")
-        return st, [r["ipa_clean"] for r in rows if r["records_averaged"] == 2][0]
+        return json.loads((sess / "session.json").read_text()),             [r["ipa_clean"] for r in rows if r["records_averaged"] == 2][0]
 
     _, level = ipa_at_65("level", ["0", "0"])
     st, tilted = ipa_at_65("tilted", ["4", "-3"])
-    assert st["tilt"]["tilt_x_deg"] == pytest.approx(4.0, abs=0.3)
-    assert st["tilt"]["tilt_y_deg"] == pytest.approx(-3.0, abs=0.3)
-    assert st["tilt_ok"]
-    _, uncorrected = ipa_at_65("uncorrected", ["4", "-3"], correct=False)
+    assert st["tilt"]["tilt_x_deg"] == pytest.approx(4.0, abs=0.2)
+    assert st["tilt"]["tilt_y_deg"] == pytest.approx(-3.0, abs=0.2)
+    assert st["tilt_ok"] and st["beam_coordinates"]["applied"]
     assert tilted == pytest.approx(level, rel=0.03)
-    assert uncorrected < 0.9 * level
 
 
 def test_fake_soniq_beam_coordinates_follow_the_tilted_axis():

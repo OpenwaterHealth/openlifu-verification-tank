@@ -1771,6 +1771,8 @@ def main(argv=None):
     if args.fake and st.get("fake_stage"):
         world.soniq.pos.update({int(k): v for k, v in st["fake_stage"]["pos"].items()})
         world.soniq.label_off.update({int(k): v for k, v in st["fake_stage"]["label_off"].items()})
+        world.soniq.angles = tuple(st["fake_stage"].get("angles", (0.0, 0.0)))
+        world.soniq.machine = st["fake_stage"].get("machine", True)
     soniq = SoniqClient(world.soniq) if args.fake else SoniqClient(dll_path=args.dll, host=args.host)
     try:
         with soniq:
@@ -1795,7 +1797,8 @@ def main(argv=None):
         st = session_state(session)
         extra = {}
         if args.fake:  # the fake stage keeps its place between steps, as the real one does
-            extra["fake_stage"] = {"pos": world.soniq.pos, "label_off": world.soniq.label_off}
+            extra["fake_stage"] = {"pos": world.soniq.pos, "label_off": world.soniq.label_off,
+                                   "angles": world.soniq.angles, "machine": world.soniq.machine}
         update_session(session, steps_run=st.get("steps_run", []) + [
             {"step": args.step, "at": datetime.now().isoformat(timespec="seconds")}], **extra)
 
