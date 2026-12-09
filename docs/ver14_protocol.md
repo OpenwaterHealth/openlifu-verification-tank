@@ -167,7 +167,7 @@ prints `OK` or `CHECK:`/`ERROR` lines; do not go on past an ERROR.
 
 | Step | What it does | Pass condition | Time |
 |---|---|---|---|
-| session | Records array, console, operator, water, preset file and SHA-256, the fitted focus table, drive voltage, SONIQ and firmware versions; 3 focus-1 records to check resolution. | Scope ≥ 12 bits (14 expected); drive adjusted for the array's sensitivity. | 1 min |
+| session | Reads the transmitter and console serial numbers, hardware IDs and firmware versions from the connected devices' user configs (no typing); records operator, water, preset file and SHA-256, the fitted focus table, drive voltage, SONIQ and firmware versions; 3 focus-1 records to check resolution. | Scope ≥ 12 bits (14 expected); drive adjusted for the array's sensitivity. | 1 min |
 | depth | Plane waves (8 µs, 30 V) at SONIQ z 30, 40, 50 mm, 16 shots each; fits arrival time against z for the speed of sound and the z offset; relabels SONIQ z to the true distance from the array face. | Fit residual ≤ 100 µm RMS; speed of sound 1450–1530 m/s. | 2 min |
 | align | Finds the focus-1 (centre) peak by z, x, y line searches, coarse then fine; relabels SONIQ x/y = 0, 0 there. Tilt: the focus-1 lateral peak at 5 mm before and 10 mm past the peak. | Tilt ≤ 1.5° in x and y (about 0.4 mm over 15 mm). | 4 min |
 | acq | At the focus-1 peak: 16 single records (time per record, trigger jitter), then 4 records each with SONIQ averaging 4 and 16 (one fire = 4 or 16 pulses 50 ms apart), then 2 single records to read the resolution again; then 4 single trains against 2 trains averaged 4 (100 ms apart). | Averaged I_PA and PNP within 2 % of single records (train: I_PA within 3 % per focus); no more fires per averaged record than per single record; scope still ≥ 12 bits. Jitter reported (SONIQ correlation only if over 5 ns). | 3 min |
@@ -283,14 +283,14 @@ The simulated array is a set of point sources, so its numbers (focus depth,
 widths, power) mean nothing; it only exercises the steps and files.
 
 Then, with the tank wet and SONIQ at 14 bits, one session folder per array
-mounting (replace the serial, water values and preset path):
+mounting (replace the water values and preset path; the serial numbers are read from the devices):
 
 ```powershell
-$s = "runs\ver14\ARRAY-SN_20261209"; $p = "C:\path\to\release\preset_settings\clinical\diathermy_soft_tissue\diathermy_soft_tissue_settings.json"
+$s = "runs\ver14\20261209_bench1"; $p = "C:\path\to\release\preset_settings\clinical\diathermy_soft_tissue\diathermy_soft_tissue_settings.json"
 ```
 
 ```powershell
-.\.venv\Scripts\python scripts\ver14_acoustic.py session --session $s --preset $p --array-serial ARRAY-SN --console-serial CONSOLE-SN --operator PH --water-temp-c 21.5 --water-do-mg-l 2.8
+.\.venv\Scripts\python scripts\ver14_acoustic.py session --session $s --preset $p --operator PH --water-temp-c 21.5 --water-do-mg-l 2.8
 ```
 
 ```powershell

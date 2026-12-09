@@ -119,6 +119,7 @@ def test_fake_session_end_to_end(tmp_path):
     assert st["depth_ok"] and st["tilt_ok"] and st["pulse_check_ok"] and st["train_check_ok"]
     assert st["acq_ok"] and st["rfcheck_ok"] and st["noise_random"] and st["emission_ok"]
     assert 0.5 <= st["clean_start_margin_us"] <= 3.0
+    assert st["array_serial"] == "FAKE-TXM0/FAKE-TXM1" and st["console_serial"] == "FAKE-CONSOLE"
     assert st["pickup_ok"] and st["pickup_records_needed_wide"] <= 4
     assert 0.0 < st["pulse_fit"]["shortfall_us"] < 3.0 and st["shortfall_us"] == st["pulse_fit"]["shortfall_us"]
     assert st["frequency"]["frequency_khz"] == pytest.approx(400.0, abs=1.0)

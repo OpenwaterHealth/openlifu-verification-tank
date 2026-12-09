@@ -14,6 +14,7 @@ from openlifu_verification.device_info import (
     _read_config_sn,
     _read_hwid,
     read_console_identity,
+    read_lifu_identity,
 )
 from openlifu_verification.dry_run import DryRunTank
 
@@ -112,3 +113,34 @@ class _ConfigDevice:
 ])
 def test_read_config_sn(config, sn):
     assert _read_config_sn(_ConfigDevice(config), "console") == sn
+
+
+class _Dev:
+    """A device with per-module user configs, hardware IDs and versions."""
+
+    def __init__(self, sns, broken_module=None):
+        self.sns, self.broken = sns, broken_module
+
+    def get_module_count(self):
+        return len(self.sns)
+
+    def read_config(self, module=0):
+        if module == self.broken:
+            raise RuntimeError("no reply")
+        return {"sn": self.sns[module]}
+
+    def get_hardware_id(self, module=0, raw_hex=False, base58=False, legacy_6byte=False):
+        return encode_hwid(bytes([module] * 12), raw_hex, base58, legacy_6byte)
+
+    def get_version(self, module=0):
+        return f"v{module}"
+
+
+def test_read_lifu_identity_reads_every_module_and_the_console():
+    """VER-14 session: serials come from each device's own user config, per module."""
+    lifu = SimpleNamespace(hvcontroller=_Dev(["CON-1"]), txdevice=_Dev(["TXM-A ", "TXM-B"], broken_module=1))
+    ident = read_lifu_identity(lifu)
+    assert ident["console"]["sn"] == "CON-1" and ident["console"]["fw"] == "v0" and ident["console"]["hwid"]
+    assert [m["sn"] for m in ident["modules"]] == ["TXM-A", ""]  # stripped; unreadable config left empty
+    assert [m["fw"] for m in ident["modules"]] == ["v0", "v1"]
+    assert ident["modules"][0]["hwid"] != ident["modules"][1]["hwid"]

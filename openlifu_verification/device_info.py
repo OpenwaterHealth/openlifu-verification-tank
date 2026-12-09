@@ -172,10 +172,33 @@ def read_console_hwid(open_interface: Optional[Callable] = None) -> str:
     return read_console_identity(open_interface)[1]
 
 
-def _read_config_sn(dev, label: str) -> str:
+def read_lifu_identity(lifu) -> dict:
+    """Serial numbers, base58 hardware IDs and firmware versions of a
+    connected LIFU interface: the console (HV controller) and every
+    transmitter module, each serial number from the device's own user
+    config. Reads that fail are logged and left empty."""
+    hv = lifu.hvcontroller
+    out = {"console": {"sn": _read_config_sn(hv, "console"), "hwid": _read_hwid(hv, 0, "console")[1],
+                       "fw": _read_version(hv, 0, "console")},
+           "modules": []}
+    tx = lifu.txdevice
+    try:
+        n = max(1, int(tx.get_module_count()))
+    except Exception as e:
+        logger.warning("Could not read the transmitter module count: %s", e)
+        n = 1
+    for m in range(n):
+        label = f"TXM {m}"
+        out["modules"].append({"module": m, "sn": _read_config_sn(tx, label, module=m),
+                               "hwid": _read_hwid(tx, m, label)[1], "fw": _read_version(tx, m, label)})
+    return out
+
+
+def _read_config_sn(dev, label: str, module: int = 0) -> str:
     """Serial number (``"sn"``) from ``dev``'s user config, or ``""``."""
     try:
-        sn = dev.read_config().get("sn")
+        cfg = dev.read_config(module=module) if module else dev.read_config()
+        sn = cfg.get("sn")
     except Exception as e:
         logger.warning("Could not read %s user config: %s", label, e)
         return ""

@@ -181,6 +181,8 @@ class Transmitter:
             info["console_firmware"] = lifu.hvcontroller.get_version()
         except Exception as e:  # noqa: BLE001
             info["console_firmware"] = f"error: {e}"
+        from openlifu_verification.device_info import read_lifu_identity
+        info["identity"] = read_lifu_identity(lifu)  # serial numbers from each device's user config
         self.info = info
         logger.info("Transmitter: %s", info)
         return self
@@ -289,7 +291,10 @@ class FakeTransmitter(Transmitter):
     def __init__(self, args, world: FakeWorld):  # noqa: D401 - no SDK
         self.args = args
         self.world = world
-        self.info = {"tx_firmware": "fake", "console_firmware": "fake"}
+        self.info = {"tx_firmware": "fake", "console_firmware": "fake",
+                     "identity": {"console": {"sn": "FAKE-CONSOLE", "hwid": "", "fw": "fake"},
+                                  "modules": [{"module": m, "sn": f"FAKE-TXM{m}", "hwid": "", "fw": "fake"}
+                                              for m in range(2)]}}
 
     def __enter__(self):
         return self

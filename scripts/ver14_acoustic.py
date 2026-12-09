@@ -707,9 +707,20 @@ def step_session(parts, args, step: Step):
     if not drive.get("adjusted"):
         logger.warning("CHECK: drive not adjusted for this array's sensitivity (%s); using the preset's %g V",
                        drive.get("reason", drive["source"]), drive["voltage"])
+    # Serial numbers come from the connected devices' own user configs, not from the operator.
+    ident = tx.info.get("identity") or {"console": {}, "modules": []}
+    console_sn = ident["console"].get("sn", "")
+    module_sns = [m.get("sn", "") for m in ident["modules"]]
+    array_sn = "/".join(dict.fromkeys(sn for sn in module_sns if sn))
+    if not console_sn or not module_sns or not all(module_sns):
+        logger.error("CHECK: a serial number is missing from the device user configs (console %r, transmitter "
+                     "modules %s); program it before recording this session", console_sn, module_sns)
+    logger.info("devices: transmitter %s (modules %s), console %s", array_sn or "-",
+                ", ".join(f"{m['module']}: {m.get('sn') or '-'} fw {m.get('fw') or '-'}" for m in ident["modules"]),
+                console_sn or "-")
     st = update_session(
         Path(args.session), created=datetime.now().isoformat(timespec="seconds"),
-        array_serial=args.array_serial, console_serial=args.console_serial, operator=args.operator,
+        array_serial=array_sn, console_serial=console_sn, devices=ident, operator=args.operator,
         water_temp_c=args.water_temp_c, water_do_mg_l=args.water_do_mg_l, preset_path=preset.path,
         preset_sha256=preset.sha256, preset_is_bundled_copy=Path(preset.path).resolve() == BUNDLED_PRESET.resolve(),
         preset_foci=[f.as_dict() for f in foci], drive_voltage=drive["voltage"], drive=drive,
@@ -1547,8 +1558,6 @@ def build_parser():
     p.add_argument("--refire-after-s", type=float, default=0.5)
     p.add_argument("--max-fires", type=int, default=8)
     g = p.add_argument_group("session")
-    g.add_argument("--array-serial", default="")
-    g.add_argument("--console-serial", default="")
     g.add_argument("--operator", default="")
     g.add_argument("--water-temp-c", type=float, default=None)
     g.add_argument("--water-do-mg-l", type=float, default=None)
