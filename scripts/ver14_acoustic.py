@@ -98,6 +98,7 @@ MIN_Z_MM = 9.0               # never bring the hydrophone closer to the array fa
 MAX_PULSE_US = 500.0         # 7 Dec: 500 us pulses at clinical drive are agreed for the hydrophone
 TILT_LIMIT_DEG = 5.0         # sanity gate: SONIQ's beam coordinates take the tilt out; more means a bad mount
 TILT_SE_LIMIT_DEG = 0.3      # the tilt must be known this well to correct for it
+TILT_LEVEL_DEG = 1.0         # without a correction: level within this (2 standard errors); 1 mm over 55 mm
 MIN_INTERVAL_MS = 20.0       # single-focus repeat interval agreed for the hydrophone
 TRAIN_INTERVAL_MS = 1.25     # train mode: pulse + the firmware's 1 ms profile switch, with margin
 MAX_TRAIN_ON_US = 2000.0     # train mode: sound per record (16 x 100 us = 1.6 ms)
@@ -269,8 +270,9 @@ class PresetTransmitter(sd.Transmitter):
                       "pulse_train_interval": 0.0, "pulse_train_count": 1},
             trigger_mode="single", profile_index=1, profile_increment=False)
         self.tank.enable_hv_output(wait=True)
-        logger.info("loaded preset focus %d: %d cycles, %g V, %d elements on, %d pulse(s) per fire",
-                    k, n, voltage, int(apod.sum()), shots)
+        logger.info("loaded %s %d: %d cycles, %g V, %d elements on, %d pulse(s) per fire",
+                    "steered on-axis focus" if preset.path.endswith("#axis") else "preset focus", k, n, voltage,
+                    int(apod.sum()), shots)
         return {"mode": "focus", "focus": k, "cycles": n, "voltage": voltage, "shots": shots}
 
     def load_train(self, preset, *, voltage: float, duration_us: float,
@@ -811,22 +813,38 @@ def step_align(parts, args, step: Step):
         tilt[f"tilt_{ax}_deg"] = math.degrees(math.atan(slope))
         tilt[f"tilt_{ax}_se_deg"] = math.degrees(se)
         tilt[f"residual_{ax}_um"] = rms * 1e3
-    small = max(abs(tilt["tilt_x_deg"]), abs(tilt["tilt_y_deg"])) <= TILT_LIMIT_DEG
-    known = max(tilt["tilt_x_se_deg"], tilt["tilt_y_se_deg"]) <= TILT_SE_LIMIT_DEG  # False for nan
-    ok = small and known
+    ok, correct, why = tilt_decision(tilt)
     (logger.info if ok else logger.error)(
         "tilt %s: the array axis leans %+.2f deg (+- %.2f) in x and %+.2f deg (+- %.2f) in y, from %d on-axis foci "
         "over %.0f mm of z (line residual %.0f / %.0f um rms); %s", "OK" if ok else "CHECK", tilt["tilt_x_deg"],
         tilt["tilt_x_se_deg"], tilt["tilt_y_deg"], tilt["tilt_y_se_deg"], len(P), tilt["z_span_mm"],
-        tilt["residual_x_um"], tilt["residual_y_um"],
-        "setting SONIQ's beam coordinates to follow it" if ok else
-        f"over {TILT_LIMIT_DEG:g} deg: check the array mount and run align again" if not small else
-        f"not known to {TILT_SE_LIMIT_DEG:g} deg: the peaks are too noisy to correct for it; run align again")
-    beam = apply_beam_coordinates(actx, tilt, peak["z"], args, d) if ok else {"applied": False}
-    ok = ok and beam["applied"]
+        tilt["residual_x_um"], tilt["residual_y_um"], why)
+    if correct:
+        beam = apply_beam_coordinates(actx, tilt, peak["z"], args, d)
+        ok = beam["applied"]
+    else:
+        beam = {"applied": False}
     soniq.move_abs(x=0.0, y=0.0, z=peak["z"])
     update_session(Path(args.session), focus1_peak_z_mm=peak["z"], tilt=tilt, tilt_ok=ok, beam_coordinates=beam)
     step.json("align.json", {"peak_before_relabel": peak, "tilt": tilt, "beam_coordinates": beam})
+
+
+def tilt_decision(tilt: dict) -> tuple[bool, bool, str]:
+    """(ok, set beam coordinates, why). Over TILT_LIMIT_DEG is a bad mount. Known to
+    TILT_SE_LIMIT_DEG: SONIQ's beam coordinates take it out. Known less well but level within
+    TILT_LEVEL_DEG at 2 standard errors: left in machine coordinates. Otherwise too noisy."""
+    t = [abs(tilt[f"tilt_{a}_deg"]) for a in ("x", "y")]
+    se = [tilt[f"tilt_{a}_se_deg"] for a in ("x", "y")]
+    if max(t) > TILT_LIMIT_DEG:
+        return False, False, f"over {TILT_LIMIT_DEG:g} deg: check the array mount and run align again"
+    if all(e <= TILT_SE_LIMIT_DEG for e in se):  # False for nan
+        return True, True, "setting SONIQ's beam coordinates to follow it"
+    bound = max(a + 2 * e for a, e in zip(t, se))
+    if bound <= TILT_LEVEL_DEG:
+        return True, False, (f"level within {bound:.2f} deg (2 standard errors), under {TILT_LEVEL_DEG:g}: "
+                             "staying in machine coordinates")
+    return False, False, (f"could be up to {bound:.2f} deg but not known to {TILT_SE_LIMIT_DEG:g} deg: peaks too "
+                          "noisy; run align again (more --tilt-depths-mm, or a wider span)")
 
 
 def axis_centre(actx: Ctx, j: int, c: dict, half: float, d: float, label: str) -> dict:
@@ -1714,7 +1732,7 @@ def build_parser():
     g = p.add_argument_group("align, pulse, train, peaks")
     g.add_argument("--align-half-mm", type=float, default=6.0)
     g.add_argument("--align-from-here", action="store_true", help="start the search at the current x/y")
-    g.add_argument("--tilt-depths-mm", type=float, nargs="+", default=[30.0, 40.0, 50.0],
+    g.add_argument("--tilt-depths-mm", type=float, nargs="+", default=[25.0, 40.0, 55.0],
                    help="on-axis foci (focus 1's elements, steered) whose lateral peaks give the tilt")
     g.add_argument("--tilt-half-mm", type=float, default=4.0, help="lateral scan half-width for the tilt foci")
     g.add_argument("--tilt-check-deg", type=float, default=0.2,

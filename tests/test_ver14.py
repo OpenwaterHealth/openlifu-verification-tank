@@ -301,3 +301,13 @@ def test_beam_centre_fits_the_main_lobe():
     v = np.exp(-(x - 0.37) ** 2 / (2 * 2.5 ** 2)) * (1 + rng.normal(0, 0.01, x.size))
     assert s.beam_centre(x, v) == pytest.approx(0.37, abs=0.05)
     assert s.beam_centre(x, np.where(x == 1.0, 1.0, 0.01)) == 1.0  # one point above half: the largest
+
+
+def test_tilt_decision():
+    """9 Dec bench: 0.39 +- 0.26 and 0.12 +- 0.41 deg is level within 1 deg; no correction needed."""
+    s = _script()
+    t = lambda x, sx, y, sy: {"tilt_x_deg": x, "tilt_x_se_deg": sx, "tilt_y_deg": y, "tilt_y_se_deg": sy}
+    assert s.tilt_decision(t(0.39, 0.26, 0.12, 0.41))[:2] == (True, False)
+    assert s.tilt_decision(t(1.7, 0.1, 1.2, 0.1))[:2] == (True, True)
+    assert s.tilt_decision(t(0.9, 0.5, 0.1, 0.1))[:2] == (False, False)
+    assert s.tilt_decision(t(6.0, 0.1, 0.0, 0.1))[:2] == (False, False)
