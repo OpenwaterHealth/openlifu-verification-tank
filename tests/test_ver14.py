@@ -195,7 +195,8 @@ def test_emission_window_reads_the_clean_window_once_averaged():
     assert one["ipa_em_raw_pct"] > 5.0 and one["pnp_em_pct"] > 5.0
     mean = emission_vs_clean(t, np.mean([r[1] for r in recs], axis=0), tm, frequency_kHz=400.0, start_margin_us=2.0)
     assert mean["noise_kpa_rms"] < 0.4 * one["noise_kpa_rms"]  # about 1/sqrt(16)
-    assert abs(mean["ipa_em_sub_pct"]) < 1.5 and abs(mean["pnp_em_pct"]) < 2.5 and abs(mean["ppp_em_pct"]) < 2.5
+    # PNP/PPP: median of the emission window's cycles, fewer since the 10 us ring-up guard
+    assert abs(mean["ipa_em_sub_pct"]) < 1.5 and abs(mean["pnp_em_pct"]) < 3.0 and abs(mean["ppp_em_pct"]) < 3.0
     assert mean["clean_cycles"] >= 3 and mean["em_cycles"] >= 10
 
 

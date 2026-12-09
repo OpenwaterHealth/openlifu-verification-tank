@@ -262,7 +262,7 @@ def analyze_shot(wf: Waveform, timing: ShotTiming, *, transmit_delay_us: float,
     return r, arrays
 
 
-RINGUP_US = 5.0  # after the last wavefront arrives, before the body is steady
+RINGUP_US = 10.0  # after the last wavefront arrives, before the body is steady (bench 9 Dec: 5 us still read 5-16 % low)
 
 
 def emission_window_intensity(arrays: dict, timing: ShotTiming, *, frequency_kHz: float,
