@@ -23,12 +23,17 @@ rapid block, one fire sends N pulses (focus mode) or N whole trains (train
 mode) and SONIQ averages the N records it triggers on. The `acq` step
 checks that against single records before anything else uses it.
 
-Transmit pickup close to the array (no absorber): where the pickup-free
-window after transmission holds under 3 cycles, the point is taken at
-z - 1/3, z and z + 1/3 wavelength and correlation-averaged
-(soniq_shot.dither_average): the sound moves with the hydrophone and the
-pickup does not, so lining up the sound and averaging cancels the pickup.
-The `rfcheck` step tests that against the clean window on axis.
+Transmit pickup (no absorber): the pickup is switching noise, a spike at
+every level change of every transmitter, not repeated pulse to pulse.
+Intensity and PNP come from the clean window after the last element stops
+switching and before the sound starts to fall. That window is about the
+one-way time of flight less the element delays, about 3 cycles at 11 mm
+before margins; the start margin is the time the pickup takes to die away,
+which `rfcheck` measures. `rfcheck` also checks that one cycle of clean
+window reads the same as many, and how far averaging lowers the noise
+while elements switch. Where a point still holds under one clean cycle, the
+emission-window reading (noise power subtracted) stands in if `rfcheck`
+found it agrees with the clean window.
 
 Run the steps in order into one session folder:
 
@@ -37,7 +42,7 @@ Run the steps in order into one session folder:
   align    find the focus-1 peak, relabel SONIQ x/y = 0 there; tilt check
   pulse    pulse-length check (50-500 us) and working frequency at focus 1
   acq      SONIQ averaging vs single records, timing, trigger jitter (gate for --averages > 1)
-  rfcheck  dithered correlation averaging vs the clean window on axis (gate for shallow points)
+  rfcheck  pickup settle time, noise vs averages, short clean windows (gate for shallow points)
   train    train vs focus firing at four points (gate for `maps --mode train`)
   peaks    per-focus peak search and a 32-shot point at each peak
   maps     axial planes, z_peak plane, 11 mm plane, post-target plane
@@ -75,8 +80,9 @@ from openlifu_verification.preset_foci import (  # noqa: E402
 from openlifu_verification.pulse_align import estimate_lag_samples  # noqa: E402
 from openlifu_verification.soniq_client import SoniqClient, SoniqError, Waveform, capture_shot  # noqa: E402
 from openlifu_verification.soniq_shot import (  # noqa: E402
-    ShotTiming, analyze_shot, bandpass, dither_average, emission_window_intensity, needs_dither, pickup_onset_us,
-    plot_shot)
+    MIN_WINDOW_CYCLES, ShotTiming, analyze_shot, averaging_gain, bandpass, emission_window_intensity, pickup_onset_us,
+    plot_shot, switching_settle_us)
+from openlifu_verification.pnp import clean_pnp_window_us, windowed_pnp  # noqa: E402
 
 logger = logging.getLogger("ver14")
 
@@ -94,13 +100,14 @@ MAX_TRAIN_ON_US = 2000.0     # train mode: sound per record (16 x 100 us = 1.6 m
 TRAIN_SAMPLES_PER_CYCLE = 25
 SHOT_INTERVAL_MS = 50.0      # SONIQ averaging, focus mode: one pulse per scope trigger (>= MIN_INTERVAL_MS)
 TRAIN_REPEAT_MS = 100.0      # SONIQ averaging, train mode: one whole train per scope trigger
-DITHER_WAVELENGTHS = 1 / 3   # pickup rejection: z offsets of -1/3, 0, +1/3 wavelength
+CLEAN_END_MARGIN_US = 1.25   # clean window ends half a cycle before the first element's sound falls
+CLEAN_START_MARGIN_US = 2.0  # until `rfcheck` measures how long the pickup takes to die away
 
 # The default scan plan (Q14-9, Q14-10). Every grid is in SONIQ positions in the
 # array frame once `depth` and `align` have relabelled SONIQ.
 DEFAULT_PLAN = {
     "pulse_us": 100.0,
-    "axial": {"lateral_half_mm": 12.0, "lateral_step_mm": 1.0, "z_from_mm": 11.0, "z_to_mm": 66.0,
+    "axial": {"lateral_half_mm": 12.0, "lateral_step_mm": 1.0, "z_from_mm": 10.0, "z_to_mm": 65.0,
               "z_step_mm": 2.5},
     "zpeak": {"inner_half_mm": 15.0, "inner_step_mm": 1.0, "outer_half_mm": 75.0, "outer_step_mm": 5.0},
     "plane11": {"z_mm": 11.0, "inner_half_mm": 20.0, "inner_step_mm": 1.0, "outer_half_mm": 40.0,
@@ -297,7 +304,8 @@ class FakePresetWorld(sd.FakeWorld):
         self.soniq.label_off = {0: 0.7, 1: -0.5, 2: 0.4}
         self.k_mpa_mm_per_v = 0.4 * 35.0 / (34 * 30.0)  # about 0.4 MPa at the focus at 30 V
         self.c_mm_us = SOS_WATER_DEFAULT * 1e-3
-        self.pickup_v = 1.5e-4  # per element at 30 V
+        self.spike_v = 3e-4  # rms of one switching spike, per element at 30 V
+        self.spike_tau_us = 0.3
 
     def _row(self, k, t, h, v_out):
         s = self.state
@@ -312,14 +320,25 @@ class FakePresetWorld(sd.FakeWorld):
         p = np.zeros_like(tt)
         for di, ri in zip(d, r):
             tau = tt - di - ri / self.c_mm_us
-            env = np.clip(tau / ramp, 0, 1) * np.clip((D - tau) / ramp, 0, 1)
+            env = np.clip(tau / ramp, 0, 1) * np.clip((D + ramp - tau) / ramp, 0, 1)  # rings down after the drive stops
             p += self.k_mpa_mm_per_v * s["voltage"] / ri * env * np.sin(2 * np.pi * f * tau)
         v_out[lo:hi] += p * self.v_per_mpa
-        # Transmit pickup: an electrical copy of every element's drive, so at the drive
-        # frequency and in step with it, and the same wherever the hydrophone is.
-        for di in d:
-            on_i = (tt >= di) & (tt <= di + D)
-            v_out[lo:hi] += on_i * self.pickup_v * s["voltage"] / 30.0 * np.sin(2 * np.pi * f * (tt - di))
+        # Transmit pickup: a spike at every level change of every element (up, ground,
+        # down, ground: four per cycle at 66 % duty), random in size from pulse to
+        # pulse, ringing for about a microsecond; the same wherever the hydrophone is.
+        T = 1.0 / f
+        n_cyc = int(round(D * f))
+        offs = np.array([0.0, T / 3, T / 2, 5 * T / 6])
+        edges = (d[:, None, None] + np.arange(n_cyc)[None, :, None] * T + offs[None, None, :]).ravel()
+        edges = np.concatenate([edges, d + n_cyc * T])
+        dt = float(tt[1] - tt[0])
+        idx = np.round((edges - tt[0]) / dt).astype(int)
+        keep = (idx >= 0) & (idx < tt.size)
+        imp = np.zeros_like(tt)
+        np.add.at(imp, idx[keep], self.rng.normal(0.0, 1.0, int(keep.sum())))
+        th = np.arange(0.0, 8 * self.spike_tau_us, dt)
+        kern = np.exp(-th / self.spike_tau_us) * np.sin(2 * np.pi * 1.5 * th)
+        v_out[lo:hi] += self.spike_v * s["voltage"] / 30.0 * np.convolve(imp, kern)[:tt.size]
 
     def signal(self, t_trig, pos):
         s = self.state
@@ -417,8 +436,23 @@ class Ctx:
                                repeat_ms=self.args.train_repeat_ms)
             self.loaded = ("train", duration_us, self.averages)
 
-    def wavelength_mm(self) -> float:
-        return self.sos / self.frequency_khz  # (m/s) / kHz = mm
+    @property
+    def start_margin_us(self) -> float:
+        """Clean-window start margin: as `rfcheck` measured it, else the option."""
+        m = self.state.get("clean_start_margin_us")
+        return float(m) if m is not None and self.args.clean_start_margin_us is None else \
+            float(self.args.clean_start_margin_us if self.args.clean_start_margin_us is not None
+                  else CLEAN_START_MARGIN_US)
+
+    def clean_cycles(self, timing: ShotTiming) -> float:
+        try:
+            lo, hi = clean_pnp_window_us(duration_us=timing.duration_us, arrival_us=timing.first_arrival_us,
+                                         last_arrival_us=timing.last_arrival_us, max_delay_us=timing.max_delay_us,
+                                         start_margin_us=self.start_margin_us,
+                                         end_margin_us=self.args.clean_end_margin_us)
+        except ValueError:
+            return 0.0
+        return (hi - lo) * self.preset.frequency_khz / 1000.0
 
     def set_vdiv(self, v: float) -> None:
         self.vdiv = v
@@ -499,14 +533,18 @@ def segment(wf: Waveform, k: int, interval_us: float, transmit_delay_us: float) 
 
 def _analyze(ctx: Ctx, wf, timing: ShotTiming, base: dict) -> tuple[dict, dict, object]:
     res, arrays = analyze_shot(wf, timing, transmit_delay_us=ctx.args.transmit_delay_us,
-                               frequency_kHz=ctx.preset.frequency_khz, v_per_mpa=ctx.v_per_mpa, rho_c=ctx.rho_c)
+                               frequency_kHz=ctx.preset.frequency_khz, v_per_mpa=ctx.v_per_mpa, rho_c=ctx.rho_c,
+                               start_margin_us=ctx.start_margin_us, end_margin_us=ctx.args.clean_end_margin_us)
     em = emission_window_intensity(arrays, timing, frequency_kHz=ctx.preset.frequency_khz, rho_c=ctx.rho_c)
-    clean_ok = res.window_cycles >= 3 and np.isfinite(res.isppa_w_cm2)
-    # Under 3 clean cycles the single record has no pickup-free reading: the caller
-    # dithers (take_point). The emission-window number stays as a comparison only.
+    # Between one and three clean cycles it is a short window, which `rfcheck` shows reads
+    # the same as a long one. Under one cycle, the emission-window reading (switching-noise
+    # power subtracted) stands in, if `rfcheck` showed it agrees with the clean window.
+    clean_ok = res.window_cycles >= MIN_WINDOW_CYCLES and np.isfinite(res.isppa_w_cm2)
+    em_ok = not clean_ok and ctx.state.get("emission_ok") and np.isfinite(em["isppa_em_w_cm2"])
     row = {**base, "duration_us": timing.duration_us, "vdiv": wf.volts_per_div,
-           "ipa_w_cm2": res.isppa_w_cm2 if clean_ok else float("nan"),
-           "ipa_method": "clean" if clean_ok else "none",
+           "ipa_w_cm2": res.isppa_w_cm2 if clean_ok else em["isppa_em_w_cm2"] if em_ok else float("nan"),
+           "ipa_method": ("clean" if res.window_cycles >= 3 else "clean_short") if clean_ok
+           else "emission" if em_ok else "none",
            **{kk: v for kk, v in res.as_dict().items() if kk not in ("flags", "window_us")},
            **em, "flags": "; ".join(res.flags)}
     return row, arrays, res
@@ -578,90 +616,19 @@ def take_train(ctx: Ctx, *, duration_us: float, repeats: int, label: str, keep: 
     return rows
 
 
-def dither_offsets(ctx: Ctx) -> list[float]:
-    d = DITHER_WAVELENGTHS * ctx.wavelength_mm()
-    return [-d, 0.0, d]
-
-
-def take_dithered(ctx: Ctx, k: int | None, *, duration_us: float, label: str, keep: bool = True,
-                  plot: bool = False, extra: dict | None = None) -> list[dict]:
-    """One point taken at z - 1/3, z, z + 1/3 wavelength and correlation-averaged
-    (soniq_shot.dither_average) so the transmit pickup cancels; ``k`` None = train.
-    One row per focus, at the centre position, with ipa/pnp from the average."""
-    train = k is None
-    ctx.load_train(duration_us) if train else ctx.load(k, duration_us)
-    pos = ctx.soniq.position()
-    dzs = dither_offsets(ctx)
-    if pos["z"] + min(dzs) < MIN_Z_MM:
-        raise SoniqError(f"{label}: dithering at z {pos['z']:.2f} mm would go under {MIN_Z_MM:g} mm")
-    T = ctx.args.train_interval_ms * 1e3
-    foci = list(range(1, ctx.preset.n_foci + 1)) if train else [k]
-    wfs, hs = [], []
-    for dz in dzs:
-        ctx.soniq.move_abs(x=pos["x"], y=pos["y"], z=pos["z"] + dz)
-        h = (pos["x"], pos["y"], pos["z"] + dz)
-        tms = {f: shot_timing(ctx, f, h, duration_us) for f in foci}
-        win = [((f - 1) * T * train + tm.first_arrival_us - 2.0,
-                (f - 1) * T * train + tm.last_arrival_us + tm.duration_us + 5.0) for f, tm in tms.items()]
-        wf, cap = capture_ranged(ctx, win)
-        wfs.append((wf, cap))
-        hs.append(h)
-        if keep:
-            ctx.step.add_shot(wf, {"label": label, "mode": "train" if train else "focus", "focus": k, "dz_mm": dz,
-                                   "position": h, "interval_us": T, "capture": cap, "dt_us": wf.dt_us,
-                                   "t_first_us": float(wf.time_from_trigger_us()[0] - ctx.args.transmit_delay_us)})
-    ctx.soniq.move_abs(**pos)
-    ctx.soniq.idle()
-    ctx.last_wf = wfs[1][0]
-    rows = []
-    for f in foci:
-        ts, ps, tms = [], [], []
-        for (wf, cap), h in zip(wfs, hs):
-            seg = segment(wf, f, T, ctx.args.transmit_delay_us) if train else wf
-            tm = shot_timing(ctx, f, h, duration_us)
-            res, arrays = analyze_shot(seg, tm, transmit_delay_us=ctx.args.transmit_delay_us,
-                                       frequency_kHz=ctx.preset.frequency_khz, v_per_mpa=ctx.v_per_mpa,
-                                       rho_c=ctx.rho_c)
-            ts.append(arrays["t_us"])
-            ps.append(arrays["p_filt_mpa"])
-            tms.append(tm)
-        n = min(len(x) for x in ts)
-        wf_c, cap_c = wfs[1]
-        seg_c = segment(wf_c, f, T, ctx.args.transmit_delay_us) if train else wf_c
-        base = {"label": label, "mode": "train" if train else "focus", "focus": f, "repeat": 0, "x_mm": pos["x"],
-                "y_mm": pos["y"], "z_mm": pos["z"], "averages": ctx.averages,
-                "fires": sum(c["fires"] for _, c in wfs), "record_s": round(sum(c["record_s"] for _, c in wfs), 3),
-                **(extra or {})}
-        row, arrays, res = _analyze(ctx, seg_c, tms[1], base)
-        dith = dither_average(ts[1][:n], [p[:n] for p in ps], tms, dz_mm=dzs, sos_m_s=ctx.sos,
-                              frequency_kHz=ctx.frequency_khz, rho_c=ctx.rho_c)
-        row.update({kk: (json.dumps(v) if isinstance(v, list) else v) for kk, v in dith.items()})
-        row.update(pnp_single_mpa=row["pnp_mpa"], ppp_single_mpa=row["ppp_mpa"], ipa_single_w_cm2=row["ipa_w_cm2"],
-                   ipa_w_cm2=dith["isppa_dither_w_cm2"], pnp_mpa=dith["pnp_dither_mpa"],
-                   ppp_mpa=dith["ppp_dither_mpa"], ipa_method="dither")
-        if dith["dither_flag"]:
-            row["flags"] = "; ".join(x for x in (row.get("flags"), dith["dither_flag"]) if x)
-        rows.append(row)
-        if plot and f in (1, 2):
-            plot_shot(arrays, res, ctx.step.path / f"{label}_f{f:02d}.png", title=f"{label} focus {f} (centre)")
-    ctx.step.rows.extend(rows)
-    return rows
-
-
-def point_needs_dither(ctx: Ctx, k: int | None, p: dict, duration_us: float) -> bool:
-    h = (p["x"], p["y"], p["z"])
-    foci = range(1, ctx.preset.n_foci + 1) if k is None else [k]
-    return any(needs_dither(shot_timing(ctx, f, h, duration_us), ctx.preset.frequency_khz) for f in foci)
-
-
 def take_point(ctx: Ctx, k: int | None, p: dict, *, duration_us: float, label: str, keep: bool,
                extra: dict | None = None) -> list[dict]:
-    """One map point (already moved there): dithered where the clean window is too short."""
-    if point_needs_dither(ctx, k, p, duration_us):
-        return take_dithered(ctx, k, duration_us=duration_us, label=label, keep=keep, extra=extra)
+    """One map point (already moved there); ``k`` None = the whole train."""
     if k is None:
         return take_train(ctx, duration_us=duration_us, repeats=1, label=label, keep=keep, extra=extra)
     return take(ctx, k, duration_us=duration_us, repeats=1, label=label, keep=keep, extra=extra)
+
+
+def point_clean_cycles(ctx: Ctx, k: int | None, p: dict, duration_us: float) -> float:
+    """Fewest clean-window cycles over the foci a record at ``p`` holds."""
+    h = (p["x"], p["y"], p["z"])
+    foci = range(1, ctx.preset.n_foci + 1) if k is None else [k]
+    return min(ctx.clean_cycles(shot_timing(ctx, f, h, duration_us)) for f in foci)
 
 
 def median_of(rows, key):
@@ -978,43 +945,141 @@ def step_acq(parts, args, step: Step):
 
 
 def step_rfcheck(parts, args, step: Step):
-    """Correlation averaging over z offsets (take_dithered) must read the same as
-    the clean window wherever the clean window holds 3 cycles or more. On the
-    preset's own foci 1 and 2, from 11 mm to the focus."""
+    """Transmit pickup without an absorber, in three parts.
+
+    1. Settle: far from the array with a short pulse there is a long stretch
+       after the last switching edge and before the sound arrives. How long
+       the pickup takes to die away there sets the clean window's start
+       margin (kept in the session for every later step).
+    2. Noise vs averages: at the same point with the working pulse, the
+       stretch while elements switch and no sound has arrived yet holds only
+       the pickup. Its rms in the mean of 1, 2, 4 ... single records shows
+       whether it is repeated pulse to pulse (averaging does not lower it)
+       or not (falls as 1/sqrt(n)).
+    3. Short windows: on axis for foci 1 and 2 from 11 mm to the focus,
+       the first and the last whole cycle of the clean window must each read
+       the same I_PA and PNP as the whole window, wherever it holds 3 cycles
+       or more; so a 1-3 cycle window nearer the array can be trusted. The
+       emission-window reading (pickup power subtracted) is listed next to
+       it as a comparison.
+    """
     soniq, tx, preset, v_per_mpa, info = parts
     ctx = Ctx(soniq, tx, args, preset, v_per_mpa, step)
-    ctx.set_averages(args.averages)
-    d = DEFAULT_PLAN["pulse_us"]
     foci = {f.index: f for f in fit_foci(preset)}
+    per = 1000.0 / preset.frequency_khz
+    far = {"x": foci[1].x_mm, "y": foci[1].y_mm, "z": float(args.rf_far_z)}
+
+    def records(k, d, n, label):
+        timing = shot_timing(ctx, k, (soniq.position()["x"], soniq.position()["y"], soniq.position()["z"]), d)
+        ctx.load(k, d)
+        win = [(timing.first_arrival_us - 2.0, timing.last_arrival_us + timing.duration_us + 5.0)]
+        out = []
+        for r in range(n):
+            wf, cap = capture_ranged(ctx, win)
+            row, arrays, res = _analyze(ctx, wf, timing, {"label": label, "focus": k, "repeat": r})
+            step.add_shot(wf, {"label": label, "focus": k, "repeat": r, "position": soniq.position(),
+                               "timing": timing.__dict__, "capture": cap, "dt_us": wf.dt_us,
+                               "t_first_us": float(wf.time_from_trigger_us()[0] - args.transmit_delay_us)})
+            out.append((row, arrays, res))
+            if r == 0:
+                plot_shot(arrays, res, step.path / f"{label}.png", title=label)
+        ctx.soniq.idle()
+        return timing, out
+
+    # 1. Settle after the last switching edge.
+    ctx.set_averages(1, gated=False)
+    soniq.move_abs(**far)
+    d_short = args.rf_short_us
+    prepare_record(ctx, duration_us=d_short, z_max_mm=far["z"] + 3.0)
+    tm, recs = records(1, d_short, args.rf_records, "rf_settle")
+    settles = []
+    for row, a, res in recs:
+        settles.append(switching_settle_us(a["t_us"], a["p_filt_mpa"], last_switch_us=tm.duration_us + tm.max_delay_us,
+                                           until_us=tm.first_arrival_us - 5.0, frequency_kHz=preset.frequency_khz))
+    settles = np.array(settles, float)
+    settle_ok = bool(np.isfinite(settles).all())
+    settle = float(np.nanmax(settles)) if np.isfinite(settles).any() else float("nan")
+    margin = max(0.5, math.ceil((settle + 0.25) * 4) / 4) if settle_ok else CLEAN_START_MARGIN_US
+    (logger.info if settle_ok else logger.error)(
+        "rfcheck settle: the pickup dies away %.2f us (median) to %.2f us (largest) after the last edge; "
+        "clean-window start margin %.2f us%s", float(np.nanmedian(settles)) if settle_ok else float("nan"),
+        settle, margin, "" if settle_ok else " (NOT measured: some records did not settle before the sound)")
+    ctx.state = update_session(Path(args.session), clean_start_margin_us=margin, switching_settle_us=settle)
+
+    # 2. Noise vs averages while elements switch and no sound has arrived.
+    d = DEFAULT_PLAN["pulse_us"]
+    prepare_record(ctx, duration_us=d, z_max_mm=far["z"] + 3.0)
+    tm, recs = records(1, d, args.rf_records, "rf_noise")
+    n = min(len(a["t_us"]) for _, a, _ in recs)
+    t = recs[0][1]["t_us"][:n]
+    quiet = (t > tm.max_delay_us + 1.0) & (t < tm.first_arrival_us - 2.0)
+    gain = averaging_gain([a["p_filt_mpa"][:n] for _, a, _ in recs], quiet)
+    n_max, rms_1, rms_n = gain[-1][0], gain[0][1], gain[-1][1]
+    ratio = rms_n / rms_1 if rms_1 > 0 else float("nan")
+    ideal = 1.0 / math.sqrt(n_max)
+    noise_random = bool(ratio <= 1.5 * ideal)
+    logger.info("rfcheck noise while switching, no sound (%.1f-%.1f us): %s; mean of %d records %.2f x one "
+                "record (%.2f if not repeated pulse to pulse): %s", t[quiet][0], t[quiet][-1],
+                ", ".join(f"{k}: {v * 1e3:.2f} kPa" for k, v in gain), n_max, ratio, ideal,
+                "not repeated, averaging lowers it" if noise_random else "PARTLY REPEATED, averaging leaves a floor")
+
+    # 3. Short clean windows on axis.
+    ctx.set_averages(args.averages)
     table = []
     for z in args.rf_depths:
         for k in args.rf_foci:
             soniq.move_abs(x=foci[k].x_mm, y=foci[k].y_mm, z=float(z))
             prepare_record(ctx, duration_us=d, z_max_mm=float(z) + 3.0)
-            (row,) = take_dithered(ctx, k, duration_us=d, label=f"rf_z{z:g}_f{k:02d}", plot=True)
-            r = {"z_mm": z, "focus": k, "clean_cycles": row.get("window_cycles"),
-                 "ipa_dither": row["ipa_w_cm2"], "ipa_clean": row["ipa_single_w_cm2"],
-                 "ipa_emission_uncorrected": row.get("isppa_em_w_cm2"),
-                 "pnp_dither": row["pnp_mpa"], "pnp_clean": row["pnp_single_mpa"],
-                 "pickup_to_sound": row["pickup_to_sound"], "fit_residual": row["dither_fit_residual"],
-                 "lags_us": row["dither_lags_us"], "geometric_us": row["dither_geometric_us"],
-                 "flag": row["dither_flag"]}
-            if np.isfinite(r["ipa_clean"]):
-                r["ipa_diff_pct"] = 100 * (r["ipa_dither"] / r["ipa_clean"] - 1)
-                r["pnp_diff_pct"] = 100 * (r["pnp_dither"] / r["pnp_clean"] - 1)
+            tm, ((row, a, res),) = records(k, d, 1, f"rf_z{z:g}_f{k:02d}")
+            r = {"z_mm": z, "focus": k, "clean_cycles": round(res.window_cycles, 2), "ipa_clean": row["ipa_w_cm2"],
+                 "pnp_clean": row["pnp_mpa"], "ipa_emission": row.get("isppa_em_w_cm2"),
+                 "noise_inband_kpa_rms": res.noise_inband_kpa_rms}
+            if res.window_us and res.window_cycles >= 1:
+                lo, hi = res.window_us
+                tt, pf = a["t_us"], a["p_filt_mpa"]
+
+                def pnp_f(w, key):  # on the filtered record: this tests the window, not one peak's noise
+                    try:
+                        return float(windowed_pnp(tt, pf, w, frequency_kHz=preset.frequency_khz)[key])
+                    except ValueError:
+                        return float("nan")
+                pnp_whole = pnp_f((lo, hi), "median")
+                for tag, w in (("first", (lo, lo + per)), ("last", (hi - per, hi))):
+                    m = (tt >= w[0]) & (tt < w[1])
+                    r[f"ipa_{tag}"] = float(np.mean(pf[m] ** 2)) * 1e12 / ctx.rho_c / 1e4
+                    r[f"pnp_{tag}"] = pnp_f(w, "pnp")  # one cycle holds one trough
+                    if res.window_cycles >= 3:
+                        r[f"ipa_{tag}_pct"] = 100 * (r[f"ipa_{tag}"] / r["ipa_clean"] - 1)
+                        r[f"pnp_{tag}_pct"] = 100 * (r[f"pnp_{tag}"] / pnp_whole - 1)
+            if np.isfinite(r["ipa_clean"]) and r["ipa_emission"] is not None:
+                r["emission_vs_clean_pct"] = 100 * (r["ipa_emission"] / r["ipa_clean"] - 1)
             table.append(r)
-            logger.info("rfcheck z %5.1f mm focus %2d: dithered I_PA %.4g W/cm2, clean %s, pickup/sound %.2f%s",
-                        z, k, r["ipa_dither"], f"{r['ipa_clean']:.4g} ({r['ipa_diff_pct']:+.1f} %)"
-                        if np.isfinite(r["ipa_clean"]) else "none (under 3 cycles)", r["pickup_to_sound"],
-                        f"; {r['flag']}" if r["flag"] else "")
-    judged = [r for r in table if np.isfinite(r["ipa_clean"])]
-    ok = len({r["z_mm"] for r in judged}) >= 3 and all(
-        abs(r["ipa_diff_pct"]) <= 3 and abs(r["pnp_diff_pct"]) <= 3 for r in judged)
+            logger.info("rfcheck z %5.1f mm focus %2d: %.1f clean cycles, I_PA %.4g W/cm2; one cycle "
+                        "first %s / %s, last %s / %s (I_PA / PNP); emission window %s", z, k, r["clean_cycles"],
+                        r["ipa_clean"], *(f"{r[c]:+.1f} %" if c in r else "-" for c in
+                                          ("ipa_first_pct", "pnp_first_pct", "ipa_last_pct", "pnp_last_pct",
+                                           "emission_vs_clean_pct")))
+    judged = [r for r in table if "ipa_first_pct" in r]
+    within = all(abs(r[c]) <= 2 for r in judged for c in
+                 ("ipa_first_pct", "ipa_last_pct", "pnp_first_pct", "pnp_last_pct") if np.isfinite(r[c]))
+    short = [r for r in table if r["clean_cycles"] < 1]
+    ok = settle_ok and within and len({r["z_mm"] for r in judged}) >= 3
+    em = [r["emission_vs_clean_pct"] for r in table if np.isfinite(r.get("emission_vs_clean_pct", np.nan))]
+    emission_ok = bool(ok and noise_random and len(em) >= 3 and max(abs(x) for x in em) <= 3)
+    (logger.info if emission_ok else logger.warning)(
+        "rfcheck emission window vs clean window: %s; %s", ", ".join(f"{x:+.1f} %" for x in em),
+        "may stand in where the clean window holds under one cycle" if emission_ok else
+        "NOT used: points with under one clean cycle get no I_PA")
     write_csv(step.path / "rfcheck.csv", table)
+    write_csv(step.path / "rfcheck_noise.csv", [{"records_averaged": k, "kpa_rms": v * 1e3} for k, v in gain])
+    if short:
+        logger.warning("rfcheck: under one clean cycle at %s with a %.2f us start margin: no I_PA there",
+                       ", ".join(f"z {r['z_mm']:g} focus {r['focus']}" for r in short), margin)
     (logger.info if ok else logger.error)(
-        "rfcheck %s: %d point(s) with both readings; I_PA difference %s", "OK" if ok else "FAILED", len(judged),
-        ", ".join(f"{r['ipa_diff_pct']:+.1f} %" for r in judged))
-    update_session(Path(args.session), rfcheck_ok=bool(ok))
+        "rfcheck %s: settle measured %s; one cycle within 2 %% of the whole window at %d point(s) (3+ cycles): %s",
+        "OK" if ok else "FAILED", settle_ok, len(judged), within)
+    update_session(Path(args.session), rfcheck_ok=bool(ok), noise_avg_ratio=ratio, noise_avg_records=n_max,
+                   noise_random=noise_random, emission_ok=emission_ok)
 
 
 def step_train(parts, args, step: Step):
@@ -1182,21 +1247,27 @@ def step_maps(parts, args, step: Step):
     foci = args.foci_list
     zp = st.get("z_peak_mm")
     k0 = None if train else foci[0]
-    n_pts = n_dith = 0
+    n_pts = n_short = n_none = 0
     for g in grids:
         for p in grid_points(g, plan, zp if zp is not None else 35.0):
             n_pts += 1
-            n_dith += point_needs_dither(ctx, k0, p, d)
-    if n_dith and not st.get("rfcheck_ok") and not args.fake:
-        raise SystemExit(f"maps: {n_dith} point(s) need pickup rejection by dithering; run `rfcheck` first")
-    n_rec = (n_pts + 2 * n_dith) * (1 if train else len(foci))
+            c = point_clean_cycles(ctx, k0, p, d)
+            n_short += MIN_WINDOW_CYCLES <= c < 3
+            n_none += c < MIN_WINDOW_CYCLES
+    if n_short and not st.get("rfcheck_ok") and not args.fake:
+        raise SystemExit(f"maps: {n_short} point(s) have a clean window under 3 cycles; run `rfcheck` first")
+    if n_none:
+        logger.warning("maps: %d point(s) have under one clean cycle with a %.2f us start margin; %s",
+                       n_none, ctx.start_margin_us, "the emission-window reading stands in (rfcheck)"
+                       if st.get("emission_ok") else "they get no I_PA (rfcheck did not clear the emission window)")
+    n_rec = n_pts * (1 if train else len(foci))
     by_n = {int(k): v for k, v in (st.get("seconds_per_record_by_averages") or {}).items()}
     sps = (st.get("seconds_per_train_record") if train else by_n.get(ctx.averages)) or \
         (float(st.get("seconds_per_record") or SECONDS_PER_RECORD) + ctx.fire_period_s())
     sps = float(sps) + 0.15  # + the move
-    logger.info("maps (%s mode, %d averages): %s, %s; %d points (%d dithered), about %d records, about %.1f h",
-                args.mode, ctx.averages, ", ".join(grids), "all foci per record" if train else f"{len(foci)} foci",
-                n_pts, n_dith, n_rec, n_rec * sps / 3600)
+    logger.info("maps (%s mode, %d averages): %s, %s; %d points (%d with a 1-3 cycle clean window), about %d "
+                "records, about %.1f h", args.mode, ctx.averages, ", ".join(grids),
+                "all foci per record" if train else f"{len(foci)} foci", n_pts, n_short, n_rec, n_rec * sps / 3600)
     if args.estimate_only:
         return
     step.json("plan.json", plan)
@@ -1319,8 +1390,15 @@ def build_parser():
     g.add_argument("--acq-records", type=int, default=4)
     g.add_argument("--acq-skip-train", action="store_true")
     g.add_argument("--jitter-limit-ns", type=float, default=5.0)
-    g.add_argument("--rf-depths", type=float, nargs="+", default=[11.0, 13.0, 15.0, 18.0, 22.0, 28.0, 35.0])
+    g.add_argument("--rf-depths", type=float, nargs="+", default=[10.0, 11.0, 13.0, 15.0, 18.0, 22.0, 28.0, 35.0])
     g.add_argument("--rf-foci", type=int, nargs="+", default=[1, 2])
+    g.add_argument("--rf-records", type=int, default=16, help="single records for the settle and noise tests")
+    g.add_argument("--rf-far-z", type=float, default=65.0, help="depth for the settle and noise tests")
+    g.add_argument("--rf-short-us", type=float, default=10.0, help="pulse for the settle test")
+    g.add_argument("--clean-start-margin-us", type=float, default=None,
+                   help=f"override the measured clean-window start margin (default {CLEAN_START_MARGIN_US:g} "
+                        "until rfcheck)")
+    g.add_argument("--clean-end-margin-us", type=float, default=CLEAN_END_MARGIN_US)
     g = p.add_argument_group("align, pulse, train, peaks")
     g.add_argument("--align-half-mm", type=float, default=6.0)
     g.add_argument("--align-from-here", action="store_true", help="start the search at the current x/y")

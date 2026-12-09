@@ -48,7 +48,9 @@ def test_time_axis_follows_manual_formula():
 
 def test_clean_window_removes_offset_and_pickup():
     wf, timing = _burst_wf(pnp=0.5, offset_v=0.003)
-    res, _ = analyze_shot(wf, timing, transmit_delay_us=114.3, frequency_kHz=400, v_per_mpa=0.05)
+    # This burst ramps down inside the drive time (4 us ramps), so keep 3 us margins clear of them.
+    res, _ = analyze_shot(wf, timing, transmit_delay_us=114.3, frequency_kHz=400, v_per_mpa=0.05,
+                          start_margin_us=3.0, end_margin_us=3.0)
     assert res.pnp_mpa == pytest.approx(0.5, rel=0.01)
     assert res.ppp_mpa == pytest.approx(0.5, rel=0.01)
     assert res.baseline_kpa == pytest.approx(60.0, rel=0.02)
@@ -84,6 +86,7 @@ def test_clipping_and_short_window_are_flagged():
     assert res.clipped
     near, t2 = _burst_wf(arrival=7.4)  # 11 mm plane: under 3 cycles after the margins
     res2, _ = analyze_shot(near, t2, transmit_delay_us=114.3, frequency_kHz=400, v_per_mpa=0.05)
+    assert res2.window_cycles < 3
     assert any("cycles" in f or "no clean window" in f for f in res2.flags)
 
 

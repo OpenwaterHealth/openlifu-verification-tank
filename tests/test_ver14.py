@@ -103,7 +103,8 @@ def test_fake_session_end_to_end(tmp_path):
     s.main(["align", *common])
     s.main(["acq", *common, "--acq-singles", "4", "--acq-averages", "4", "--acq-records", "2", "--averages", "4"])
     s.main(["pulse", *common, "--pulse-lengths-us", "100", "200", "--pulse-repeats", "2", "--averages", "2"])
-    s.main(["rfcheck", *common, "--rf-depths", "11", "25", "30", "35", "--rf-foci", "1", "--averages", "2"])
+    s.main(["rfcheck", *common, "--rf-depths", "11", "25", "30", "35", "--rf-foci", "1", "--rf-records", "4",
+            "--averages", "2"])
     s.main(["train", *common, "--train-repeats", "3", "--averages", "2"])
     s.main(["peaks", *common, "--foci", "1-2", "--peak-repeats", "3", "--averages", "2"])
     plan = tmp_path / "plan.json"
@@ -115,7 +116,8 @@ def test_fake_session_end_to_end(tmp_path):
     s.main(["maps", *common, "--plan", str(plan)])
     st = json.loads((sess / "session.json").read_text())
     assert st["depth_ok"] and st["tilt_ok"] and st["pulse_check_ok"] and st["train_check_ok"]
-    assert st["acq_ok"] and st["rfcheck_ok"]
+    assert st["acq_ok"] and st["rfcheck_ok"] and st["noise_random"] and st["emission_ok"]
+    assert 0.5 <= st["clean_start_margin_us"] <= 3.0
     assert st["frequency"]["frequency_khz"] == pytest.approx(400.0, abs=1.0)
     res = s.main(["analyze", "--session", str(sess)])
     assert res["map_sources"]["plane11"] == {k: "measured" for k in range(1, 17)}
@@ -127,32 +129,30 @@ def test_fake_session_end_to_end(tmp_path):
     assert (sess / "analysis" / "report.md").exists() and (sess / "analysis" / "acceptance.csv").exists()
 
 
-def test_dither_average_removes_coherent_pickup():
-    """A pickup locked to the drive (here as large as the sound) biases one record
-    by tens of %; three records at -1/3, 0, +1/3 wavelength, correlation-averaged,
-    give the sound's own intensity and PNP, also when the sound changes with depth."""
-    from openlifu_verification.soniq_shot import ShotTiming, bandpass, dither_average
-    f, dt, D, c = 400.0, 0.01, 100.0, 1.484  # kHz, us, us, mm/us
-    w = 2 * np.pi * f / 1000
-    t = np.arange(-20, 140, dt)
-    dz = [-c / 0.4 / 3, 0.0, c / 0.4 / 3]
+def test_switching_noise_settle_and_averaging():
+    """Switching spikes random from pulse to pulse: averaging lowers them as 1/sqrt(n),
+    and the settle time after the last edge is finite and a few microseconds."""
+    from openlifu_verification.soniq_shot import averaging_gain, bandpass, switching_settle_us
+    f, dt, tau = 400.0, 0.0625, 0.3
+    t = np.arange(-20, 60, dt)
+    T = 1000 / f
+    edges = (np.arange(0, 10, T)[:, None] + np.array([0, T / 3, T / 2, 5 * T / 6])).ravel()
+    edges = np.concatenate([edges, [10.0]])
+    th = np.arange(0, 8 * tau, dt)
+    kern = np.exp(-th / tau) * np.sin(2 * np.pi * 1.5 * th)
+    rng = np.random.default_rng(3)
 
-    def record(d, pickup, gradient):
-        a0 = 7.4 + d / c
-        env = np.clip((t - a0) / 3, 0, 1) * np.clip((a0 + 2 + D - t) / 2, 0, 1)
-        sound = (1 + gradient * d) * env * np.sin(w * (t - a0))
-        pick = pickup * ((t >= 0) & (t <= D + 2)) * np.sin(w * t + 0.7)
-        return bandpass(sound + pick, dt) + np.random.default_rng(int(1e3 * abs(d)) + 5).normal(0, 0.01, t.size)
+    def record():
+        imp = np.zeros_like(t)
+        np.add.at(imp, np.round((edges - t[0]) / dt).astype(int), rng.normal(0, 1, edges.size))
+        return bandpass(np.convolve(imp, kern)[:t.size] + rng.normal(0, 0.005, t.size), dt)
 
-    true_isppa = 1e12 / 2 / 1.48e6 / 1e4  # 1 MPa amplitude
-    timings = [ShotTiming(D, 7.4 + d / c, 9.4 + d / c, 2.0) for d in dz]
-    for pickup, gradient in ((0.3, 0.0), (1.0, 0.1)):
-        single = record(0.0, pickup, 0.0)
-        body = (t > 20) & (t < 95)
-        assert abs(np.mean(single[body] ** 2) * 1e12 / 1.48e6 / 1e4 / true_isppa - 1) > 0.5
-        out = dither_average(t, [record(d, pickup, gradient) for d in dz], timings, dz_mm=dz, sos_m_s=1484,
-                             frequency_kHz=f, rho_c=1.48e6)
-        assert out["dither_lag_method"] == "correlation"
-        assert out["isppa_dither_w_cm2"] == pytest.approx(true_isppa, rel=0.01)
-        assert out["pnp_dither_mpa"] == pytest.approx(1.0, rel=0.01)
-        assert out["pickup_to_sound"] == pytest.approx(pickup, abs=0.1)
+    recs = [record() for _ in range(16)]
+    quiet = (t > 1) & (t < 9)
+    gain = averaging_gain(recs, quiet)
+    assert [n for n, _ in gain] == [1, 2, 4, 8, 16]
+    assert gain[-1][1] / gain[0][1] == pytest.approx(0.25, abs=0.1)
+    s = switching_settle_us(t, recs[0], last_switch_us=10.0, until_us=40.0, frequency_kHz=f)
+    assert 1.0 < s < 8.0  # the spike rings ~1 us; the band-pass spreads it a few us more
+    # A record whose pickup never dies away before `until` gives nan.
+    assert np.isnan(switching_settle_us(t, recs[0], last_switch_us=0.0, until_us=9.0, frequency_kHz=f))

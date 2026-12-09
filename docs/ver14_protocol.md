@@ -1,7 +1,7 @@
 # VER-14 acoustic output — scripted procedure on the AIMS tank
 
-Draft, 8 Dec 2026 (rev. 2: no absorber, SONIQ averaging, dithered
-correlation averaging near the array), for Peter's review. Replaces the hand-run ONDA/SONIQ
+Draft, 9 Dec 2026 (rev. 3: the pickup is switching noise; clean window
+with measured margins near the array; no dithering), for Peter's review. Replaces the hand-run ONDA/SONIQ
 procedure (P14 in the VER-14 v5 draft) for everything measured with the
 hydrophone. The balance, mains, stability, pulse-timing, display and drive-log
 parts stay manual and are listed in [Manual parts](#manual-parts-unchanged).
@@ -46,34 +46,50 @@ Templates: `docs/ver14_spec2_nominal.json`, `docs/ver14_uncertainty_budget.json`
    fallback.
 6. **Every point cleaned the verification-tank way.** Baseline from the
    pre-emission samples, clean window after transmission stops, band-pass
-   0.2–2.0 MHz, PNP/PPP as medians of per-cycle peaks, intensity as mean p²
-   over whole cycles / ρc. For the effective pulse length (ring-up
-   shortfall), the pickup is fitted as a sinusoid at the drive frequency and
-   its 2nd and 3rd harmonics over the stretch where it is alone and steady
-   (every element transmitting, no sound yet) and removed while the elements
-   transmit, instead of subtracting its power.
-7. **Close to the array: dithered correlation averaging, no absorber.**
-   Near the array (the 11 mm plane, the shallow end of the axial planes) the
-   sound is still arriving while the elements transmit, so the pickup-free
-   window holds under 3 cycles, and the steady part of the sound overlaps the
-   transmit pickup. The pickup is an electrical copy of the drive: same
-   frequency, locked to it, so it cannot be treated as noise and its power
-   subtracted (the first draft did that; it is wrong for a coherent signal:
-   a pickup 30 % of the sound's amplitude reads anywhere from −50 % to +70 %
-   in intensity depending on phase). Instead the point is taken three
-   times, at z − λ/3, z and z + λ/3 (λ ≈ 3.7 mm, so ±1.24 mm). The sound
-   moves with the hydrophone (by about ±0.83 µs); the pickup does not move.
-   The records are lined up on the sound by cross-correlating the falling
-   edge of the sound after the last element stops (pickup-free), then
-   averaged: the sound adds in step, and the pickup, now 120° apart in the
-   three records, cancels. What the average does not explain is taken as
-   the pickup, removed from each record, and the average retaken (three
-   times), which also removes the pickup's harmonics. On simulated records
-   this recovers the intensity within 0.1 % with a pickup as large as the
-   sound, and with the sound changing 10 % per mm over the offsets. Which
-   points need it is decided from the arrival geometry (clean window under
-   3 cycles). The `rfcheck` step tests it on the bench against the clean
-   window wherever both exist (15–35 mm), before any map uses it.
+   0.05–2.0 MHz, PNP/PPP as medians of per-cycle peaks, intensity as mean p²
+   over whole cycles / ρc. The low edge was 0.2 MHz; that is close enough to
+   400 kHz that the filter ripples the burst by ±4 % within 2–5 µs of its
+   start and end, which is where a short clean window sits. At 0.05 MHz the
+   ripple is under 0.5 %.
+7. **The transmit pickup is switching noise; near the array the clean
+   window is short, not missing.** The pickup is a spike at every level
+   change of every transmitter (up, ground, down, ground: four per cycle at
+   66 % duty), shifted by each element's delay, so for a focused pulse it
+   looks like noise. It is not repeated from pulse to pulse. So:
+   - It stops shortly after the last element stops switching. The clean
+     window runs from then until the first element's sound starts to fall:
+     about the one-way time of flight less the longest element delay. With
+     no margins that is 3.1 cycles at 11 mm, 3.6 at 13 mm and 9.5 at the
+     focus (foci 1 and 2). The first draft's fixed 3 µs + 3 µs margins
+     (2.4 cycles) are what made it look missing near the array.
+   - The start margin is measured, not guessed: `rfcheck` fires a short
+     pulse with the hydrophone at 65 mm, where there is about 30 µs between
+     the last switching edge and the sound, and times how long the
+     band-passed pickup takes to fall back to the quiet level before
+     emission. The longest of 16 records plus 0.25 µs, rounded up to
+     0.25 µs, becomes the start margin for the session. The end margin is
+     half a cycle (1.25 µs).
+   - Intensity needs one whole cycle of clean window, not three. `rfcheck`
+     shows a single cycle at either end of the window reads the same as the
+     whole window wherever it holds 3 or more, on axis from 18 to 35 mm.
+     Points with 1–3 cycles are marked `clean_short`.
+   - How much the start margin matters: on the 11 mm plane (±40 mm, worst
+     focus at each point), a 1 µs margin leaves every point at least 1.26
+     cycles; 2 µs leaves 60 of 289 points under one cycle, 3 µs 74.
+   - Because the noise is not repeated, its power can be subtracted while
+     elements still switch (the emission-window reading, and the
+     effective-pulse-length correction), and averaging lowers it.
+     `rfcheck` measures both: the noise while switching with no sound yet,
+     in the mean of 1, 2, 4 … 16 records (it should fall as 1/√n), and the
+     emission-window reading against the clean window at each depth.
+   - Where a point still holds under one clean cycle, the emission-window
+     reading (averaged, noise power subtracted) stands in for I_PA, marked
+     `emission`, but only if `rfcheck` found the noise not repeated and the
+     emission window within 3 % of the clean window at 3 depths or more.
+     Otherwise the point gets no I_PA. PNP is only taken from the clean
+     window.
+   - Rev. 2's dithering (records at z ± λ/3, correlation-averaged) assumed
+     a pickup locked to the drive. It is removed.
 8. **Repeats through SONIQ's own averaging.** SONIQ's API has no segmented
    (rapid-block) capture like the mini tank's PicoScope driver; its only
    built-in repeat mode is waveform averaging, which collects N scope
@@ -138,16 +154,15 @@ prints `OK` or `CHECK:`/`ERROR` lines; do not go on past an ERROR.
 | align | Finds the focus-1 (centre) peak by z, x, y line searches, coarse then fine; relabels SONIQ x/y = 0, 0 there. Tilt: the focus-1 lateral peak at 5 mm before and 10 mm past the peak. | Tilt ≤ 1.5° in x and y (about 0.4 mm over 15 mm). | 4 min |
 | acq | At the focus-1 peak: 16 single records (time per record, trigger jitter), then 4 records each with SONIQ averaging 4 and 16 (one fire = 4 or 16 pulses 50 ms apart), then 2 single records to read the resolution again; then 4 single trains against 2 trains averaged 4 (100 ms apart). | Averaged I_PA and PNP within 2 % of single records (train: I_PA within 3 % per focus); no more fires per averaged record than per single record; scope still ≥ 12 bits. Jitter reported (SONIQ correlation only if over 5 ns). | 3 min |
 | pulse | At the focus-1 peak: 50, 100, 200 and 500 µs pulses, 4 averaged records each. Body intensity, shortfall; working frequency by zero crossings over the 500 µs body. | Body ISPPA within 3 % of the 500 µs value at every length; shortfall within 2 µs across lengths; frequency 360–440 kHz. | 2 min |
-| rfcheck | Foci 1 and 2 at their own x/y, z = 11, 13, 15, 18, 22, 28, 35 mm: each point dithered (z − λ/3, z, z + λ/3) and correlation-averaged. Compared with the clean window of the centre record wherever that holds 3 cycles. Reports the pickup's size against the sound at each depth, and the error the uncorrected emission-window reading would have had. | Dithered I_PA and PNP within 3 % of the clean window at every point that has both (at least 3 depths). | 3 min |
+| rfcheck | (1) Focus 1 at 65 mm, a 10 µs pulse, 16 single records: time from the last switching edge until the pickup falls to the quiet level; sets the clean-window start margin for the session. (2) Same point, 100 µs pulse, 16 single records: pickup rms while switching with no sound yet, in the mean of 1, 2, 4, 8, 16 records. (3) Foci 1 and 2 at their own x/y, z = 10, 11, 13, 15, 18, 22, 28, 35 mm, averaged records: clean-window I_PA and PNP, the same from the first and the last single cycle of the window, and the emission-window reading. | Settle time measured in every record; where the window holds 3+ cycles, one cycle (first and last) within 2 % of the whole window in I_PA and PNP, at 3 depths or more. Reported: clean cycles at each depth, noise vs averages (not repeated if the mean of 16 is under 1.5/√16 of one), emission window vs clean. | 4 min |
 | train | At 4 points (centre peak, focus 2 and its opposite ring focus at the peak depth, centre 15 mm deeper): 4 averaged train records and 4 averaged single-focus records of each focus. | Per focus within 6 dB of the strongest at that point: I_PA within 3 %, PNP within 3 %; the strongest focus at each point the same in both; each pulse's pickup in its slot. | 10 min |
 | peaks | For each of the 16 foci: line searches from the preset's own focus position (z ±15 mm step 1, x/y ±3 mm step 0.25, then fine; single records), then 4 averaged records at the peak. | Reported: position against the preset, PNP (median, SD), PPP, ISPPA, MI in water and derated. | 40 min |
-| maps | Train mode, 4 averages per point. Axial xz and yz planes (±12 mm step 1, z 11–66 mm step 2.5); the z_peak plane (±15 mm step 1, out to ±75 mm step 5); the 11 mm plane (±20 mm step 1, out to ±40 mm step 5); the post-target plane at z = 58 mm (as z_peak). Points with under 3 clean cycles are dithered (3 records). | All points taken; flags reviewed. | about 4 h (`--estimate-only` gives it from the `acq` timing) |
+| maps | Train mode, 4 averages per point. Axial xz and yz planes (±12 mm step 1, z 10–65 mm step 2.5); the z_peak plane (±15 mm step 1, out to ±75 mm step 5); the 11 mm plane (±20 mm step 1, out to ±40 mm step 5); the post-target plane at z = 58 mm (as z_peak). Points with a 1–3 cycle clean window are marked `clean_short` and need a passed `rfcheck`. | All points taken; flags reviewed. | about 4 h (`--estimate-only` gives it from the `acq` timing) |
 | analyze | Offline. Everything in section 5. | Acceptance table. | 1 min |
 
 Total immersion about 5 h at 4 averages (the v5 draft planned about 11 h
 for single traces). `--averages 1` brings the maps back to about 2.5 h;
-`--averages 8` takes them to about 6 h. The axial planes now start at 11 mm
-so the −λ/3 offset stays above the 9 mm hydrophone limit.
+`--averages 8` takes them to about 6 h.
 
 Grid sizes are in the script (`DEFAULT_PLAN`) and can be overridden with
 `--plan plan.json`; `maps --estimate-only` prints the record count and time
@@ -307,8 +322,12 @@ Notes:
   values to every later step. "Bits": SONIQ's averaging setting knocked the
   scope back to 8 bits; set 14 bits by hand and use `--averages 1` for the
   session. With `--averages 1` everything still runs, with single records.
-- If `rfcheck` fails, the maps refuse the shallow points; run the other
-  grids (`--grids zpeak post`) and send me the `rfcheck` folder.
+- If `rfcheck` fails, the maps refuse to start while any point has a clean
+  window under 3 cycles; run the other grids (`--grids zpeak post`) and
+  send me the `rfcheck` folder. If only the last-cycle comparison fails,
+  the sound starts to fall earlier than the arrival geometry says: rerun
+  `rfcheck` with `--clean-end-margin-us 2.5` and pass the same to later
+  steps. `--clean-start-margin-us` overrides the measured start margin.
 - To stop a long step, Ctrl+C. `peaks` and `maps` resume at the next
   focus/point when run again; `--redo` retakes.
 - A first short real run is worth doing before the full maps:
@@ -324,11 +343,12 @@ Notes:
   at four points).
 - SONIQ's averaging of N triggers equals the mean of N single records
   (checked by `acq` at the focus, in focus and train mode).
-- Close to the array the pickup does not change over ±1.24 mm of hydrophone
-  depth, and the sound changes smoothly over it (the dithered average
-  removes a pickup that stays put and a straight-line change of the sound;
-  `rfcheck` checks the result against the clean window at 15–35 mm, and the
-  fit residual of every dithered point is kept).
+- The pickup dies away as quickly after the last edge at every hydrophone
+  position as it does at 65 mm (it is electrical; `rfcheck` measures it once
+  per session, at 65 mm, where there is room to see it).
+- A single clean cycle reads the same as many wherever the field is steady
+  (checked by `rfcheck` on axis at 18–35 mm; at 10–13 mm there are under 3
+  cycles to compare with).
 - The array frame is set by the centre focus: x/y = 0 at its peak, z from
   the plane-wave depth fit. A tilt over 1.5° stops the session.
 - Derating path is z − 8 mm (the pad is not tissue); the z value is also
@@ -347,10 +367,17 @@ Notes:
   cycling at each pulse is not something the clinical image does at that
   spacing. The `train` step checks it on the bench; if it fails, focus mode
   works but takes about 29 h for the full maps.
-- **Dithered correlation averaging on the 11 mm plane.** Acceptable for
-  ERA, BNR and I_E once `rfcheck` passes? It can only be compared with the
-  clean window from about 15 mm down; at 11–13 mm the check is the fit
-  residual and the pickup estimate staying smooth across the plane.
+- **Short clean windows on the 11 mm plane.** On axis there are about 3.1
+  cycles before margins; off axis the window is shorter, and how many
+  points keep a whole cycle depends on the measured start margin (all of
+  them at 1 µs, about a fifth under one cycle at 2–3 µs). Those points use
+  the emission-window reading if `rfcheck` clears it. Acceptable for ERA,
+  BNR and I_E? `maps --estimate-only` gives the count before anything moves,
+  and the analysis reports how many points used each method.
+- **Is the switching noise really not repeated?** If `rfcheck` finds it
+  partly repeated (averaging leaves a floor), the emission-window reading
+  and the effective-pulse-length correction are biased by that floor; the
+  clean-window results are not affected.
 - **SONIQ averaging spacing.** 50 ms between pulses and 100 ms between
   trains are guesses at SONIQ's re-arm time; `acq` shows whether they hold,
   and shorter spacing would cut the map time.

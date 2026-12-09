@@ -97,12 +97,14 @@ class GridData:
         n = len(keys)
         self.ipa = np.full((n_foci, n), np.nan)
         self.pnp = np.full((n_foci, n), np.nan)
-        self.dithered = np.zeros((n_foci, n), bool)
+        self.short = np.zeros((n_foci, n), bool)  # 1-3 cycle clean window
+        self.emission = np.zeros((n_foci, n), bool)  # under one clean cycle: emission-window reading
         for r in rows:
             k, i = int(r["focus"]) - 1, self.index[_key(r["x_mm"], r["y_mm"], r["z_mm"])]
             self.ipa[k, i] = r["ipa_w_cm2"]
             self.pnp[k, i] = r["pnp_mpa"]
-            self.dithered[k, i] = r.get("ipa_method") == "dither"
+            self.short[k, i] = r.get("ipa_method") == "clean_short"
+            self.emission[k, i] = r.get("ipa_method") == "emission"
         self.source = {k + 1: ("measured" if np.isfinite(self.ipa[k]).any() else "missing") for k in range(n_foci)}
         if partners:
             for k, j in partners.items():
@@ -273,8 +275,8 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
                             "voltage_nominal": preset.voltage, "voltage_range": preset.voltage_range},
                  "drive_voltage_v": v_drive, "energy_fraction": ef, "notes": []}
     for k in ("frequency", "pulse_check", "pulse_check_ok", "tilt", "tilt_ok", "depth_fit", "depth_ok",
-              "train_check_ok", "acq_ok", "jitter_ns_rms", "rfcheck_ok", "scope_bits", "water_temp_c",
-              "water_do_mg_l", "array_serial"):
+              "train_check_ok", "acq_ok", "jitter_ns_rms", "rfcheck_ok", "clean_start_margin_us", "noise_random",
+              "emission_ok", "scope_bits", "water_temp_c", "water_do_mg_l", "array_serial"):
         if k in st:
             res[k] = st[k]
     if "frequency" in st:
@@ -312,8 +314,10 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
         if not d.empty and not d.complete:
             res["notes"].append(f"{g}: foci missing ({[k for k, s in d.source.items() if s == 'missing']}); "
                                 "I_TA there is not computed")
-        if not d.empty and d.dithered.any():
-            res.setdefault("dithered_points", {})[g] = int(d.dithered.any(axis=0).sum())
+        if not d.empty and d.short.any():
+            res.setdefault("short_window_points", {})[g] = int(d.short.any(axis=0).sum())
+        if not d.empty and d.emission.any():
+            res.setdefault("emission_window_points", {})[g] = int(d.emission.any(axis=0).sum())
     ispta_candidates = []
     ax = [grids[g] for g in ("axial_xz", "axial_yz") if g in grids and not grids[g].empty and grids[g].complete]
     if ax:
@@ -478,15 +482,19 @@ def figures(session: Path, res: dict, preset, out_dir: Path) -> None:
         if d.empty or not d.complete:
             continue
         ita = d.ita(duty, ef)
+        ok = np.isfinite(ita)  # points with no I_PA for some focus are left out of the plot
+        if ok.sum() < 3:
+            continue
+        ita, pts = ita[ok], d.pts[ok]
         fig, axx = plt.subplots(figsize=(6, 5), constrained_layout=True)
         if g.startswith("axial"):
-            lat = d.pts[:, 0] if g == "axial_xz" else d.pts[:, 1]
-            sc = axx.tricontourf(lat, d.pts[:, 2], ita, levels=30)
+            lat = pts[:, 0] if g == "axial_xz" else pts[:, 1]
+            sc = axx.tricontourf(lat, pts[:, 2], ita, levels=30)
             axx.set_xlabel(("x" if g == "axial_xz" else "y") + " (mm)")
             axx.set_ylabel("z (mm)")
             axx.invert_yaxis()
         else:
-            sc = axx.tricontourf(d.pts[:, 0], d.pts[:, 1], ita, levels=30)
+            sc = axx.tricontourf(pts[:, 0], pts[:, 1], ita, levels=30)
             axx.set_xlabel("x (mm)")
             axx.set_ylabel("y (mm)")
             axx.set_aspect("equal")

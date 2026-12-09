@@ -11,13 +11,20 @@ turns its raw volts into pressure and reports:
   transmission has stopped on every element and before the arrival ends,
   so free of transmit pickup;
 * pulse-average intensity of the pulse body as the mean of p^2 over whole
-  cycles in the clean window, divided by rho c, after a zero-phase band-pass
-  filter (0.2-2.0 MHz) that removes switching noise outside the band;
+  cycles in the clean window (at least one), divided by rho c, after a
+  zero-phase band-pass filter (0.05-2.0 MHz);
 * the effective pulse length: the filtered p^2 integrated over the whole
   arrival, less the in-band noise power measured between the start of
   emission and the first arrival (pickup, no sound), divided by the body
   intensity. Pulse length minus effective length is the ring-up/ring-down
   shortfall, constant for any pulse long enough to reach steady state;
+
+The transmit pickup is switching noise: a spike at every level change of
+every transmitter (four per cycle), shifted by each element's delay. It is
+not repeated from pulse to pulse, so it is uncorrelated with the sound and
+its power can be subtracted; averaging records lowers it. It stops shortly
+after the last element stops switching, which sets the clean window's start
+margin (measured by the VER-14 `rfcheck` step, :func:`switching_settle_us`).
 * SONIQ's own whole-record values and the same values recomputed here from
   the transferred record, so a mismatch in the data path shows up;
 * flags: clipping, a large baseline, a clean window under 3 cycles.
@@ -30,7 +37,6 @@ from typing import Optional
 import numpy as np
 
 from .pnp import clean_pnp_window_us, windowed_pnp
-from .pulse_align import estimate_lag_samples, shift_trace
 from .soniq_client import PARAM_PNP, PARAM_PPP, Waveform
 
 RHO_C_WATER = 1.48e6  # Pa s / m (rayl), water near 22 C
@@ -38,8 +44,10 @@ PRE_EMISSION_GUARD_US = 0.5
 MIN_BASELINE_SAMPLES = 16
 TAIL_GUARD_US = 30.0
 BASELINE_WARN_KPA = 20.0  # Rev D template, section G
-MIN_WINDOW_CYCLES = 3.0
-BAND_MHZ = (0.2, 2.0)  # 400 kHz fundamental to the 5th harmonic
+MIN_WINDOW_CYCLES = 1.0  # intensity needs one whole cycle; under 3, PNP is the median of few peaks
+CLEAN_START_MARGIN_US = 2.0  # after the last switching edge, until the pickup has died away
+CLEAN_END_MARGIN_US = 1.25  # half a cycle before the first element's sound starts to fall
+BAND_MHZ = (0.05, 2.0)  # up to the 5th harmonic; a low edge at 0.2 MHz ripples the burst by +-4 % near its ends
 ARRIVAL_PAD_US = 5.0  # before the first arrival and after the last ring-down
 RINGDOWN_US = 20.0
 CLIP_FRACTION = 0.98
@@ -141,23 +149,6 @@ def pickup_onset_us(t_us: np.ndarray, volts: np.ndarray, duration_us: float) -> 
     return float(t_us[above[0]]) if above.size else float("nan")
 
 
-def pickup_model(t_us: np.ndarray, p: np.ndarray, window_us: tuple, frequency_kHz: float,
-                 harmonics: int = 3):
-    """Least-squares sum of the drive frequency and its harmonics fitted to ``p`` inside
-    ``window_us``, evaluated over the whole record; None if the window is under a cycle."""
-    lo, hi = window_us
-    if (hi - lo) * frequency_kHz / 1000.0 < 1.0:
-        return None
-    w = (t_us >= lo) & (t_us <= hi)
-    cols = []
-    for h in range(1, harmonics + 1):
-        ph = 2 * np.pi * h * frequency_kHz / 1000.0 * t_us
-        cols += [np.cos(ph), np.sin(ph)]
-    A = np.column_stack(cols)
-    coef, *_ = np.linalg.lstsq(A[w], p[w], rcond=None)
-    return A @ coef
-
-
 def emission_time_us(wf: Waveform, transmit_delay_us: float) -> np.ndarray:
     """Sample times relative to the start of emission."""
     return wf.time_from_trigger_us() - float(transmit_delay_us)
@@ -165,7 +156,8 @@ def emission_time_us(wf: Waveform, transmit_delay_us: float) -> np.ndarray:
 
 def analyze_shot(wf: Waveform, timing: ShotTiming, *, transmit_delay_us: float,
                  frequency_kHz: float, v_per_mpa: float, rho_c: float = RHO_C_WATER,
-                 start_margin_us: float = 3.0, end_margin_us: float = 3.0) -> tuple[ShotResult, dict]:
+                 start_margin_us: float = CLEAN_START_MARGIN_US,
+                 end_margin_us: float = CLEAN_END_MARGIN_US) -> tuple[ShotResult, dict]:
     """Clean one record. Returns the result and the arrays used, for plotting."""
     r = ShotResult()
     v = np.asarray(wf.volts, dtype=float)
@@ -218,7 +210,9 @@ def analyze_shot(wf: Waveform, timing: ShotTiming, *, transmit_delay_us: float,
     r.window_us = (lo, hi)
     r.window_cycles = (hi - lo) * frequency_kHz / 1000.0
     if r.window_cycles < MIN_WINDOW_CYCLES:
-        r.flags.append(f"clean window holds {r.window_cycles:.1f} cycles (< {MIN_WINDOW_CYCLES:g})")
+        r.flags.append(f"clean window holds {r.window_cycles:.1f} cycles (< {MIN_WINDOW_CYCLES:g}): no reading")
+    elif r.window_cycles < 3:
+        r.flags.append(f"short clean window: {r.window_cycles:.1f} cycles (< 3)")
     if lo < t[0] or hi > t[-1]:
         r.flags.append(f"clean window {lo:.1f}..{hi:.1f} us is outside the record "
                        f"{t[0]:.1f}..{t[-1]:.1f} us: adjust delay/timebase")
@@ -230,6 +224,12 @@ def analyze_shot(wf: Waveform, timing: ShotTiming, *, transmit_delay_us: float,
         r.flags.append(str(e))
         return r, arrays
     r.pnp_mpa, r.ppp_mpa, r.n_neg_peaks = neg["median"], pos["median"], neg["n_peaks"]
+    if not (neg["n_peaks"] and pos["n_peaks"]):
+        # A short window (1-2 cycles) may hold its trough or crest at an end, where the
+        # peak finder does not look; a whole cycle always holds one, so take the extreme.
+        r.pnp_mpa = r.pnp_mpa if neg["n_peaks"] else neg["pnp"]
+        r.ppp_mpa = r.ppp_mpa if pos["n_peaks"] else pos["pnp"]
+        r.flags.append("short window: PNP/PPP from the window's extreme (a peak sits at its end)")
     r.isppa_from_pnp_w_cm2 = (r.pnp_mpa * 1e6) ** 2 / (2 * rho_c) / 1e4
 
     # Body intensity: mean of p^2 over a whole number of cycles in the clean window.
@@ -248,16 +248,10 @@ def analyze_shot(wf: Waveform, timing: ShotTiming, *, transmit_delay_us: float,
             ms_noise = float(np.mean(pf[noise] ** 2))
             r.noise_inband_kpa_rms = float(np.sqrt(ms_noise) * 1e3)
             arr = (t >= a0) & (t <= a1)
-            # The pickup is locked to the drive, so it adds to or cancels the sound rather
-            # than adding power: fit it where it is alone and steady (every element
-            # transmitting, no sound yet) and take it out while elements transmit.
+            # The switching noise is not repeated pulse to pulse, so it adds power to the
+            # sound: subtract its power for the part of the arrival while elements switch.
             emitting = (t >= timing.emission_start_us) & (t <= timing.duration_us + timing.max_delay_us)
-            pick = pickup_model(t, pf, (timing.max_delay_us + 0.5, timing.first_arrival_us - 1.0), frequency_kHz)
-            if pick is not None:
-                energy = float(np.sum((pf - pick * emitting)[arr] ** 2) * wf.dt_us)  # MPa^2 us
-            else:
-                energy = float((np.sum(pf[arr] ** 2) - ms_noise * (arr & emitting).sum()) * wf.dt_us)
-                r.flags.append("effective pulse length: pickup power subtracted (no steady pickup-only stretch)")
+            energy = float((np.sum(pf[arr] ** 2) - ms_noise * (arr & emitting).sum()) * wf.dt_us)  # MPa^2 us
             r.effective_pulse_us = energy / ms_body
             r.ringup_shortfall_us = timing.duration_us - r.effective_pulse_us
         else:
@@ -269,24 +263,20 @@ def analyze_shot(wf: Waveform, timing: ShotTiming, *, transmit_delay_us: float,
 
 
 RINGUP_US = 5.0  # after the last wavefront arrives, before the body is steady
-PICKUP_ITERATIONS = 3  # dither_average: average, estimate the pickup, remove it, repeat
 
 
 def emission_window_intensity(arrays: dict, timing: ShotTiming, *, frequency_kHz: float,
                               rho_c: float = RHO_C_WATER) -> dict:
-    """Pulse-average intensity of the steady body, for points with no clean window.
+    """Pulse-average intensity of the steady body while elements still switch.
 
-    Close to the array (the 11 mm plane) transmission is still going on for
-    most of the arrival, so the pickup-free clean window holds under 3 cycles.
-    Here the body is taken over the whole steady part of the arrival, from
+    The body is taken over the whole steady part of the arrival, from
     RINGUP_US after the last wavefront arrives to 3 us before the first one
-    stops, on the band-passed pressure. Pickup is in the same band, so its
-    power, measured between the start of emission and the first arrival
-    (pickup, no sound yet), is subtracted for the part of the window during
-    which an element is still transmitting. This assumes the pickup and the
-    sound are uncorrelated, which they are not (the pickup is locked to the
-    drive), so VER-14 keeps it as a comparison only and uses
-    :func:`dither_average` where the clean window is too short.
+    stops, on the band-passed pressure. The switching noise is in the same
+    band; its power, measured between the start of emission and the first
+    arrival (switching, no sound yet), is subtracted for the part of the
+    window during which an element is still switching. That holds if the
+    noise is not repeated pulse to pulse. VER-14 reports this next to the
+    clean-window reading as a comparison (`rfcheck`); it is not the result.
     """
     t, pf = arrays["t_us"], arrays["p_filt_mpa"]
     period = 1000.0 / frequency_kHz
@@ -342,101 +332,45 @@ def plot_shot(arrays: dict, result: ShotResult, path, title: str = "") -> None:
     plt.close(fig)
 
 
-def needs_dither(timing: ShotTiming, frequency_kHz: float) -> bool:
-    """True where the pickup-free clean window would hold under 3 cycles."""
-    try:
-        lo, hi = clean_pnp_window_us(duration_us=timing.duration_us, arrival_us=timing.first_arrival_us,
-                                     last_arrival_us=timing.last_arrival_us, max_delay_us=timing.max_delay_us)
-    except ValueError:
-        return True
-    return (hi - lo) * frequency_kHz / 1000.0 < MIN_WINDOW_CYCLES
+def switching_settle_us(t_us: np.ndarray, p_filt: np.ndarray, *, last_switch_us: float, until_us: float,
+                        frequency_kHz: float, quiet_before_us: float = -1.0, factor: float = 1.5) -> float:
+    """How long after the last switching edge the pickup takes to die away.
 
-
-def dither_average(t_us: np.ndarray, traces: list, timings: list, *, dz_mm: list, sos_m_s: float,
-                   frequency_kHz: float, rho_c: float = RHO_C_WATER) -> dict:
-    """Correlation-averaged body of records taken at small z offsets, free of transmit pickup.
-
-    The pickup is electrical: it sits at the same time in every record
-    whatever the hydrophone depth. The sound moves by about dz / c. Each
-    record is shifted so its sound lines up with the centre record's, by
-    the lag that best correlates the falling edges of the sound (after every
-    element has stopped, so pickup-free); then the records are averaged. The
-    sound adds in step; the pickup, now shifted by those lags, does not. With
-    offsets of -1/3, 0, +1/3 wavelength its fundamental lands 120 degrees
-    apart and largely cancels, and a straight-line change of the sound with
-    depth cancels too. What the average does not explain, taken back in each
-    record's own time, is the pickup; it is removed and the average taken
-    again (PICKUP_ITERATIONS times), which also removes its harmonics.
-
-    ``traces`` are band-passed pressure (MPa) on the common emission-frame
-    axis ``t_us``; ``timings`` and ``dz_mm`` go with them; the record with
-    dz = 0 is the centre. Also fits each record's steady-body phasor at the
-    working frequency as sound * exp(-i w lag) + pickup: ``pickup_to_sound``
-    is how big the pickup was, and ``dither_fit_residual`` how well that
-    model fits (lag error, and the sound changing over the offsets).
+    For a record with no sound between ``last_switch_us`` and ``until_us``
+    (a short pulse, hydrophone far from the array; keep ``until_us`` a few
+    microseconds before the arrival, since the zero-phase filter spreads the
+    sound's onset earlier). The one-cycle rms of the band-passed pressure is
+    followed after the last edge until it stays under ``factor`` times the
+    largest one-cycle rms of the quiet stretch before emission (before
+    ``quiet_before_us``). Measured on the band-passed record, so it includes
+    the filter's own spreading of the last spikes, as the clean window does.
+    Returns that time less ``last_switch_us``; nan if the record lacks a quiet
+    stretch or the pickup has not died away by ``until_us``.
     """
-    t = np.asarray(t_us, float)
+    t, p = np.asarray(t_us, float), np.asarray(p_filt, float)
     dt = float(t[1] - t[0])
-    c = timings[int(np.argmin(np.abs(dz_mm)))]
-    centre = int(np.argmin(np.abs(dz_mm)))
-    period = 1000.0 / frequency_kHz
-    w = 2 * np.pi * frequency_kHz / 1000.0  # rad / us
-    geo_us = np.array([d / (sos_m_s * 1e-3) for d in dz_mm])
-    out = {"isppa_dither_w_cm2": float("nan"), "pnp_dither_mpa": float("nan"), "ppp_dither_mpa": float("nan"),
-           "dither_lag_method": "", "dither_lags_us": [], "dither_geometric_us": geo_us.round(4).tolist(),
-           "pickup_f0_mpa": float("nan"), "sound_f0_mpa": float("nan"), "pickup_to_sound": float("nan"),
-           "dither_fit_residual": float("nan"), "dither_flag": ""}
+    n = max(2, int(round(1000.0 / frequency_kHz / dt)))  # one cycle
+    rms = np.sqrt(np.convolve(p ** 2, np.ones(n) / n, mode="same"))
+    quiet = t < quiet_before_us - n * dt
+    w = (t >= last_switch_us) & (t <= until_us)
+    if quiet.sum() < 4 * n or w.sum() < 2 * n:
+        return float("nan")
+    limit = factor * float(np.max(rms[quiet]))
+    loud = np.flatnonzero(w & (rms > limit))
+    if not loud.size:
+        return 0.0
+    t_settle = float(t[loud[-1]]) + 0.5 * n * dt
+    return t_settle - last_switch_us if t_settle < until_us - n * dt else float("nan")
 
-    # Lags from the clean tails (pickup has stopped; the sound is still arriving).
-    # The window covers every record's falling edge, and is tapered so where it is
-    # cut (in steady sound) does not pull the lag.
-    t_lo = max(max(tm.duration_us + tm.max_delay_us for tm in timings) + 1.0,
-               min(tm.first_arrival_us + tm.duration_us for tm in timings) - period)
-    t_hi = max(tm.last_arrival_us + tm.duration_us for tm in timings) + period
-    tail = (t >= t_lo) & (t <= t_hi)
-    max_shift = int(np.ceil((np.max(np.abs(geo_us)) + period / 2) / dt))
-    if (t_hi - t_lo) >= 1.5 * period and tail.sum() > 8:
-        taper = np.hanning(int(tail.sum()))
-        lags = np.array([estimate_lag_samples(p[tail] * taper, traces[centre][tail] * taper,
-                                              max_shift=max_shift) * dt for p in traces])
-        out["dither_lag_method"] = "correlation"
-        off = np.abs(lags - geo_us) > 0.25 * period
-        if off.any():
-            out["dither_flag"] = "correlated lag differs from the depth step by over a quarter period"
-    else:
-        lags = geo_us
-        out["dither_lag_method"] = "geometric"
-    out["dither_lags_us"] = lags.round(4).tolist()
 
-    # Steady body, in the centre record's frame, clear of every record's ramps.
-    pad = float(np.max(np.abs(lags)))
-    lo = c.last_arrival_us + RINGUP_US + pad
-    hi = c.first_arrival_us + c.duration_us - 3.0 - pad
-    n_cyc = int(np.floor((hi - lo) / period))
-    if n_cyc < 3 or lo < t[0] or lo + n_cyc * period > t[-1]:
-        out["dither_flag"] = f"steady body under 3 cycles or outside the record ({max(hi - lo, 0) / period:.1f})"
-        return out
-    body = (t >= lo) & (t < lo + n_cyc * period)
+def averaging_gain(traces: list, mask: np.ndarray) -> list[tuple[int, float]]:
+    """rms inside ``mask`` of the mean of the first n records, for n = 1, 2, 4, ...
 
-    # Average with the sound lined up; then take what the average does not explain
-    # (in each record's own time) as the pickup, remove it, and average again.
-    pick = np.zeros_like(t)
-    for _ in range(PICKUP_ITERATIONS):
-        aligned = np.mean([shift_trace(p - pick, lag / dt) for p, lag in zip(traces, lags)], axis=0)
-        pick = np.mean([p - shift_trace(aligned, -lag / dt) for p, lag in zip(traces, lags)], axis=0)
-    ms = float(np.mean(aligned[body] ** 2))
-    out["isppa_dither_w_cm2"] = ms * 1e12 / rho_c / 1e4
-    neg = windowed_pnp(t, aligned, (lo, lo + n_cyc * period), frequency_kHz=frequency_kHz)
-    pos = windowed_pnp(t, -aligned, (lo, lo + n_cyc * period), frequency_kHz=frequency_kHz)
-    out["pnp_dither_mpa"], out["ppp_dither_mpa"] = float(neg["median"]), float(pos["median"])
-
-    # Phasor check: R_j = S exp(-i w lag_j) + P over the same raw-time body.
-    e = np.exp(-1j * w * t[body])
-    R = np.array([2.0 * np.mean(p[body] * e) for p in traces])
-    M = np.column_stack([np.exp(-1j * w * lags), np.ones(len(traces))])
-    (S, P), *_ = np.linalg.lstsq(M, R, rcond=None)
-    out["sound_f0_mpa"], out["pickup_f0_mpa"] = float(abs(S)), float(abs(P))
-    out["pickup_to_sound"] = float(abs(P) / abs(S)) if abs(S) else float("nan")
-    if len(traces) > 2 and abs(S):
-        out["dither_fit_residual"] = float(np.linalg.norm(R - M @ np.array([S, P])) / np.sqrt(len(traces)) / abs(S))
+    Noise that is not repeated pulse to pulse falls as 1/sqrt(n); a part
+    that repeats stays. Returns (n, rms) pairs up to the number of records.
+    """
+    out, n = [], 1
+    while n <= len(traces):
+        out.append((n, float(np.sqrt(np.mean(np.mean(traces[:n], axis=0)[mask] ** 2)))))
+        n *= 2
     return out
