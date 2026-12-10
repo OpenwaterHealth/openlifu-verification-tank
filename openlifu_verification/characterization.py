@@ -151,8 +151,8 @@ ROW = {
     "elevation_image":       "D.9",
     "elevation_peak_offset_mm": "D.10",
     "axial_image":           "D.11",
-    # Offset of the 1-D axial scan's peak from the hydrophone depth,
-    # graded within ``criteria.peak_offset.axial_1d_window_mm``.
+    # Shape of the 1-D axial scan (``criteria.axial_profile``); the
+    # value is the centre of its top plateau, offset from the hydrophone.
     "axial_peak_offset_mm":  "D.12",
     "waveform_image":        "D.13",
     # Focused-pulse block: the focused-pulse PNP (D.14), the raw
@@ -1993,8 +1993,8 @@ class Characterization:
 
         Three checks (thresholds in ``criteria.axial_profile``; see
         :class:`~openlifu_verification.acceptance.AxialProfile`): the
-        centre of the top plateau lies in
-        ``peak_offset.axial_1d_window_mm``; the profile near -12 mm is
+        profile at 0 is at least ``min_rel_at_zero`` of its maximum;
+        the profile near -12 mm is
         below its level at 0 (not the shallow-focus state); and no
         step between adjacent points (the field changed state during
         the scan). The row's value is the plateau centre."""
@@ -2007,21 +2007,23 @@ class Characterization:
             logger.warning("Could not extract the axial profile: %s", e)
             return None
         ap = self.criteria.axial_profile
-        lo, hi = (float(v) for v in self.criteria.peak_offset.axial_1d_window_mm)
         m = analyze_axial_profile(zs, pnp, plateau_frac=ap.plateau_frac,
                                   probe_mm=ap.shallow_probe_mm)
         self.report.axial_profile = m
-        pos_ok = lo <= m["center_mm"] <= hi
+        rel0 = m["rel_at_zero"]
+        pos_ok = rel0 is not None and rel0 >= float(ap.min_rel_at_zero)
         ratio = m["shallow_ratio"]
         shape_ok = ratio is None or ratio < float(ap.shallow_ratio_max)
         step_ok = m["step_frac"] <= float(ap.max_step_frac)
         passed = pos_ok and shape_ok and step_ok
         pct = int(round(100 * ap.plateau_frac))
         probe = f"P({ap.shallow_probe_mm:+g})/P(0)"
-        threshold = (f"{pct}% plateau centre {lo:+g} ≤ Δz ≤ {hi:+g} mm; "
+        threshold = (f"P(0) ≥ {100 * ap.min_rel_at_zero:g}% of max; "
                      f"{probe} < {ap.shallow_ratio_max:g}; "
                      f"no step > {100 * ap.max_step_frac:g}%")
-        parts = [f"plateau centre {m['center_mm']:+.1f} mm "
+        parts = ["P(0) not scanned" if rel0 is None
+                 else f"P(0) = {100 * rel0:.0f}% of max",
+                 f"{pct}% plateau centre {m['center_mm']:+.1f} mm "
                  f"({m['plateau_mm'][0]:+g} to {m['plateau_mm'][1]:+g}; "
                  f"highest point {m['argmax_mm']:+g})"]
         parts.append("" if ratio is None else f"{probe} = {ratio:.2f}")
@@ -2030,7 +2032,8 @@ class Characterization:
                         else f" at {m['step_at_mm']:+.1f} mm"))
         why = []
         if not pos_ok:
-            why.append("focus outside the window")
+            why.append("focus too far from the hydrophone depth"
+                       if rel0 is not None else "scan doesn't reach Δz = 0")
         if not shape_ok:
             why.append("profile falls through 0: shallow-focus tank state")
         if not step_ok:

@@ -371,7 +371,7 @@ module passes only if every graded check passes.
 | Hydrophone depth (D.3) | Plane-wave depth within 50.0 ± 2.0 mm (from a match to the reference pulse shape for the frequency; a match below 0.85 stops the test). If the plane wave is too weak, the focused-pulse depth is used and an in-range result is **WARN** (does not fail) |
 | Peak X/Y position (D.5, D.6) | Peak within ±2.0 mm (155 kHz) or ±1.0 mm (400 kHz) of center on each axis (offset from center ≤ 3 mm) |
 | Lateral / elevation 1-D peak offset (D.8, D.10) | 1-D peak within 1.0 mm (155 kHz) or 0.5 mm (400 kHz) of the 2-D peak |
-| Axial 1-D peak offset (D.12) | Three checks on the axial profile. **Position:** the centre of its top plateau (the points within 90 % of the maximum, after removing single-point dropouts) is between −5 and +10 mm of the hydrophone depth; this is the row's value. **Shape:** the PNP around −12 mm is below the PNP around 0 (a ratio of 1.00 or more means the shallow-focus tank state). **Stability:** no jump between neighbouring points larger than 12 % of the maximum (the field changed during the scan). The note gives each value |
+| Axial 1-D peak offset (D.12) | Three checks on the axial profile. **Position:** the PNP with the focus at the hydrophone (Δz = 0) is at least 85 % of the profile's maximum (both after removing single-point dropouts). The row's value is the centre of the top plateau (the points within 90 % of the maximum), for information. **Shape:** the PNP around −12 mm is below the PNP around 0 (a ratio of 1.00 or more means the shallow-focus tank state). **Stability:** no jump between neighbouring points larger than 12 % of the maximum (the field changed during the scan). The note gives each value |
 | Focused pulse PNP (D.14) | PNP at the peak ≥ 0.41 MPa (155 kHz) or 0.66 MPa (400 kHz) at 50 V (scaled to the drive voltage) |
 | Focused hydrophone depth (D.16) | Focused-pulse depth within 50 mm ± 5 % (fails if the focused arrival can't be found) |
 | Frequency response (E.13) | PNP at the nominal frequency within 40 % (155 kHz) or 15 % (400 kHz) of the sweep's peak |
@@ -398,7 +398,7 @@ or `--reports-root`).
 | `<stem>_scan_config.json` | Scan settings used |
 | `<stem>_console.log` | Full log of the test |
 | `*.csv`, `figures\*.png`, `raw\*.npz` | Scan data, figures and raw captures (including every plane-wave shot) |
-| `rawun_checks.json` | Tank-state checks, HV readbacks and the D.12 axial-profile values |
+| `raw\run_checks.json` | Tank-state checks, HV readbacks and the D.12 axial-profile values |
 | `operator_prefs_snapshot.json` | Tester / serial numbers entered |
 
 `<stem>` is `<TXM S/N>_<YYYYMMDD_HHMMSS>`. The first page of the PDF

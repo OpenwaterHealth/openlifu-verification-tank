@@ -421,22 +421,21 @@ def build_figures(report: TestReport) -> dict:
         fig, ax = plt.subplots(figsize=(6, 4.0))
         detail = ""
         prof = report.axial_profile or {}
-        if crit is not None:
-            lo, hi = (float(v) for v in crit.peak_offset.axial_1d_window_mm)
-            ax.axvspan(lo, hi, color="tab:green", alpha=0.12,
-                       label=f"pass {lo:+g} \u2264 \u0394z \u2264 {hi:+g} mm")
-            if prof:
-                c = float(prof["center_mm"])
-                detail = (f"plateau centre {c:+.1f} mm, "
-                          f"margin {min(c - lo, hi - c):+.1f} mm")
-                if prof.get("shallow_ratio") is not None:
-                    detail += (f"; P({crit.axial_profile.shallow_probe_mm:+g})/P(0)"
-                               f" = {float(prof['shallow_ratio']):.2f}")
-            else:
-                detail = (f"offset {zs[ipk]:+.2f} mm, "
-                          f"margin {min(zs[ipk] - lo, hi - zs[ipk]):+.2f} mm")
+        if crit is not None and prof:
+            rel0 = prof.get("rel_at_zero")
+            lim = float(crit.axial_profile.min_rel_at_zero)
+            detail = ("P(0) not scanned" if rel0 is None else
+                      f"P(0) = {100 * float(rel0):.0f}% of max, "
+                      f"margin {100 * (float(rel0) - lim):+.0f} pts")
+            if prof.get("shallow_ratio") is not None:
+                detail += (f"; P({crit.axial_profile.shallow_probe_mm:+g})/P(0)"
+                           f" = {float(prof['shallow_ratio']):.2f}")
         ax.axvline(0.0, color="0.7", lw=0.7)
         ylabel = _1d_errorbar(ax, zs, pnp_kPa, axi, "tab:green")
+        if crit is not None and prof:
+            ax.axhline(crit.axial_profile.min_rel_at_zero * float(np.max(pnp_kPa)),
+                       color="tab:green", ls="--", lw=1.0,
+                       label=f"pass: P(0) above {100 * crit.axial_profile.min_rel_at_zero:g}% of max")
         ax.plot(zs[ipk], pnp_kPa[ipk], "r*", ms=12,
                 label=f"highest point \u0394z = {zs[ipk]:+.2f} mm")
         if prof:

@@ -126,12 +126,7 @@ class PeakOffset:
     the D-section rows inserted right after the 1-D lateral /
     elevation figures.
 
-    ``axial_1d_window_mm`` is the allowed ``(min, max)`` offset of the
-    1-D axial scan's peak from the hydrophone depth (commanded focus
-    minus hydrophone depth). It is asymmetric because deep foci pull
-    in proximally, so the peak lands at a deeper commanded focus.
-    The "peak" graded against it is the centre of the profile's top
-    plateau (see :class:`AxialProfile`), not the single highest point.
+    The 1-D axial scan (D.12) is graded by :class:`AxialProfile`.
     """
     max_mm: float = 3.0
     max_axis_mm_by_freq_kHz: dict[str, float] = field(default_factory=lambda: {
@@ -142,7 +137,6 @@ class PeakOffset:
         "155": 1.0,
         "400": 0.5,
     })
-    axial_1d_window_mm: list[float] = field(default_factory=lambda: [-5.0, 10.0])
 
     def __post_init__(self):
         self.max_axis_mm_by_freq_kHz = _require_all_freqs(
@@ -150,11 +144,6 @@ class PeakOffset:
         self.max_1d_axis_mm_by_freq_kHz = _require_all_freqs(
             self.max_1d_axis_mm_by_freq_kHz,
             "peak_offset.max_1d_axis_mm_by_freq_kHz")
-        lo, hi = (float(v) for v in self.axial_1d_window_mm)
-        if lo >= hi:
-            raise ValueError(
-                f"peak_offset.axial_1d_window_mm must be [min, max], got {[lo, hi]}")
-        self.axial_1d_window_mm = [lo, hi]
 
     def max_axis_mm_for(self, freq_kHz: float) -> float:
         """D.5 / D.6 per-axis peak-position limit (mm) for ``freq_kHz``."""
@@ -169,12 +158,17 @@ class PeakOffset:
 
 def _peak_offset_from_dict(data: dict) -> "PeakOffset":
     """Load :class:`PeakOffset`, dropping the retired single
-    ``max_axis_mm`` (now ``max_axis_mm_by_freq_kHz``)."""
+    ``max_axis_mm`` (now ``max_axis_mm_by_freq_kHz``) and
+    ``axial_1d_window_mm`` (now ``axial_profile.min_rel_at_zero``)."""
     data = dict(data or {})
     if "max_axis_mm" in data:
         logger.info("peak_offset: ignoring retired max_axis_mm=%r; the "
                     "per-frequency max_axis_mm_by_freq_kHz applies",
                     data.pop("max_axis_mm"))
+    if "axial_1d_window_mm" in data:
+        logger.info("peak_offset: ignoring retired axial_1d_window_mm=%r; "
+                    "D.12 position is graded by axial_profile.min_rel_at_zero",
+                    data.pop("axial_1d_window_mm"))
     return _filtered(PeakOffset, data)
 
 
@@ -185,10 +179,18 @@ class AxialProfile:
     The axial profile is flat-topped, so its single highest point
     wanders with noise. Three checks replace "argmax in a window":
 
-    * **Position**: the centre of the top plateau -- the run of
-      points around the maximum within ``plateau_frac`` of it, after a
+    * **Position**: focusing at the hydrophone (dz = 0) must give at
+      least ``min_rel_at_zero`` of the profile's maximum, both after a
       3-point median filter that removes single-point dropouts and
-      spikes -- must lie within ``peak_offset.axial_1d_window_mm``.
+      spikes. This replaced "plateau centre within -5..+10 mm": the
+      plateau runs off the deep end of the +/-20 mm scan in every
+      normal 155 kHz run and a quarter of 400 kHz runs, so its centre
+      followed the scan range, and a normal deep-focusing 400 kHz unit
+      (WLM44QA0053, centre +9) was 1 mm from failing. Normal units
+      give 0.95-1.00 at both frequencies; at 0.85 the 400 kHz profile
+      can sit 4-7 mm deeper than seen before it fails, 155 kHz about
+      15 mm. The plateau (``plateau_frac``) and its centre are still
+      reported and drawn.
     * **Shallow focus**: the mean PNP within +/-1 mm of
       ``shallow_probe_mm`` over the mean within +/-1 mm of 0 must stay
       below ``shallow_ratio_max``. A normal focus is still rising at
@@ -201,6 +203,7 @@ class AxialProfile:
       (0016 day 2: 19%). Normal scans stay under 7%, except an R&R run
       with single-point glitches at the scan end (10%).
     """
+    min_rel_at_zero: float = 0.85
     plateau_frac: float = 0.90
     shallow_probe_mm: float = -12.0
     shallow_ratio_max: float = 1.00
@@ -398,10 +401,9 @@ class AcceptanceCriteria:
                                  "max_axis_mm_by_freq_kHz": dict(
                                      self.peak_offset.max_axis_mm_by_freq_kHz),
                                  "max_1d_axis_mm_by_freq_kHz": dict(
-                                     self.peak_offset.max_1d_axis_mm_by_freq_kHz),
-                                 "axial_1d_window_mm": list(
-                                     self.peak_offset.axial_1d_window_mm)},
-            "axial_profile":    {"plateau_frac":      self.axial_profile.plateau_frac,
+                                     self.peak_offset.max_1d_axis_mm_by_freq_kHz)},
+            "axial_profile":    {"min_rel_at_zero":   self.axial_profile.min_rel_at_zero,
+                                 "plateau_frac":      self.axial_profile.plateau_frac,
                                  "shallow_probe_mm":  self.axial_profile.shallow_probe_mm,
                                  "shallow_ratio_max": self.axial_profile.shallow_ratio_max,
                                  "max_step_frac":     self.axial_profile.max_step_frac},

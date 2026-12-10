@@ -69,13 +69,15 @@ def test_1d_offset_limit_is_frequency_dependent():
 
 
 @pytest.mark.parametrize("peak_dz, expected", [
-    (-6.0, False), (-5.0, True), (0.0, True), (10.0, True), (11.0, False),
+    (-3.0, True), (0.0, True), (8.0, True), (9.0, False), (14.0, False),
 ])
-def test_axial_peak_graded_against_asymmetric_window(peak_dz, expected):
-    assert AcceptanceCriteria().peak_offset.axial_1d_window_mm == [-5.0, 10.0]
+def test_axial_position_graded_on_pressure_at_zero(peak_dz, expected):
+    """D.12 position: P(0) >= 85% of the maximum. For this Gaussian
+    (exp(-dz^2/400)) that allows the peak up to 8.06 mm away."""
+    assert AcceptanceCriteria().axial_profile.min_rel_at_zero == 0.85
     zs = np.arange(-20.0, 21.0)
     traces = np.zeros((zs.size, 3))
-    traces[:, 1] = -np.exp(-(zs - peak_dz) ** 2 / 50.0) * 1e6
+    traces[:, 1] = -np.exp(-(zs - peak_dz) ** 2 / 400.0) * 1e6
     chz = _chz(400.0)
     chz.report.scans["axial_1d"] = ScanResult(
         scan_type="1d", t=np.arange(3.0), traces=traces,

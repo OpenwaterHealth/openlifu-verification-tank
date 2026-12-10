@@ -93,6 +93,32 @@ def test_profiles_that_switch_state_mid_scan_fail(profile):
     assert "FAIL" in row.note
 
 
+def test_deep_focus_400_khz_unit_passes_with_margin():
+    """WLM44QA0053: plateau centre +9 mm, 1 mm inside the old
+    -5..+10 mm window. P(0) is 95% of the maximum; the profile can
+    move about 4 mm deeper before it fails."""
+    for name, p in _DATA["profiles"]["normal_400"].items():
+        if "0053" not in name:
+            continue
+        p = np.asarray(p)
+        m = analyze_axial_profile(_DZ, p)
+        assert m["center_mm"] == pytest.approx(9.0)
+        assert 0.93 <= m["rel_at_zero"] <= 0.97
+        assert _grade_axial(p, 400.0)[0] is True
+        deeper = np.interp(_DZ - 3.0, _DZ, p)       # 3 mm deeper: still passes
+        assert _grade_axial(deeper, 400.0)[0] is True
+        far = np.interp(_DZ - 8.0, _DZ, p)          # 8 mm deeper: fails
+        passed, row = _grade_axial(far, 400.0)
+        assert passed is False and "too far" in row.note
+
+
+def test_retired_axial_window_is_ignored_on_load():
+    crit = AcceptanceCriteria.from_dict(
+        {"peak_offset": {"axial_1d_window_mm": [-1.0, 1.0]}})
+    assert not hasattr(crit.peak_offset, "axial_1d_window_mm")
+    assert crit.axial_profile.min_rel_at_zero == 0.85
+
+
 def test_mid_scan_switch_is_reported_as_a_step():
     p = np.asarray(_DATA["profiles"]["switching"][
         "WLM25QC0016 20261208_141818 (day 2 run 1)"])

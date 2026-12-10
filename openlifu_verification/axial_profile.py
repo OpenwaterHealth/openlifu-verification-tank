@@ -6,11 +6,16 @@ says nothing about the shape of the profile, which is what changes in
 the shallow-focus tank state seen on the 155 kHz PVT units (the profile
 peaks 9-14 mm short and falls through 0 instead of rising to it).
 
-:func:`analyze_axial_profile` returns three measures used by
+:func:`analyze_axial_profile` returns the measures used by
 :meth:`Characterization._grade_axial_peak_offset`:
 
+* ``rel_at_zero`` -- the 3-point-median-filtered profile at 0 over its
+  maximum: how much of the best on-axis pressure focusing at the
+  hydrophone delivers;
 * ``center_mm`` -- centre of the top plateau (points around the maximum
-  within ``plateau_frac`` of it) of the 3-point-median-filtered profile;
+  within ``plateau_frac`` of it), reported only: the plateau often
+  runs off the deep end of the scan, so its centre tracks the scan
+  range as much as the focus;
 * ``shallow_ratio`` -- mean PNP near ``probe_mm`` over mean PNP near 0;
 * ``step_frac`` -- the largest jump between adjacent points, beyond the
   local slope, as a fraction of the profile maximum.
@@ -52,7 +57,8 @@ def analyze_axial_profile(dz_mm, pnp, *, plateau_frac: float = 0.90,
     """Measure the axial profile ``pnp`` (any units) against ``dz_mm``.
 
     Returns a dict with ``argmax_mm``, ``center_mm``, ``plateau_mm``
-    (``(lo, hi)``), ``shallow_ratio`` (``None`` if the scan doesn't
+    (``(lo, hi)``), ``rel_at_zero`` (``None`` if the scan doesn't span
+    0), ``shallow_ratio`` (``None`` if the scan doesn't
     reach ``probe_mm``), ``step_frac`` and ``step_at_mm``.
     """
     z = np.asarray(dz_mm, dtype=float).ravel()
@@ -74,6 +80,9 @@ def analyze_axial_profile(dz_mm, pnp, *, plateau_frac: float = 0.90,
     while hi < f.size - 1 and f[hi + 1] >= thr:
         hi += 1
     center = 0.5 * (z[lo] + z[hi])
+    fmax = float(f[i])
+    rel0 = (float(np.interp(0.0, z, f)) / fmax
+            if z[0] <= 0.0 <= z[-1] and fmax > 0 else None)
 
     num = _mean_near(z, y, probe_mm, probe_half_mm)
     den = _mean_near(z, y, 0.0, probe_half_mm)
@@ -95,6 +104,7 @@ def analyze_axial_profile(dz_mm, pnp, *, plateau_frac: float = 0.90,
         "argmax_mm": float(z[int(np.argmax(y))]),
         "center_mm": float(center),
         "plateau_mm": (float(z[lo]), float(z[hi])),
+        "rel_at_zero": rel0,
         "shallow_ratio": None if ratio is None else float(ratio),
         "step_frac": float(step),
         "step_at_mm": None if step_at is None else float(step_at),
