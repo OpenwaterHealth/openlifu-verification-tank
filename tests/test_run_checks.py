@@ -252,5 +252,7 @@ def test_run_reads_hv_around_captures_and_voltage_sweep_points():
     assert report.rows[ROW["hv_readback"]].status == "PASS"
 
 
-def test_155_khz_voltage_sweep_reaches_50_v():
-    assert ScanConfig().plan_for(155).voltage_sweep.voltages_V[-1] == 50.0
+@pytest.mark.parametrize("freq", [155, 400])
+def test_voltage_sweep_reaches_50_v(freq):
+    assert ScanConfig().plan_for(freq).voltage_sweep.voltages_V == [
+        10.0, 20.0, 30.0, 40.0, 50.0]

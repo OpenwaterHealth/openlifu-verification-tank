@@ -21,7 +21,7 @@ _STANDARD_PLAN = {
     "scan_2d": {"extent_mm": 2.0, "points": 9},
     "frequency_sweep": {"offsets_kHz": [-25.0, -20.0, -15.0, -10.0, -5.0, 0.0,
                                         5.0, 10.0, 15.0, 20.0, 25.0]},
-    "voltage_sweep": {"voltages_V": [10.0, 15.0, 20.0, 25.0, 30.0],
+    "voltage_sweep": {"voltages_V": [10.0, 20.0, 30.0, 40.0, 50.0],
                       "range_mv": 200},
 }
 
@@ -39,10 +39,7 @@ def test_standard_configuration_is_pinned():
         "n_averages": 3,
         "pnp_n_averages": 5,
     }
-    # 155 kHz sweeps up to 50 V, where its shallow-focus state showed.
-    plan_155 = {**_STANDARD_PLAN, "voltage_sweep": {
-        "voltages_V": [10.0, 20.0, 30.0, 40.0, 50.0], "range_mv": 200}}
-    assert d["by_freq_kHz"] == {"155": plan_155, "400": _STANDARD_PLAN}
+    assert d["by_freq_kHz"] == {"155": _STANDARD_PLAN, "400": _STANDARD_PLAN}
     assert d["sos_water_m_per_s"] == 1500.0
     assert d["acceptance"] == asdict(AcceptanceCriteria())
     assert ScanConfig().differences_from_standard() == []
@@ -84,7 +81,7 @@ def test_partial_override_changes_only_given_keys(tmp_path):
     assert cfg.differences_from_standard() == [
         "by_freq_kHz.400.lateral_1d.points = 11 (standard 37)",
         "by_freq_kHz.400.voltage_sweep.voltages_V = [10.0, 20.0] "
-        "(standard [10.0, 15.0, 20.0, 25.0, 30.0])",
+        "(standard [10.0, 20.0, 30.0, 40.0, 50.0])",
         "scope.n_averages = 1 (standard 3)",
     ]
 

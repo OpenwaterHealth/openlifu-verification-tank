@@ -375,7 +375,7 @@ module passes only if every graded check passes.
 | Focused pulse PNP (D.14) | PNP at the peak ≥ 0.41 MPa (155 kHz) or 0.66 MPa (400 kHz) at 50 V (scaled to the drive voltage) |
 | Focused hydrophone depth (D.16) | Focused-pulse depth within 50 mm ± 5 % (fails if the focused arrival can't be found) |
 | Frequency response (E.13) | PNP at the nominal frequency within 40 % (155 kHz) or 15 % (400 kHz) of the sweep's peak |
-| Voltage linearity (F.8) | Linear fit of PNP vs. voltage with R² ≥ 0.99. The sweep is 10, 20, 30, 40 and 50 V at 155 kHz and 10–30 V in 5 V steps at 400 kHz |
+| Voltage linearity (F.8) | Linear fit of PNP vs. voltage with R² ≥ 0.99. The sweep is 10, 20, 30, 40 and 50 V at both frequencies |
 | Tank state (D.17, 155 kHz) | The plane-wave match r is at least 0.85 at the start, before D.14 and at the end of the test (see section 5). Not graded at 400 kHz until it has a reference pulse shape |
 | HV rail readback (D.18) | The measured HV rail is within 2 V of the programmed value at every reading: before and after each scan, the D.14 capture and the frequency sweep, and at each voltage-sweep point. The note names the worst reading |
 
