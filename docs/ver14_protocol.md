@@ -285,10 +285,10 @@ check of the face after immersion.
 
 ## 8. Bench instructions
 
-On the AIMS PC, in your existing dry-run checkout:
+On the AIMS PC, in the checkout on branch `feature/ver14-soniq-protocol`:
 
 ```powershell
-cd C:\soniq-dryrun; git fetch; git switch feature/ver14-soniq-protocol
+cd C:\Users\lab\Documents\openlifu-verification-tank; git pull
 ```
 
 ```powershell
@@ -317,7 +317,7 @@ Then, with the tank wet and SONIQ at 14 bits, one session folder per array
 mounting (replace the water values and preset path; the serial numbers are read from the devices):
 
 ```powershell
-$s = "runs\ver14\20261209_bench1"; $p = "C:\path\to\release\preset_settings\clinical\diathermy_soft_tissue\diathermy_soft_tissue_settings.json"
+$s = "runs\ver14\20261210_bench1"; $p = "C:\path\to\release\preset_settings\clinical\diathermy_soft_tissue\diathermy_soft_tissue_settings.json"
 ```
 
 ```powershell
@@ -380,12 +380,17 @@ Notes:
   values to every later step. "Bits": SONIQ's averaging setting knocked the
   scope back to 8 bits; set 14 bits by hand and use `--averages 1` for the
   session. With `--averages 1` everything still runs, with single records.
-- If `rfcheck` fails, the maps refuse to start while any point has a clean
-  window under 3 cycles; run the other grids (`--grids zpeak post`) and
-  send me the `rfcheck` folder. If only the last-cycle comparison fails,
+- If `rfcheck` fails, the maps still run (logged as CHECK); send me the
+  `rfcheck` folder. If only the last-cycle comparison fails,
   the sound starts to fall earlier than the arrival geometry says: rerun
   `rfcheck` with `--clean-end-margin-us 2.5` and pass the same to later
   steps. `--clean-start-margin-us` overrides the measured start margin.
+- `pickup` will usually say CHECK on the bench (the hydrophone-array echo
+  keeps the emission window a few % off the clean window). That is expected;
+  it records the spread for the report and the maps go on.
+- For a development run without a thermometer, leave out `--water-temp-c`
+  and `--water-do-mg-l`; `depth` estimates the temperature from the speed
+  of sound and the report says NOT MEASURED.
 - To stop a long step, Ctrl+C. `peaks` and `maps` resume at the next
   focus/point when run again; `--redo` retakes.
 - A first short real run is worth doing before the full maps:
@@ -416,6 +421,9 @@ Notes:
   array square to the stage; `align` checks the tilt is under 1° (at 1°,
   65 mm is about 0.6 mm off the axis). A focus steered to (0, 0, z) peaks on
   the array axis, so the steered foci trace it.
+- On the 11 mm plane, points with under one clean cycle are read from the
+  emission window, within the spread `pickup` measured (up to 5.5 % in
+  intensity on the bench, 10 Dec).
 - Derating path is z − 8 mm (the pad is not tissue); the z value is also
   reported.
 - A_aprt for TIS is approximated by the active elements' pitch area.
