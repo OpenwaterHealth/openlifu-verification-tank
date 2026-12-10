@@ -576,9 +576,12 @@ class SoniqClient:
     def set_beam_coordinates(self, x_angle_deg: Optional[float], y_angle_deg: Optional[float] = 0.0) -> None:
         """SONIQ's beam coordinate system (manual 13, p. 205; Search / Align Beam): axes rotated
         ``x_angle_deg`` about X and ``y_angle_deg`` about Y from the machine axes, then in use.
-        ``None`` goes back to machine coordinates. The rotation about Z is left as it is."""
+        ``None`` goes back to machine coordinates and zeroes the X/Y angles, so none are left
+        over in SONIQ's Coordinate Settings. The rotation about Z is left as it is."""
         if x_angle_deg is None:
             self.call("SetUseMachineCoordinates", True)
+            self.call("SetXAngle", 0.0)
+            self.call("SetYAngle", 0.0)
             return
         self.call("SetXAngle", float(x_angle_deg))
         self.call("SetYAngle", float(y_angle_deg))
