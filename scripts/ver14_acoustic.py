@@ -402,7 +402,7 @@ class Ctx:
         self.step = step
         st = session_state(Path(args.session))
         self.sos = float(st.get("sos_m_s") or SOS_WATER_DEFAULT)
-        self.rho_c = rho_c_water(float(st.get("water_temp_c") or 22.0))
+        self.rho_c = rho_c_water(water_temp(st))
         self.voltage = float(st.get("drive_voltage") or preset.voltage)
         self.vdiv = args.vdiv
         self.loaded = None
@@ -479,6 +479,26 @@ def rho_c_water(temp_c: float) -> float:
          - 1.398845e-6 * t ** 4 + 2.787860e-9 * t ** 5)
     rho = 999.84 + 0.0662 * t - 0.00845 * t ** 2 + 4.5e-5 * t ** 3
     return rho * c
+
+
+def water_temp_from_sos(c_m_s: float) -> float:
+    """Water temperature (C) whose Marczak speed of sound is c_m_s (pure water, 0-40 C)."""
+    lo, hi = 0.0, 40.0
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        if rho_c_water(mid) / (999.84 + 0.0662 * mid - 0.00845 * mid ** 2 + 4.5e-5 * mid ** 3) < c_m_s:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def water_temp(st: dict) -> float:
+    """The measured water temperature; else the one `depth` estimated from the speed of sound; else 22 C."""
+    for k in ("water_temp_c", "water_temp_est_c"):
+        if st.get(k) is not None:
+            return float(st[k])
+    return 22.0
 
 
 def prepare_record(ctx: Ctx, *, duration_us: float, z_max_mm: float, train: bool = False) -> None:
@@ -741,7 +761,10 @@ def step_session(parts, args, step: Step):
         preset_sha256=preset.sha256, preset_is_bundled_copy=Path(preset.path).resolve() == BUNDLED_PRESET.resolve(),
         preset_foci=[f.as_dict() for f in foci], drive_voltage=drive["voltage"], drive=drive,
         v_per_mpa=v_per_mpa, soniq=info, transmitter=tx.info, transmit_delay_us=args.transmit_delay_us,
-        rho_c=rho_c_water(args.water_temp_c))
+        rho_c=rho_c_water(water_temp({"water_temp_c": args.water_temp_c})))
+    if args.water_temp_c is None:
+        logger.warning("CHECK: no water temperature entered; using 22 C until `depth` estimates it from the speed "
+                       "of sound. A session for a report needs --water-temp-c (and --water-do-mg-l) measured.")
     if st["preset_is_bundled_copy"]:
         logger.warning("CHECK: using the preset copy bundled with this script (%s). For the record, pass "
                        "--preset with the file from the installed release package.", BUNDLED_PRESET_SOURCE)
@@ -777,7 +800,16 @@ def step_depth(parts, args, step: Step):
     if f.exists():
         fit = json.loads(f.read_text())
         ok = fit["residual_rms_um"] <= 100 and 1450 <= fit["sos_fit_m_s"] <= 1530
-        update_session(Path(args.session), sos_m_s=fit["sos_fit_m_s"], depth_fit=fit, depth_ok=ok)
+        t_est = water_temp_from_sos(fit["sos_fit_m_s"]) if 1450 <= fit["sos_fit_m_s"] <= 1530 else None
+        st = update_session(Path(args.session), sos_m_s=fit["sos_fit_m_s"], depth_fit=fit, depth_ok=ok,
+                            water_temp_est_c=t_est)
+        if t_est is not None:
+            measured = st.get("water_temp_c")
+            logger.info("speed of sound %.1f m/s = pure water at %.1f C%s", fit["sos_fit_m_s"], t_est,
+                        f" (measured {measured:g} C)" if measured is not None else
+                        "; used for rho c until a measured temperature is entered")
+            if measured is None:
+                update_session(Path(args.session), rho_c=rho_c_water(t_est))
         (logger.info if ok else logger.error)("depth calibration %s", "OK" if ok else "CHECK: rerun depth")
 
 
@@ -1828,8 +1860,6 @@ def main(argv=None):
         from openlifu_verification import ver14_analysis as va
         return va.analyze(session, balance_power_w=args.balance_power_w, spec2_path=args.spec2,
                           budget_path=args.uncertainty, mirror=args.mirror)
-    if args.step == "session" and args.water_temp_c is None:
-        raise SystemExit("session: --water-temp-c is required (and --water-do-mg-l)")
     st = session_state(session)
     preset = load_preset(args.preset or st.get("preset_path"))
     if st.get("preset_sha256") not in (None, preset.sha256):

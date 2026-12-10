@@ -186,6 +186,13 @@ def z_peak_from_axial(maps_dir: Path, preset, st: dict | None = None) -> float:
     return _parabolic_peak(z, v)[0]
 
 
+def _water_temp_text(st: dict) -> str:
+    if st.get("water_temp_c") is not None:
+        return f"{st['water_temp_c']:g} C"
+    est = st.get("water_temp_est_c")
+    return "temperature NOT MEASURED" + (f" (about {est:.1f} C from the speed of sound)" if est is not None else "")
+
+
 def _energy_fraction(st: dict, preset) -> float:
     sf = st.get("shortfall_us")
     return 1.0 - float(sf) / preset.pulse_length_us if sf is not None and np.isfinite(sf) else 1.0
@@ -277,7 +284,7 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
     for k in ("frequency", "pulse_check", "pulse_check_ok", "tilt", "tilt_ok", "depth_fit", "depth_ok",
               "train_check_ok", "acq_ok", "jitter_ns_rms", "rfcheck_ok", "clean_start_margin_us", "noise_random",
               "emission_ok", "pickup_ok", "pickup_records_needed", "pulse_fit", "pulse_drift", "scope_bits",
-              "water_temp_c", "water_do_mg_l", "array_serial"):
+              "water_temp_c", "water_temp_est_c", "water_do_mg_l", "array_serial"):
         if k in st:
             res[k] = st[k]
     if "frequency" in st:
@@ -548,7 +555,7 @@ def report(res: dict, st: dict, spec2: dict | None, budget: dict | None) -> str:
           f"- Preset: `{Path(res['preset']['path']).name}`, SHA-256 `{res['preset']['sha256']}`",
           f"- Drive {res['drive_voltage_v']:.3f} V (preset {res['preset']['voltage_nominal']} V, range "
           f"{res['preset']['voltage_range']}); duty {res['preset']['duty']:.3f}",
-          f"- Water {st.get('water_temp_c', '-')} C, dissolved oxygen {st.get('water_do_mg_l', '-')} mg/L; "
+          f"- Water {_water_temp_text(st)}, dissolved oxygen {st.get('water_do_mg_l') or 'NOT MEASURED'} mg/L; "
           f"scope {_fmt(st.get('scope_bits'), 3)} bits",
           f"- Checks: depth {st.get('depth_ok')}, tilt {st.get('tilt_ok')}, pulse-length {st.get('pulse_check_ok')}, "
           f"train {st.get('train_check_ok')}", ""]
