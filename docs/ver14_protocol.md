@@ -1,6 +1,11 @@
 # VER-14 acoustic output — scripted procedure on the AIMS tank
 
-Draft, 9 Dec 2026 (rev. 4: a `pickup` step tests whether averaging and
+Draft, 10 Dec 2026 (rev. 5: bench findings of 9–10 Dec. Every step works
+in SONIQ's machine axes and `align` only flags tilt; the emission-window
+reading stands in for I_PA wherever a point has under one clean cycle, with
+its measured uncertainty; a hydrophone–array echo of about ±2 % in pressure
+goes into the uncertainty budget; the water temperature can be estimated
+from the speed of sound for development runs. Rev. 4: a `pickup` step tests whether averaging and
 band-pass filtering take the switching pickup out of the emission window;
 `pulse` fits pulse lengths 20–500 µs and reports drift. Rev. 3: the pickup
 is switching noise; clean window with measured margins near the array; no
@@ -100,12 +105,16 @@ Templates: `docs/ver14_spec2_nominal.json`, `docs/ver14_uncertainty_budget.json`
      `rfcheck` measures both: the noise while switching with no sound yet,
      in the mean of 1, 2, 4 … 16 records (it should fall as 1/√n), and the
      emission-window reading against the clean window at each depth.
-   - Where a point still holds under one clean cycle, the emission-window
-     reading (averaged, noise power subtracted) stands in for I_PA, marked
-     `emission`, but only if `rfcheck` found the noise not repeated and the
-     emission window within 3 % of the clean window at 3 depths or more.
-     Otherwise the point gets no I_PA. PNP is only taken from the clean
-     window.
+   - Where a point still holds under one clean cycle (mostly the 11 mm
+     plane), the emission-window reading (averaged, noise power subtracted)
+     stands in for I_PA, marked `emission`. Decided 10 Dec (Peter): the
+     11 mm plane accepts that reading with its uncertainty; the effort goes
+     into the clean-window values at the treatment depth. On the bench
+     (10 Dec, 32 records averaged, reporting band) the emission window read
+     between −2.3 % and +5.5 % of the clean window in I_PA, and within 2.4 %
+     in PNP, at 35–65 mm. `pickup` records the largest difference for the
+     session (`emission_window_spread_pct`) and the report quotes it. PNP is
+     only taken from the clean window.
    - Rev. 2's dithering (records at z ± λ/3, correlation-averaged) assumed
      a pickup locked to the drive. It is removed.
 8. **Repeats through SONIQ's own averaging.** SONIQ's API has no segmented
@@ -124,7 +133,26 @@ Templates: `docs/ver14_spec2_nominal.json`, `docs/ver14_uncertainty_budget.json`
    only if the jitter is over 5 ns (`--soniq-correlation`), because on these
    records it would line up on whatever is biggest, which near the array is
    the pickup.
-9. **More data where it is cheap.** 4 averaged records of 4 at each focus
+9. **The hydrophone–array echo (bench, 9–10 Dec).** Sound reflected
+   from the hydrophone back off the array face reaches the hydrophone again
+   2z/c after the first arrival and builds a weak standing wave. Through a
+   200 µs pulse the amplitude settles to a steady level at about that time,
+   and the early part differs from the steady part by an amount whose sign
+   changes every half wavelength of depth: on axis at 49, 49.5, 50, 50.5, 51
+   and 51.5 mm the emission window read −2.3, +3.7, +4.2, −1.4, −0.6 and
+   +3.3 % of the clean window in I_PA (period about 1.85 mm, λ/2). It is
+   not drive droop (the sign changes with depth, and the last 100 µs are
+   flat at every depth). The echo is about 2 % of the direct wave in
+   pressure, so every hydrophone reading carries about ±2 % in pressure
+   (±4 % in intensity) that depends on the exact depth and water
+   temperature. It is an uncertainty-budget entry (Q14-24, Q14-26), not a
+   correction; reducing it (tilting the hydrophone a few degrees, or an
+   absorber collar) is follow-up work.
+10. **Machine axes only.** SONIQ's beam coordinates set through its DLL read
+   back as set but do not tilt the stage's moves (bench probe, 10 Dec). The
+   fixture holds the array square to the stage, so `align` measures the tilt
+   and flags a mount over 1°; nothing is corrected.
+11. **More data where it is cheap.** 4 averaged records of 4 at each focus
    peak (16 shots; was a single trace), 4 × 4 at each pulse length, every map
    point an average of 4, raw records kept for every peak and every 20th map
    point.
@@ -148,7 +176,10 @@ Templates: `docs/ver14_spec2_nominal.json`, `docs/ver14_uncertainty_budget.json`
 
 1. Array face clean and bubble-free (check with a light after filling;
    the 8 Dec bubble cut the signal visibly).
-2. Water temperature stable within ±1 °C over 30 min; record temperature and DO.
+2. Water temperature stable within ±1 °C over 30 min; record temperature and DO
+   (`session --water-temp-c --water-do-mg-l`). Both are required for a
+   report session; without them `session` warns, `depth` estimates the
+   temperature from the speed of sound, and the report says NOT MEASURED.
 3. SONIQ: hydrophone calibration loaded, Invert off, Subtract mean off,
    channel probe 1×, 14 bits.
 4. Hydrophone roughly on the array axis, about 40 mm from the face, by eye
@@ -172,11 +203,11 @@ prints `OK` or `CHECK:`/`ERROR` lines; do not go on past an ERROR.
 | align | In SONIQ's machine axes (every step stays in them): finds the focus-1 (centre) peak by z, x, y line searches, coarse then fine; relabels SONIQ x/y = 0, 0 there. Tilt check: foci steered onto the array axis at 25, 40 and 55 mm with focus 1's 32 elements (not preset rows); each one's x and y beam centre at its own focal depth (Gaussian fit to the main lobe, ±4 mm scans, two passes); a straight line through those three and the focus-1 peak gives the axis direction, with its standard error. No correction is made: the fixture holds the array square to the stage, and SONIQ's beam coordinates do not take effect when set through its DLL. Later steps repeat a failed tilt check. | Level within 1° on each axis at two standard errors. Otherwise CHECK: over 1° means check the array in its fixture; under 1° but scattered means rerun with more depths. | 6 min |
 | acq | At the focus-1 peak: 16 single records (time per record, trigger jitter), then 4 records each with SONIQ averaging 4 and 16 (one fire = 4 or 16 pulses 50 ms apart), then 2 single records to read the resolution again; then 4 single trains against 2 trains averaged 4 (100 ms apart). | Averaged I_PA and PNP within 2 % of single records (train: I_PA within 3 % per focus); no more fires per averaged record than per single record; scope still ≥ 12 bits. Jitter reported (SONIQ correlation only if over 5 ns). | 3 min |
 | rfcheck | (1) Focus 1 at 65 mm, a 10 µs pulse, 16 single records: time from the last switching edge until the pickup falls to the quiet level; sets the clean-window start margin for the session. (2) Foci 1 and 2 at their own x/y, z = 10, 11, 13, 15, 18, 22, 28, 35 mm, averaged records: clean-window I_PA and PNP, the same from the first and the last single cycle of the window, and the emission-window reading. | Settle time measured in every record; where the window holds 3+ cycles, one cycle (first and last) within 2 % of the whole window in I_PA and PNP, at 3 depths or more. Reported: clean cycles at each depth, emission window vs clean. | 3 min |
-| pickup | Focus 1 on axis at 35, 50 and 65 mm (long clean windows), 100 µs pulse, 32 single records each. Offline, records are averaged in disjoint groups of 1, 2, 4 … 32 and each group mean is band-passed 0.05–2.0 MHz (the reporting band), 0.05–1.0 and 0.3–0.5 MHz. Per group, the steady body read while elements still switch (emission window) against the clean window of the same record: I_PA raw, I_PA with the pickup's mean square (measured before the sound arrives) subtracted, the same over the last 10 cycles before switching stops, and the median PNP and PPP. Also, from the same records: pickup rms while switching with no sound yet (reporting band), in the mean of 1, 2, 4 … 32 records. | Noise vs averages at each depth: not repeated pulse to pulse if the mean of 32 is under 1.5/√32 of one record; the emission window stands in for a clean window under one cycle only if so and `rfcheck` agrees. Reported per band: the fewest records averaged for which every group at every depth reads within 2 % of the clean window in I_PA (subtracted), PNP and PPP. OK if the reporting band gets there with 32 or fewer. If not, intensity comes only from the clean window and `pulse` cannot follow drift. | 2 min |
+| pickup | Focus 1 on axis at 35, 50 and 65 mm (long clean windows), 100 µs pulse, 32 single records each. Offline, records are averaged in disjoint groups of 1, 2, 4 … 32 and each group mean is band-passed 0.05–2.0 MHz (the reporting band), 0.05–1.0 and 0.3–0.5 MHz. Per group, the steady body read while elements still switch (emission window) against the clean window of the same record: I_PA raw, I_PA with the pickup's mean square (measured before the sound arrives) subtracted, the same over the last 10 cycles before switching stops, and the median PNP and PPP. Also, from the same records: pickup rms while switching with no sound yet (reporting band), in the mean of 1, 2, 4 … 32 records. | Noise vs averages at each depth: not repeated pulse to pulse if the mean of 32 is under 1.5/√32 of one record. Reported per band: the fewest records averaged for which every group at every depth reads within 2 % of the clean window in I_PA (subtracted), PNP and PPP (OK if the reporting band gets there with 32 or fewer; CHECK otherwise, as on the bench, because of the echo), and the largest emission vs clean difference with 32 averaged, which is the uncertainty of the `emission` points. | 2 min |
 | pulse | At the focus-1 peak: 20, 50, 100, 200 and 500 µs pulses, 4 averaged records each. Clean-window body intensity at the end of each pulse; PII from the mean of the records; straight-line fit of PII against length (body intensity, shortfall, mean intensity over the clinical pulse); I_PA through the 500 µs pulse in 10-cycle slices and its slope; working frequency by zero crossings over the 500 µs body. | Body ISPPA within 3 % of the 500 µs value at every length; PII within 2 % of the line at every length (3 lengths or more); I_PA changes by under 1 % through the 500 µs pulse (or by less than twice its standard error); frequency 360–440 kHz. Reported: drift in % per ms and how far that range could move the mean over the clinical pulse. | 3 min |
 | train | At 4 points (centre peak, focus 2 and its opposite ring focus at the peak depth, centre 15 mm deeper): 4 averaged train records and 4 averaged single-focus records of each focus. | Per focus within 6 dB of the strongest at that point: I_PA within 3 %, PNP within 3 %; the strongest focus at each point the same in both; each pulse's pickup in its slot. | 10 min |
 | peaks | For each of the 16 foci: line searches from the preset's own focus position (z ±15 mm step 1, x/y ±3 mm step 0.25, then fine; single records), then 4 averaged records at the peak. | Reported: position against the preset, PNP (median, SD), PPP, ISPPA, MI in water and derated. | 40 min |
-| maps | Train mode, 4 averages per point. Axial xz and yz planes (±12 mm step 1, z 10–65 mm step 2.5); the z_peak plane (±15 mm step 1, out to ±75 mm step 5); the 11 mm plane (±20 mm step 1, out to ±40 mm step 5); the post-target plane at z = 58 mm (as z_peak). Points with a 1–3 cycle clean window are marked `clean_short` and need a passed `rfcheck`. | All points taken; flags reviewed. | about 4 h (`--estimate-only` gives it from the `acq` timing) |
+| maps | Train mode, 4 averages per point. Axial xz and yz planes (±12 mm step 1, z 10–65 mm step 2.5); the z_peak plane (±15 mm step 1, out to ±75 mm step 5); the 11 mm plane (±20 mm step 1, out to ±40 mm step 5); the post-target plane at z = 58 mm (as z_peak). Points with a 1–3 cycle clean window are marked `clean_short` (need `rfcheck` run; a failed `rfcheck` is logged as CHECK); points with under one are read from the emission window and marked `emission`. | All points taken; flags reviewed. | about 4 h (`--estimate-only` gives it from the `acq` timing) |
 | analyze | Offline. Everything in section 5. | Acceptance table. | 1 min |
 
 Total immersion about 5 h at 4 averages (the v5 draft planned about 11 h

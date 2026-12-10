@@ -2,17 +2,66 @@
   "status": "PLACEHOLDER: the values below are planning numbers, not a derived budget. Replace each with the combined expanded uncertainty from its components (hydrophone calibration certificate at 400 kHz, spatial averaging over the 2.5 mm element, digitizer, positioning, temperature, repeatability from the 32-shot peaks, balance calibration) before the guarded criteria are used.",
   "coverage": "k = 2",
   "expanded_uncertainty_k2": {
-    "frequency": {"value": 0.5, "unit": "%"},
-    "pressure": {"value": 12.0, "unit": "%", "note": "Onda HNR-500 calibration typically 8-10 % (k=2) near 0.4 MHz, plus repeatability, spatial averaging, digitizer"},
-    "intensity": {"value": 24.0, "unit": "%", "note": "about twice the pressure uncertainty"},
-    "power_balance": {"value": 10.0, "unit": "%"},
-    "effective_intensity": {"value": 25.0, "unit": "%"},
-    "area": {"value": 15.0, "unit": "%"},
-    "bnr": {"value": 25.0, "unit": "%"},
-    "tis": {"value": 25.0, "unit": "%"},
-    "ratio": {"value": 15.0, "unit": "%"},
-    "position": {"value": 0.5, "unit": "mm"},
-    "width": {"value": 0.5, "unit": "mm"},
-    "axial_length": {"value": 2.5, "unit": "mm", "note": "the axial grid step"}
+    "frequency": {
+      "value": 0.5,
+      "unit": "%"
+    },
+    "pressure": {
+      "value": 12.0,
+      "unit": "%",
+      "note": "Onda HNR-500 calibration typically 8-10 % (k=2) near 0.4 MHz, plus repeatability, spatial averaging, digitizer; hydrophone-array echo about 2 % (bench 10 Dec, sign changes every 1.85 mm of depth)"
+    },
+    "intensity": {
+      "value": 24.0,
+      "unit": "%",
+      "note": "about twice the pressure uncertainty; echo about 4 %; points read from the emission window (11 mm plane) add the session's emission_window_spread_pct (bench 10 Dec: up to 5.5 %)"
+    },
+    "power_balance": {
+      "value": 10.0,
+      "unit": "%"
+    },
+    "effective_intensity": {
+      "value": 25.0,
+      "unit": "%"
+    },
+    "area": {
+      "value": 15.0,
+      "unit": "%"
+    },
+    "bnr": {
+      "value": 25.0,
+      "unit": "%"
+    },
+    "tis": {
+      "value": 25.0,
+      "unit": "%"
+    },
+    "ratio": {
+      "value": 15.0,
+      "unit": "%"
+    },
+    "position": {
+      "value": 0.5,
+      "unit": "mm"
+    },
+    "width": {
+      "value": 0.5,
+      "unit": "mm"
+    },
+    "axial_length": {
+      "value": 2.5,
+      "unit": "mm",
+      "note": "the axial grid step"
+    }
+  },
+  "measured_components": {
+    "echo_pressure_pct": {
+      "value": 2.0,
+      "source": "pickup sweep 49-51.5 mm, 10 Dec"
+    },
+    "emission_window_intensity_pct": {
+      "value": 5.5,
+      "source": "pickup 35-65 mm, 32 records, 10 Dec; per session in session.json emission_window_spread_pct"
+    }
   }
 }

@@ -283,7 +283,7 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
                  "drive_voltage_v": v_drive, "energy_fraction": ef, "notes": []}
     for k in ("frequency", "pulse_check", "pulse_check_ok", "tilt", "tilt_ok", "depth_fit", "depth_ok",
               "train_check_ok", "acq_ok", "jitter_ns_rms", "rfcheck_ok", "clean_start_margin_us", "noise_random",
-              "emission_ok", "pickup_ok", "pickup_records_needed", "pulse_fit", "pulse_drift", "scope_bits",
+              "emission_ok", "pickup_ok", "pickup_records_needed", "emission_window_spread_pct", "pulse_fit", "pulse_drift", "scope_bits",
               "water_temp_c", "water_temp_est_c", "water_do_mg_l", "array_serial"):
         if k in st:
             res[k] = st[k]

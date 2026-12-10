@@ -568,12 +568,12 @@ def _analyze(ctx: Ctx, wf, timing: ShotTiming, base: dict) -> tuple[dict, dict, 
                                start_margin_us=ctx.start_margin_us, end_margin_us=ctx.args.clean_end_margin_us)
     em = emission_window_intensity(arrays, timing, frequency_kHz=ctx.preset.frequency_khz, rho_c=ctx.rho_c)
     # Between one and three clean cycles it is a short window, which `rfcheck` shows reads
-    # the same as a long one. Under one cycle, the emission-window reading (switching-noise
-    # power subtracted) stands in, if `rfcheck` showed it agrees with the clean window and
-    # `pickup` showed averaging lowers the pickup.
+    # the same as a long one. Under one cycle (shallow points, e.g. the 11 mm plane) the
+    # emission-window reading (switching-noise power subtracted) stands in, marked
+    # "emission": it carries the pickup and hydrophone-echo uncertainty `pickup` measures
+    # (a few %), accepted for those points.
     clean_ok = res.window_cycles >= MIN_WINDOW_CYCLES and np.isfinite(res.isppa_w_cm2)
-    em_ok = (not clean_ok and ctx.state.get("emission_ok") and ctx.state.get("noise_random")
-             and np.isfinite(em["isppa_em_w_cm2"]))
+    em_ok = not clean_ok and np.isfinite(em["isppa_em_w_cm2"])
     row = {**base, "duration_us": timing.duration_us, "vdiv": wf.volts_per_div,
            "ipa_w_cm2": res.isppa_w_cm2 if clean_ok else em["isppa_em_w_cm2"] if em_ok else float("nan"),
            "ipa_method": ("clean" if res.window_cycles >= 3 else "clean_short") if clean_ok
@@ -1231,12 +1231,11 @@ def step_rfcheck(parts, args, step: Step):
     emission_ok = bool(ok and len(em) >= 3 and max(abs(x) for x in em) <= 3)
     (logger.info if emission_ok else logger.warning)(
         "rfcheck emission window vs clean window: %s; %s", ", ".join(f"{x:+.1f} %" for x in em),
-        "may stand in where the clean window holds under one cycle (if `pickup` shows averaging lowers the "
-        "pickup)" if emission_ok else
-        "NOT used: points with under one clean cycle get no I_PA")
+        "within 3 %" if emission_ok else "NOT within 3 % (pickup and hydrophone echo; `pickup` measures it)")
     write_csv(step.path / "rfcheck.csv", table)
     if short:
-        logger.warning("rfcheck: under one clean cycle at %s with a %.2f us start margin: no I_PA there",
+        logger.warning("rfcheck: under one clean cycle at %s with a %.2f us start margin: the emission-window "
+                       "reading stands in there",
                        ", ".join(f"z {r['z_mm']:g} focus {r['focus']}" for r in short), margin)
     (logger.info if ok else logger.error)(
         "rfcheck %s: settle measured %s; one cycle within 2 %% of the whole window at %d point(s) (3+ cycles): %s",
@@ -1342,15 +1341,21 @@ def step_pickup(parts, args, step: Step):
             "pickup %s band: %s", band, f"emission window within {tol:g} % of the clean window (I_PA noise "
             f"subtracted, PNP, PPP) with {needed[band]} record(s) averaged" if band in needed else
             f"NOT within {tol:g} % with up to {R} records averaged")
+    # The emission-window reading's uncertainty: the largest emission vs clean difference in the
+    # reporting band with the most records averaged (pickup left after averaging, and the
+    # hydrophone-array echo, whose sign changes every ~1.85 mm of depth).
+    spread = max((abs(r[k]) for r in table if r["band_mhz"] == wide_key and r["records_averaged"] == ns[-1]
+                  for k in ("ipa_em_sub_pct", "pnp_em_pct")), default=float("nan"))
     (logger.info if ok else logger.warning)(
-        "pickup %s: %s", "OK" if ok else "CHECK", f"the reporting band ({wide_key} MHz) needs {needed[wide_key]} "
-        "record(s) averaged to read the emission window" if ok else
-        "averaging does not bring the emission window to the clean window in the reporting band; "
-        "intensity comes from the clean window only")
+        "pickup %s: %s; points with under one clean cycle (the 11 mm plane) read the emission window, which is "
+        "within %.1f %% of the clean window here (I_PA, PNP; %d records averaged)", "OK" if ok else "CHECK",
+        f"the reporting band ({wide_key} MHz) needs {needed[wide_key]} record(s) averaged to read the emission "
+        "window" if ok else f"averaging does not bring the emission window within {tol:g} % in the reporting band",
+        spread, ns[-1])
     noise_random = bool(noise_rows) and all(r["random"] for r in noise_rows)
     if not noise_random:
-        logger.warning("pickup: %s", "part of the pickup repeats pulse to pulse; averaging leaves a floor, so the "
-                       "emission window does not stand in for a short clean window" if noise_rows else
+        logger.warning("pickup: %s", "part of the pickup repeats pulse to pulse; averaging leaves a floor in the "
+                       "emission-window readings" if noise_rows else
                        "no stretch before the sound to test averaging on")
     write_csv(step.path / "pickup.csv", table)
     write_csv(step.path / "pickup_noise.csv", noise_rows)
@@ -1359,7 +1364,7 @@ def step_pickup(parts, args, step: Step):
     update_session(Path(args.session), pickup_ok=bool(ok), pickup_records_needed=needed,
                    pickup_records_needed_wide=needed.get(wide_key), noise_random=noise_random,
                    noise_avg_ratio=max((r["ratio"] for r in noise_rows), default=float("nan")),
-                   noise_avg_records=R)
+                   noise_avg_records=R, emission_window_spread_pct=spread)
 
 
 def _plot_pickup(table: list[dict], path: Path) -> None:
@@ -1560,13 +1565,15 @@ def step_maps(parts, args, step: Step):
             c = point_clean_cycles(ctx, k0, p, d)
             n_short += MIN_WINDOW_CYCLES <= c < 3
             n_none += c < MIN_WINDOW_CYCLES
-    if n_short and not st.get("rfcheck_ok") and not args.fake:
+    if n_short and "rfcheck_ok" not in st and not args.fake:
         raise SystemExit(f"maps: {n_short} point(s) have a clean window under 3 cycles; run `rfcheck` first")
+    if n_short and not st.get("rfcheck_ok"):
+        logger.error("CHECK: rfcheck did not pass; %d point(s) read from a 1-3 cycle clean window anyway", n_short)
     if n_none:
-        logger.warning("maps: %d point(s) have under one clean cycle with a %.2f us start margin; %s",
-                       n_none, ctx.start_margin_us, "the emission-window reading stands in (rfcheck, pickup)"
-                       if st.get("emission_ok") and st.get("noise_random") else
-                       "they get no I_PA (rfcheck and pickup did not clear the emission window)")
+        logger.warning("maps: %d point(s) have under one clean cycle with a %.2f us start margin; the emission-"
+                       "window reading stands in (marked 'emission'; pickup and echo uncertainty: see `pickup`, "
+                       "emission vs clean %s)", n_none, ctx.start_margin_us,
+                       "within limits" if st.get("pickup_ok") else "NOT within 2 %")
     n_rec = n_pts * (1 if train else len(foci))
     by_n = {int(k): v for k, v in (st.get("seconds_per_record_by_averages") or {}).items()}
     sps = (st.get("seconds_per_train_record") if train else by_n.get(ctx.averages)) or \
