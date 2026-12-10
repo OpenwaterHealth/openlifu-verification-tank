@@ -1553,7 +1553,7 @@ def step_maps(parts, args, step: Step):
     train = args.mode == "train"
     if train and not st.get("train_check_ok") and not args.fake:
         raise SystemExit("maps --mode train needs a passed `train` step in this session (or use --mode focus)")
-    ctx.set_averages(args.averages)
+    ctx.set_averages(args.map_averages)
     grids = [g for g in GRID_ORDER if g in args.grids]
     foci = args.foci_list
     zp = st.get("z_peak_mm")
@@ -1690,6 +1690,8 @@ def build_parser():
     g = p.add_argument_group("averaging (SONIQ collects N triggers per record; one fire sends N pulses or trains)")
     g.add_argument("--averages", type=int, default=4, help="triggers SONIQ averages per record (1 = off)")
     g.add_argument("--search-averages", type=int, default=1, help="averages for the peak line searches")
+    g.add_argument("--map-averages", type=int, default=1,
+                   help="SONIQ averages per map point (Peter, 10 Dec: averaging is for the fixed-point steps; the maps take single records)")
     g.add_argument("--shot-interval-ms", type=float, default=SHOT_INTERVAL_MS,
                    help="focus mode: pulse spacing while SONIQ averages")
     g.add_argument("--train-repeat-ms", type=float, default=TRAIN_REPEAT_MS,

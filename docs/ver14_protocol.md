@@ -153,9 +153,12 @@ Templates: `docs/ver14_spec2_nominal.json`, `docs/ver14_uncertainty_budget.json`
    fixture holds the array square to the stage, so `align` measures the tilt
    and flags a mount over 1°; nothing is corrected.
 11. **More data where it is cheap.** 4 averaged records of 4 at each focus
-   peak (16 shots; was a single trace), 4 × 4 at each pulse length, every map
-   point an average of 4, raw records kept for every peak and every 20th map
-   point.
+   peak (16 shots; was a single trace), 4 × 4 at each pulse length, raw
+   records kept for every peak and every 20th map point. Decided 10 Dec
+   (Peter): SONIQ averaging is used only at fixed points (`acq`, `rfcheck`,
+   `pulse`, `train`, `peaks`), where `acq` shows it agrees with single records
+   and `pickup` shows it lowers the pickup. The maps (the raster) take single
+   records; `--map-averages` changes that.
 
 ## 2. Equipment
 
@@ -207,12 +210,12 @@ prints `OK` or `CHECK:`/`ERROR` lines; do not go on past an ERROR.
 | pulse | At the focus-1 peak: 20, 50, 100, 200 and 500 µs pulses, 4 averaged records each. Clean-window body intensity at the end of each pulse; PII from the mean of the records; straight-line fit of PII against length (body intensity, shortfall, mean intensity over the clinical pulse); I_PA through the 500 µs pulse in 10-cycle slices and its slope; working frequency by zero crossings over the 500 µs body. | Body ISPPA within 3 % of the 500 µs value at every length; PII within 2 % of the line at every length (3 lengths or more); I_PA changes by under 1 % through the 500 µs pulse (or by less than twice its standard error); frequency 360–440 kHz. Reported: drift in % per ms and how far that range could move the mean over the clinical pulse. | 3 min |
 | train | At 4 points (centre peak, focus 2 and its opposite ring focus at the peak depth, centre 15 mm deeper): 4 averaged train records and 4 averaged single-focus records of each focus. | Per focus within 6 dB of the strongest at that point: I_PA within 3 %, PNP within 3 %; the strongest focus at each point the same in both; each pulse's pickup in its slot. | 10 min |
 | peaks | For each of the 16 foci: line searches from the preset's own focus position (z ±15 mm step 1, x/y ±3 mm step 0.25, then fine; single records), then 4 averaged records at the peak. | Reported: position against the preset, PNP (median, SD), PPP, ISPPA, MI in water and derated. | 40 min |
-| maps | Train mode, 4 averages per point. Axial xz and yz planes (±12 mm step 1, z 10–65 mm step 2.5); the z_peak plane (±15 mm step 1, out to ±75 mm step 5); the 11 mm plane (±20 mm step 1, out to ±40 mm step 5); the post-target plane at z = 58 mm (as z_peak). Points with a 1–3 cycle clean window are marked `clean_short` (need `rfcheck` run; a failed `rfcheck` is logged as CHECK); points with under one are read from the emission window and marked `emission`. | All points taken; flags reviewed. | about 4 h (`--estimate-only` gives it from the `acq` timing) |
+| maps | Train mode, single records (`--map-averages 1`, the default). Axial xz and yz planes (±12 mm step 1, z 10–65 mm step 2.5); the z_peak plane (±15 mm step 1, out to ±75 mm step 5); the 11 mm plane (±20 mm step 1, out to ±40 mm step 5); the post-target plane at z = 58 mm (as z_peak). Points with a 1–3 cycle clean window are marked `clean_short` (need `rfcheck` run; a failed `rfcheck` is logged as CHECK); points with under one are read from the emission window and marked `emission`. | All points taken; flags reviewed. | about 2.5 h (`--estimate-only` gives it from the `acq` timing) |
 | analyze | Offline. Everything in section 5. | Acceptance table. | 1 min |
 
-Total immersion about 5 h at 4 averages (the v5 draft planned about 11 h
-for single traces). `--averages 1` brings the maps back to about 2.5 h;
-`--averages 8` takes them to about 6 h.
+Total immersion about 3.5 h with single-record maps (the v5 draft planned
+about 11 h for single traces). `--map-averages 4` takes the maps to about
+4 h, 8 to about 6 h.
 
 Grid sizes are in the script (`DEFAULT_PLAN`) and can be overridden with
 `--plan plan.json`; `maps --estimate-only` prints the record count and time
