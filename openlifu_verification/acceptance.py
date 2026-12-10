@@ -114,9 +114,11 @@ class PeakOffset:
     """Max allowed distance from the nominal focal center (mm).
 
     ``max_mm`` bounds the Euclidean distance ``|(x, y)|`` and is
-    reported log-only. ``max_axis_mm`` bounds each axis
-    independently (``|x|`` and ``|y|``) and is what grades the
-    D.5 / D.6 Hydrophone X/Y Position report rows.
+    reported log-only. ``max_axis_mm_by_freq_kHz`` bounds each axis
+    independently (``|x|`` and ``|y|``), per frequency, and is what
+    grades the D.5 / D.6 Hydrophone X/Y Position report rows. The
+    155 kHz focus is about 2.6x wider than the 400 kHz one, so it
+    gets a proportionally wider limit (2 mm vs 1 mm).
 
     ``max_1d_axis_mm_by_freq_kHz`` is the max separation (per
     frequency, kHz -> mm) between the peak of a 1-D lateral (x) or
@@ -128,9 +130,14 @@ class PeakOffset:
     1-D axial scan's peak from the hydrophone depth (commanded focus
     minus hydrophone depth). It is asymmetric because deep foci pull
     in proximally, so the peak lands at a deeper commanded focus.
+    The "peak" graded against it is the centre of the profile's top
+    plateau (see :class:`AxialProfile`), not the single highest point.
     """
     max_mm: float = 3.0
-    max_axis_mm: float = 1.0
+    max_axis_mm_by_freq_kHz: dict[str, float] = field(default_factory=lambda: {
+        "155": 2.0,
+        "400": 1.0,
+    })
     max_1d_axis_mm_by_freq_kHz: dict[str, float] = field(default_factory=lambda: {
         "155": 1.0,
         "400": 0.5,
@@ -138,6 +145,8 @@ class PeakOffset:
     axial_1d_window_mm: list[float] = field(default_factory=lambda: [-5.0, 10.0])
 
     def __post_init__(self):
+        self.max_axis_mm_by_freq_kHz = _require_all_freqs(
+            self.max_axis_mm_by_freq_kHz, "peak_offset.max_axis_mm_by_freq_kHz")
         self.max_1d_axis_mm_by_freq_kHz = _require_all_freqs(
             self.max_1d_axis_mm_by_freq_kHz,
             "peak_offset.max_1d_axis_mm_by_freq_kHz")
@@ -147,10 +156,68 @@ class PeakOffset:
                 f"peak_offset.axial_1d_window_mm must be [min, max], got {[lo, hi]}")
         self.axial_1d_window_mm = [lo, hi]
 
+    def max_axis_mm_for(self, freq_kHz: float) -> float:
+        """D.5 / D.6 per-axis peak-position limit (mm) for ``freq_kHz``."""
+        return _lookup_freq(self.max_axis_mm_by_freq_kHz, freq_kHz,
+                            "peak_offset.max_axis_mm_by_freq_kHz")
+
     def max_1d_axis_mm_for(self, freq_kHz: float) -> float:
         """1-D peak-offset limit (mm) for ``freq_kHz``."""
         return _lookup_freq(self.max_1d_axis_mm_by_freq_kHz, freq_kHz,
                             "peak_offset.max_1d_axis_mm_by_freq_kHz")
+
+
+def _peak_offset_from_dict(data: dict) -> "PeakOffset":
+    """Load :class:`PeakOffset`, dropping the retired single
+    ``max_axis_mm`` (now ``max_axis_mm_by_freq_kHz``)."""
+    data = dict(data or {})
+    if "max_axis_mm" in data:
+        logger.info("peak_offset: ignoring retired max_axis_mm=%r; the "
+                    "per-frequency max_axis_mm_by_freq_kHz applies",
+                    data.pop("max_axis_mm"))
+    return _filtered(PeakOffset, data)
+
+
+@dataclass
+class AxialProfile:
+    """Shape checks on the 1-D axial scan (graded on D.12).
+
+    The axial profile is flat-topped, so its single highest point
+    wanders with noise. Three checks replace "argmax in a window":
+
+    * **Position**: the centre of the top plateau -- the run of
+      points around the maximum within ``plateau_frac`` of it, after a
+      3-point median filter that removes single-point dropouts and
+      spikes -- must lie within ``peak_offset.axial_1d_window_mm``.
+    * **Shallow focus**: the mean PNP within +/-1 mm of
+      ``shallow_probe_mm`` over the mean within +/-1 mm of 0 must stay
+      below ``shallow_ratio_max``. A normal focus is still rising at
+      -12 mm (R&R and passing PVT units: 0.91-0.99 at 155 kHz,
+      0.63-0.72 at 400 kHz); in the shallow-focus tank state the
+      profile falls through 0 instead (1.04-1.21).
+    * **Stability**: no step between adjacent points larger than
+      ``max_step_frac`` of the profile maximum, beyond the local slope.
+      A step means the field changed state part-way through the scan
+      (0016 day 2: 19%). Normal scans stay under 7%, except an R&R run
+      with single-point glitches at the scan end (10%).
+    """
+    plateau_frac: float = 0.90
+    shallow_probe_mm: float = -12.0
+    shallow_ratio_max: float = 1.00
+    max_step_frac: float = 0.12
+
+
+@dataclass
+class TankState:
+    """Plane-wave tank-state checks and HV rail readback.
+
+    The plane-wave pulse is re-fired at checkpoints during the run and
+    matched against the frequency's template (its own
+    ``min_correlation`` is the gate). ``hv_max_error_V`` bounds the
+    difference between the console's measured HV and the programmed
+    rail at every readback.
+    """
+    hv_max_error_V: float = 2.0
 
 
 @dataclass
@@ -266,6 +333,8 @@ class AcceptanceCriteria:
     back to the defaults defined on each subsection.
     """
     peak_offset: PeakOffset = field(default_factory=PeakOffset)
+    axial_profile: AxialProfile = field(default_factory=AxialProfile)
+    tank_state: TankState = field(default_factory=TankState)
     peak_depth: PeakDepth = field(default_factory=PeakDepth)
     pnp_at_peak: PnpAtPeak = field(default_factory=PnpAtPeak)
     freq_response: FreqResponse = field(default_factory=FreqResponse)
@@ -279,7 +348,9 @@ class AcceptanceCriteria:
         """Construct criteria from a plain dict; unknown keys ignored."""
         data = data or {}
         return cls(
-            peak_offset=_filtered(PeakOffset, data.get("peak_offset", {})),
+            peak_offset=_peak_offset_from_dict(data.get("peak_offset", {})),
+            axial_profile=_filtered(AxialProfile, data.get("axial_profile", {})),
+            tank_state=_filtered(TankState, data.get("tank_state", {})),
             peak_depth=_peak_depth_from_dict(data.get("peak_depth", {})),
             pnp_at_peak=_filtered(PnpAtPeak, data.get("pnp_at_peak", {})),
             freq_response=_filtered(FreqResponse, data.get("freq_response", {})),
@@ -324,11 +395,17 @@ class AcceptanceCriteria:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "peak_offset":      {"max_mm":        self.peak_offset.max_mm,
-                                 "max_axis_mm":   self.peak_offset.max_axis_mm,
+                                 "max_axis_mm_by_freq_kHz": dict(
+                                     self.peak_offset.max_axis_mm_by_freq_kHz),
                                  "max_1d_axis_mm_by_freq_kHz": dict(
                                      self.peak_offset.max_1d_axis_mm_by_freq_kHz),
                                  "axial_1d_window_mm": list(
                                      self.peak_offset.axial_1d_window_mm)},
+            "axial_profile":    {"plateau_frac":      self.axial_profile.plateau_frac,
+                                 "shallow_probe_mm":  self.axial_profile.shallow_probe_mm,
+                                 "shallow_ratio_max": self.axial_profile.shallow_ratio_max,
+                                 "max_step_frac":     self.axial_profile.max_step_frac},
+            "tank_state":       {"hv_max_error_V": self.tank_state.hv_max_error_V},
             "peak_depth":       {"nominal_by_freq_kHz": dict(self.peak_depth.nominal_by_freq_kHz),
                                  "hydrophone_tol_mm":   self.peak_depth.hydrophone_tol_mm,
                                  "focused_tol_pct":     self.peak_depth.focused_tol_pct},

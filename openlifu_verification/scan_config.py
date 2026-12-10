@@ -123,8 +123,11 @@ def _standard_plans() -> dict[str, ScanPlan]:
             frequency_sweep=FrequencySweep(offsets_kHz=[
                 -25.0, -20.0, -15.0, -10.0, -5.0, 0.0,
                 5.0, 10.0, 15.0, 20.0, 25.0]),
+            # Up to 50 V so the sweep covers the 40-50 V rails used for
+            # the scans and D14, where the 155 kHz shallow-focus state
+            # showed up; five points keep F.2-F.6 / F.8 unchanged.
             voltage_sweep=VoltageSweep(
-                voltages_V=[10.0, 15.0, 20.0, 25.0, 30.0], range_mv=200),
+                voltages_V=[10.0, 20.0, 30.0, 40.0, 50.0], range_mv=200),
         ),
         "400": ScanPlan(
             lateral_1d=Scan1D(extent_mm=9.0, points=37),

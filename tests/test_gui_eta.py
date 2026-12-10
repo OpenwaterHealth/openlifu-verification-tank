@@ -38,8 +38,10 @@ def _config(tmp_path, overrides):
 
 
 _HV_RESEND_SAVING_S = 6 * (7.94 - 2.32)
-# The measured runs used a 21-point axial scan.
-_MEASURED_AXIAL = {f: {"axial_1d": {"extent_mm": 10.0, "points": 21}}
+# The measured runs used a 21-point axial scan and the 10-30 V
+# voltage sweep of the time.
+_MEASURED_AXIAL = {f: {"axial_1d": {"extent_mm": 10.0, "points": 21},
+                       "voltage_sweep": {"voltages_V": [10, 15, 20, 25, 30]}}
                    for f in ("155", "400")}
 
 

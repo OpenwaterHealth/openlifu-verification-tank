@@ -26,6 +26,7 @@ import datetime
 import json
 import logging
 import threading
+import time
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,6 +36,7 @@ import numpy as np
 from scipy.signal import hilbert
 
 from .acceptance import AcceptanceCriteria
+from .axial_profile import analyze_axial_profile
 from .device_info import DeviceInfo
 from .operator_prefs import OperatorPrefs
 from .pnp import clean_pnp_window_us, emitted_duration_us, scan_window_pnp, windowed_pnp
@@ -160,6 +162,11 @@ ROW = {
     "pnp_at_peak_MPa":       "D.14",
     "focused_arrival_us":    "D.15",
     "focused_depth_mm":      "D.16",
+    # Run-wide checks on the measurement itself: the plane-wave shape
+    # re-checked during the run (D.17) and the HV rail read back
+    # around every capture block (D.18).
+    "tank_state":            "D.17",
+    "hv_readback":           "D.18",
 }
 
 # Voltage-linearity R**2 lives at F.8 (the row on which the F section's
@@ -201,6 +208,15 @@ class TestReport:
     #: depth calibrations, kept for the report figures.
     depth_cal_plane_wave: dict = field(default_factory=dict)
     depth_cal_focused: dict = field(default_factory=dict)
+    #: Plane-wave tank-state checks: one dict per checkpoint
+    #: (``label``, ``correlation``, ``min_correlation``, ``passed``,
+    #: ``distance_mm``, ``time``, and the ``result`` dict with traces).
+    tank_state_checks: list = field(default_factory=list)
+    #: HV rail readbacks: one dict per reading (``label``,
+    #: ``setpoint_V``, ``measured_V``, ``time``).
+    hv_readback: list = field(default_factory=list)
+    #: D.12 axial-profile measures (see :func:`analyze_axial_profile`).
+    axial_profile: dict = field(default_factory=dict)
     peak_xy_mm: tuple = (0.0, 0.0)
     freq_response: dict = field(default_factory=dict)
     voltage_response: dict = field(default_factory=dict)
@@ -520,8 +536,6 @@ class Characterization:
             :meth:`VerificationTank.calibrate_hydrophone_depth`.
         """
         v = float(self.voltage_V if voltage_V is None else voltage_V)
-        cfg = self.scan_config
-        scope_kw = cfg.scope_kwargs()
         nominal = float(self.criteria.peak_depth.nominal_for(self.frequency_kHz))
         focused = focused_fallback_reason is not None
         self._depth_focused_reason = focused_fallback_reason
@@ -537,13 +551,7 @@ class Characterization:
             n_pulses=n_pulses,
             duration_usec=duration_usec,
             skip_us=None if skip_us is None else float(skip_us),
-            time_start_us=scope_kw.get("time_start_s", 0.0) * 1e6
-                if scope_kw.get("time_start_s") is not None else 0.0,
-            time_stop_us=scope_kw.get("time_stop_s", 100e-6) * 1e6
-                if scope_kw.get("time_stop_s") is not None else 100.0,
-            sampling_interval_ns=float(scope_kw.get(
-                "sampling_interval_ns", 100.0)),
-            hydrophone_range_mv=int(cfg.scope.hydrophone_range_mv),
+            **self._depth_cal_capture_kwargs(),
             z_focus_mm=nominal if focused else None,
             store=True,
             save=False,
@@ -578,12 +586,178 @@ class Characterization:
         # Grade D.3 inline so the operator sees the plane-wave depth
         # verdict alongside the raw measurement.
         self._grade_hydrophone_depth()
+        if not focused and result.get("match_correlation") is not None:
+            self._add_tank_state_check("start of run", result,
+                                       float(result["match_correlation"]))
         # calibrate_hydrophone_depth leaves the LIFU armed with 8 us
         # / 30 V / 32-pulse / single-trigger settings. Restore the
         # acceptance rail + default 20-cycle burst so find_peak and
         # the beam scans that follow don't fire the wrong pulse.
         self._apply_baseline_pulse()
         return result
+
+    def _depth_cal_capture_kwargs(self) -> dict:
+        """Scope window / timebase / range for plane-wave shots."""
+        cfg = self.scan_config
+        scope_kw = cfg.scope_kwargs()
+        return {
+            "time_start_us": scope_kw.get("time_start_s", 0.0) * 1e6
+                if scope_kw.get("time_start_s") is not None else 0.0,
+            "time_stop_us": scope_kw.get("time_stop_s", 100e-6) * 1e6
+                if scope_kw.get("time_stop_s") is not None else 100.0,
+            "sampling_interval_ns": float(scope_kw.get(
+                "sampling_interval_ns", 100.0)),
+            "hydrophone_range_mv": int(cfg.scope.hydrophone_range_mv),
+        }
+
+    # ------------------------------------------------------------------
+    # Run-wide checks: plane-wave tank state (D.17), HV readback (D.18)
+    # ------------------------------------------------------------------
+    def _add_tank_state_check(self, label: str, result: Optional[dict],
+                              correlation: Optional[float]) -> None:
+        gate = None if result is None else result.get("match_min_correlation")
+        passed = (None if correlation is None or gate is None
+                  else bool(correlation >= float(gate)))
+        self.report.tank_state_checks.append({
+            "label": label,
+            "time": datetime.datetime.now().isoformat(timespec="seconds"),
+            "correlation": correlation,
+            "min_correlation": None if gate is None else float(gate),
+            "passed": passed,
+            "distance_mm": None if result is None else result.get("distance_mm"),
+            "result": result,
+        })
+        self._grade_tank_state()
+
+    def check_tank_state(self, label: str) -> Optional[bool]:
+        """Re-fire the plane-wave shot and check its shape (D.17).
+
+        The shallow-focus state can set in, or clear, part-way through
+        a run (0016 day 2), so the start-of-run check alone isn't
+        enough. Fires the same plane-wave shot as the depth
+        calibration, at the current hydrophone depth, without moving
+        anything, and matches it against the frequency's template.
+        Returns ``None`` (and fires nothing) without a template.
+        A failure is graded and logged; the run goes on, so the report
+        still holds every measurement for diagnosis.
+        """
+        from .plane_wave_match import load_template
+        if load_template(self.frequency_kHz) is None:
+            return None
+        if not hasattr(self.ver, "calibrate_hydrophone_depth"):
+            return None
+        z = float(self.ver.hydrophone_position[2])
+        logger.info("Tank-state check (%s): plane-wave shot at z = %.2f mm...",
+                    label, z)
+        result, corr = None, None
+        try:
+            result = self.ver.calibrate_hydrophone_depth(
+                voltage_V=float(self.voltage_V), n_pulses=32, duration_usec=8.0,
+                **self._depth_cal_capture_kwargs(),
+                store=False, save=False, expected_mm=z, method="matched")
+            corr = result.get("match_correlation")
+        except PlaneWaveShapeMismatch as e:
+            result = e.result
+            corr = e.details.get("correlation")
+        except Exception as e:  # noqa: BLE001 - a check must not end the run
+            logger.warning("Tank-state check (%s) could not be made: %s", label, e)
+        finally:
+            self._apply_baseline_pulse()
+        self._add_tank_state_check(label, result,
+                                   None if corr is None else float(corr))
+        last = self.report.tank_state_checks[-1]
+        if last["passed"] is False:
+            logger.error(
+                "Tank state changed (%s): plane-wave match r = %.2f, below "
+                "%.2f. Measurements from here on may be in the shallow-focus "
+                "state; check the hydrophone tip and the transducer face.",
+                label, last["correlation"], last["min_correlation"])
+        return last["passed"]
+
+    def _grade_tank_state(self) -> Optional[bool]:
+        """Grade D.17: every plane-wave check of the run matched."""
+        checks = [c for c in self.report.tank_state_checks
+                  if c.get("passed") is not None]
+        if not checks:
+            return None
+        gate = min(float(c["min_correlation"]) for c in checks)
+        passed = all(c["passed"] for c in checks)
+        worst = min(float(c["correlation"]) for c in checks)
+        note = "; ".join(
+            f"{c['label']} r = {float(c['correlation']):.2f}"
+            + ("" if c["passed"] else " (FAIL)") for c in checks)
+        missed = [c["label"] for c in self.report.tank_state_checks
+                  if c.get("passed") is None]
+        if missed:
+            note += "; not measured: " + ", ".join(missed)
+        if not passed:
+            note += (". The plane-wave shape changed (shallow-focus state); "
+                     "check the hydrophone tip and transducer face")
+        key = ROW["tank_state"]
+        self.report.set_row(key, "Tank State (plane-wave match, min r)",
+                            worst)
+        self.report.grade_row(key, passed=passed,
+                              threshold=f"r \u2265 {gate:.2f} at every check",
+                              note=note)
+        logger.info("[grade] Tank state \u2192 %s (%s)",
+                    "PASS" if passed else "FAIL", note)
+        return passed
+
+    def _read_hv(self, label: str, *, settle_retries: int = 3,
+                 settle_s: float = 0.3) -> None:
+        """Read the HV rail back and record it for D.18.
+
+        Only when the tank can read it and a rail has been programmed.
+        A reading out of tolerance is re-read a few times first, so a
+        rail still slewing to a new setpoint isn't counted as an error.
+        """
+        read = getattr(self.ver, "read_hv_voltage", None)
+        setpoint = getattr(self.ver, "hv_voltage", None)
+        if not callable(read) or not isinstance(setpoint, (int, float)):
+            return
+        lim = float(self.criteria.tank_state.hv_max_error_V)
+        v = read()
+        for _ in range(settle_retries):
+            if not isinstance(v, (int, float)) or abs(v - setpoint) <= lim:
+                break
+            time.sleep(settle_s)
+            v = read()
+        measured = float(v) if isinstance(v, (int, float)) else None
+        self.report.hv_readback.append({
+            "label": label, "setpoint_V": float(setpoint),
+            "measured_V": measured,
+            "time": datetime.datetime.now().isoformat(timespec="seconds"),
+        })
+        if measured is None:
+            logger.warning("HV readback (%s): no reading", label)
+        elif abs(measured - setpoint) > lim:
+            logger.error("HV readback (%s): %.2f V, programmed %.2f V",
+                         label, measured, setpoint)
+        else:
+            logger.info("HV readback (%s): %.2f V (programmed %.2f V)",
+                        label, measured, setpoint)
+
+    def _grade_hv_readback(self) -> Optional[bool]:
+        """Grade D.18: every HV readback within tolerance of its setpoint."""
+        recs = [r for r in self.report.hv_readback if r["measured_V"] is not None]
+        if not recs:
+            return None
+        lim = float(self.criteria.tank_state.hv_max_error_V)
+        worst = max(recs, key=lambda r: abs(r["measured_V"] - r["setpoint_V"]))
+        err = worst["measured_V"] - worst["setpoint_V"]
+        passed = abs(err) <= lim
+        missing = len(self.report.hv_readback) - len(recs)
+        note = (f"{len(recs)} readings; worst {worst['label']}: "
+                f"{worst['measured_V']:.2f} V with {worst['setpoint_V']:g} V set"
+                + (f"; {missing} unreadable" if missing else ""))
+        key = ROW["hv_readback"]
+        self.report.set_row(key, "HV Rail Readback (max error)", abs(err), unit="V")
+        self.report.grade_row(key, passed=passed,
+                              threshold=f"|measured - set| \u2264 {lim:g} V",
+                              note=note)
+        logger.info("[grade] HV readback \u2192 %s (%s)",
+                    "PASS" if passed else "FAIL", note)
+        return passed
 
     def _record_plane_wave_mismatch(self, e: PlaneWaveShapeMismatch) -> None:
         """Put a rejected (distorted) plane-wave calibration in the
@@ -603,6 +777,7 @@ class Characterization:
                   + f"; untrusted depth {float(e.result['distance_mm']):.2f} mm. "
                   "Check the hydrophone tip and transducer face."))
         logger.error("Plane-wave depth calibration rejected: %s", e)
+        self._add_tank_state_check("start of run", e.result, corr)
 
     def find_peak_xy(self, *, x0: float = 0.0, y0: float = 0.0,
                      **kw) -> tuple[float, float]:
@@ -659,10 +834,12 @@ class Characterization:
         # The lateral / elevation peak-offset rows depend only on their
         # own sweep, so each is graded right after it completes.
         logger.info("Running 1-D lateral (x) scan (\u00b1%.1f mm, %d pts)...", ext, pts)
+        self._read_hv("before lateral scan")
         lat = self.ver.scan_1d(
             dim="x", scan_range=(-ext, ext), num=pts,
             absolute=False, n_averages=n_avg, **scope_kw,
         )
+        self._read_hv("after lateral scan")
         self.report.scans["lateral_1d"] = lat
         self._attach_window_pnp(lat)
         self._set_1d_peak_offset_row(lat, ROW["lateral_peak_offset_mm"],
@@ -674,10 +851,12 @@ class Characterization:
         pts_e = plan.elevation_1d.points
         logger.info("Running 1-D elevation (y) scan (\u00b1%.1f mm, %d pts)...",
                     ext_e, pts_e)
+        self._read_hv("before elevation scan")
         elev = self.ver.scan_1d(
             dim="y", scan_range=(-ext_e, ext_e), num=pts_e,
             absolute=False, n_averages=n_avg, **scope_kw,
         )
+        self._read_hv("after elevation scan")
         self.report.scans["elevation_1d"] = elev
         self._attach_window_pnp(elev)
         self._set_1d_peak_offset_row(elev, ROW["elevation_peak_offset_mm"],
@@ -689,10 +868,12 @@ class Characterization:
         pts_a = plan.axial_1d.points
         logger.info("Running 1-D axial (z) scan (\u00b1%.1f mm, %d pts)...",
                     ext_a, pts_a)
+        self._read_hv("before axial scan")
         axial = self.ver.scan_1d(
             dim="z", scan_range=(-ext_a, ext_a), num=pts_a,
             absolute=False, n_averages=n_avg, **scope_kw,
         )
+        self._read_hv("after axial scan")
         self.report.scans["axial_1d"] = axial
         self._attach_window_pnp(axial)
         self._set_1d_peak_offset_row(axial, ROW["axial_peak_offset_mm"],
@@ -703,11 +884,13 @@ class Characterization:
         ext2 = plan.scan_2d.extent_mm
         pts2 = plan.scan_2d.points
         logger.info("Running 2-D scan (\u00b1%.1f mm, %d\u00d7%d pts)...", ext2, pts2, pts2)
+        self._read_hv("before 2-D scan")
         two_d = self.ver.scan_2d(
             x_range=(-ext2, ext2), num_x=pts2,
             y_range=(-ext2, ext2), num_y=pts2,
             absolute=False, n_averages=n_avg, **scope_kw,
         )
+        self._read_hv("after 2-D scan")
         self.report.scans["scan_2d"] = two_d
         self._attach_window_pnp(two_d)
         return {"lateral_1d": lat, "elevation_1d": elev,
@@ -1074,6 +1257,18 @@ class Characterization:
             n_averages=int(cfg.scope.n_averages),
             **self._burst_scope_kwargs(),
         )
+        hv_meas = np.ravel(np.asarray(
+            (getattr(result, "metadata", None) or {}).get("hv_readback_V", []),
+            dtype=float))
+        if hv_meas.size == volts.size:
+            for v_set, v_meas in zip(volts, hv_meas):
+                self.report.hv_readback.append({
+                    "label": f"voltage sweep {v_set:g} V",
+                    "setpoint_V": float(v_set),
+                    "measured_V": None if not np.isfinite(v_meas) else float(v_meas),
+                    "time": datetime.datetime.now().isoformat(timespec="seconds"),
+                })
+        self._read_hv("after voltage sweep")
         # Reset to baseline for anything downstream.
         self._apply_baseline_range()
 
@@ -1514,11 +1709,11 @@ class Characterization:
         """Grade D.10 / D.11 on per-axis displacement from (0, 0).
 
         Passes when both ``|x|`` and ``|y|`` are within
-        ``criteria.peak_offset.max_axis_mm``. Returns the combined
+        ``criteria.peak_offset.max_axis_mm_for(frequency)``. Returns the combined
         verdict (both must pass) or ``None`` if the peak has not
         been located yet.
         """
-        max_axis = float(self.criteria.peak_offset.max_axis_mm)
+        max_axis = float(self.criteria.peak_offset.max_axis_mm_for(self.frequency_kHz))
         threshold = f"|axis| \u2264 {max_axis} mm"
         fallback = getattr(self, "_peak_fallback", None)
         if fallback is not None and not fallback[1]:
@@ -1794,12 +1989,63 @@ class Characterization:
         )
 
     def _grade_axial_peak_offset(self) -> Optional[bool]:
-        return self._grade_1d_peak_offset(
-            scan_key="axial_1d", axis="z",
-            row_key=ROW["axial_peak_offset_mm"], label="Axial",
-            limits_mm=tuple(self.criteria.peak_offset.axial_1d_window_mm),
-            reference="hydrophone depth",
-        )
+        """Grade D.12 on the shape of the 1-D axial profile.
+
+        Three checks (thresholds in ``criteria.axial_profile``; see
+        :class:`~openlifu_verification.acceptance.AxialProfile`): the
+        centre of the top plateau lies in
+        ``peak_offset.axial_1d_window_mm``; the profile near -12 mm is
+        below its level at 0 (not the shallow-focus state); and no
+        step between adjacent points (the field changed state during
+        the scan). The row's value is the plateau centre."""
+        scan = self.report.scans.get("axial_1d")
+        if scan is None:
+            return None
+        try:
+            zs, pnp, _ = _1d_scan_pnp_peak(scan)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Could not extract the axial profile: %s", e)
+            return None
+        ap = self.criteria.axial_profile
+        lo, hi = (float(v) for v in self.criteria.peak_offset.axial_1d_window_mm)
+        m = analyze_axial_profile(zs, pnp, plateau_frac=ap.plateau_frac,
+                                  probe_mm=ap.shallow_probe_mm)
+        self.report.axial_profile = m
+        pos_ok = lo <= m["center_mm"] <= hi
+        ratio = m["shallow_ratio"]
+        shape_ok = ratio is None or ratio < float(ap.shallow_ratio_max)
+        step_ok = m["step_frac"] <= float(ap.max_step_frac)
+        passed = pos_ok and shape_ok and step_ok
+        pct = int(round(100 * ap.plateau_frac))
+        probe = f"P({ap.shallow_probe_mm:+g})/P(0)"
+        threshold = (f"{pct}% plateau centre {lo:+g} ≤ Δz ≤ {hi:+g} mm; "
+                     f"{probe} < {ap.shallow_ratio_max:g}; "
+                     f"no step > {100 * ap.max_step_frac:g}%")
+        parts = [f"plateau centre {m['center_mm']:+.1f} mm "
+                 f"({m['plateau_mm'][0]:+g} to {m['plateau_mm'][1]:+g}; "
+                 f"highest point {m['argmax_mm']:+g})"]
+        parts.append("" if ratio is None else f"{probe} = {ratio:.2f}")
+        parts.append(f"largest step {100 * m['step_frac']:.0f}%"
+                     + ("" if m["step_at_mm"] is None
+                        else f" at {m['step_at_mm']:+.1f} mm"))
+        why = []
+        if not pos_ok:
+            why.append("focus outside the window")
+        if not shape_ok:
+            why.append("profile falls through 0: shallow-focus tank state")
+        if not step_ok:
+            why.append("abrupt step: the field changed during the scan")
+        note = "; ".join(p for p in parts if p)
+        if why:
+            note += ". FAIL: " + "; ".join(why)
+        key = ROW["axial_peak_offset_mm"]
+        if key in self.report.rows:
+            self.report.rows[key].value = float(m["center_mm"])
+            self.report.grade_row(key, passed=passed, threshold=threshold,
+                                  note=note)
+        logger.info("[grade] Axial peak offset → %s (%s)",
+                    "PASS" if passed else "FAIL", note)
+        return passed
 
     def grade(self) -> dict:
         """Aggregate the per-section verdicts into an overall PASS/FAIL.
@@ -1824,6 +2070,13 @@ class Characterization:
         summary["peak_depth"] = self._grade_peak_depth()
         summary["freq_response"] = self._grade_freq_response()
         summary["voltage_linearity"] = self._grade_voltage_linearity()
+        summary["tank_state"] = self._grade_tank_state()
+        if summary["tank_state"] is None:
+            logger.info("[grade] Tank state → SKIP (no plane-wave match "
+                        "for %g kHz)", self.frequency_kHz)
+        summary["hv_readback"] = self._grade_hv_readback()
+        if summary["hv_readback"] is None:
+            logger.info("[grade] HV readback → SKIP (no readings)")
 
         # Overall pass = all non-None entries pass.
         booleans = [v for v in summary.values() if v is not None]
@@ -2081,15 +2334,24 @@ class Characterization:
                     self._continue_after_peak_failure(
                         problem, on_setup_failure, measured=True)
         self._check_abort()
+        self._read_hv("after peak search")
         if not skip_2d:
             self.run_beam_scans()
             self._check_abort()
         else:
             logger.info("Skipping beam scans (--skip-2d).")
+        # The tank state can change mid-run: re-check the plane wave
+        # before the graded pressure measurements and at the end.
+        self.check_tank_state("before D14 pressure")
+        self._check_abort()
+        self._read_hv("before D14 pressure")
         self.measure_waveform_at_peak()
+        self._read_hv("after D14 pressure")
         self._check_abort()
         if not skip_frequency:
+            self._read_hv("before frequency sweep")
             self.sweep_frequency()
+            self._read_hv("after frequency sweep")
             self._check_abort()
         else:
             logger.info("Skipping frequency sweep.")
@@ -2098,6 +2360,8 @@ class Characterization:
             self._check_abort()
         else:
             logger.info("Skipping voltage sweep.")
+        self.check_tank_state("end of run")
+        self._check_abort()
         self.grade()
         self.report.finished_at = datetime.datetime.now().isoformat(timespec="seconds")
         return self.report

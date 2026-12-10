@@ -2043,9 +2043,10 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[mK]")
 #                      ``"PASS"``/``"FAIL"`` capture group. Applied
 #                      to the log message; the first hit stamps the
 #                      gate.
-# * ``combine``      - ``"first"`` (single verdict) or ``"all"``
+# * ``combine``      - ``"first"`` (single verdict), ``"all"``
 #                      (wait for every regex in ``verdict_res`` and
-#                      AND them).
+#                      AND them) or ``"last"`` (re-graded during the
+#                      run: every verdict line replaces the previous).
 #
 # Order here is the display order in the tracker. It roughly mirrors
 # the wall-clock order the gates resolve during a real run so the
@@ -2157,6 +2158,21 @@ _GATES: list[dict] = [
         "start_marker": "Voltage sweep across",
         "verdict_res": (_grade_re("Voltage linearity"),),
         "combine": "first",
+    },
+    # --- Run-wide checks (D.17, D.18), re-graded as the run goes ---
+    {
+        "key": "tank_state",
+        "label": "Tank state, plane-wave checks (D.17)",
+        "start_marker": "Plane-wave depth calibration:",
+        "verdict_res": (_grade_re("Tank state"),),
+        "combine": "last",
+    },
+    {
+        "key": "hv_readback",
+        "label": "HV rail readback (D.18)",
+        "start_marker": "HV readback (",
+        "verdict_res": (_grade_re("HV readback"),),
+        "combine": "last",
     },
 ]
 
@@ -2309,6 +2325,11 @@ class AcceptanceTracker(QWidget):
                 # sub-check that FAILs will still drive the gate to
                 # FAIL because ``all([True, False]) == False``.
                 as_bool = verdict != "FAIL"
+                if gate["combine"] == "last":
+                    # Stays open: a later check can still fail it.
+                    row.set_state(_GateRow.SKIP if verdict == "SKIP" else
+                                  _GateRow.PASS if as_bool else _GateRow.FAIL)
+                    break
                 if gate["combine"] == "first":
                     if verdict == "SKIP":
                         row.set_state(_GateRow.SKIP)

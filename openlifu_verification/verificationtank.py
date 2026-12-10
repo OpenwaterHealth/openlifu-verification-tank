@@ -1814,6 +1814,28 @@ class VerificationTank:
                 self.lifu.hvcontroller.turn_hv_off()
         self.hv_enabled = False
 
+    def read_hv_voltage(self) -> float | None:
+        """Measured HV rail voltage (V), or ``None`` if it can't be read.
+
+        From the console's HV controller (``get_voltage``), or with the
+        external QPX600DP the output of whichever channel is further
+        from the programmed rail. Never raises: a readback is a check,
+        not part of the measurement.
+        """
+        try:
+            if self.ext_power_supply:
+                if self.hv is None:
+                    return None
+                vs = [float(self.hv.get_output_voltage(ch)) for ch in (1, 2)]
+                ref = float(self.hv_voltage) if self.hv_voltage is not None else vs[0]
+                return max(vs, key=lambda v: abs(v - ref))
+            if self.lifu is None or self.lifu.hvcontroller is None:
+                return None
+            return float(self.lifu.hvcontroller.get_voltage())
+        except Exception as e:  # noqa: BLE001 - readback must not stop a run
+            logger.warning("HV readback failed: %s", e)
+            return None
+
     def _set_hv_voltage(self, voltage):
         # set_voltage is a potentially slow USB/serial round-trip; skip it
         # when the requested voltage matches what we last programmed.
@@ -2456,8 +2478,13 @@ class VerificationTank:
                 n_averages,
             )
 
+        hv_readback = []
+
         def apply_point(voltage):
             self.set_voltage(float(voltage), wait=True)
+            # Read the rail back once it has settled, just before the
+            # point's pulses (one console round trip per point).
+            hv_readback.append(self.read_hv_voltage())
 
         outputs, timings, averaging = self.run_averaged_sweep(
             points=voltages.tolist(),
@@ -2493,6 +2520,10 @@ class VerificationTank:
                 "n_averages": int(n_averages),
                 "align": bool(align),
                 "averaging": averaging,
+                # Measured rail per point (V; NaN where unreadable),
+                # read after settling and before the point's pulses.
+                "hv_readback_V": np.array(
+                    [np.nan if v is None else float(v) for v in hv_readback]),
             },
         )
 

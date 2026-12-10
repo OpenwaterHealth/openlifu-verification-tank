@@ -304,7 +304,7 @@ def build_figures(report: TestReport) -> dict:
             # The scan is relative to the located peak, so the nominal
             # center (0, 0) sits at (-px, -py) in these coordinates.
             px, py = (float(v) for v in report.peak_xy_mm)
-            lim = float(crit.peak_offset.max_axis_mm)
+            lim = float(crit.peak_offset.max_axis_mm_for(report.frequency_kHz))
             ax.add_patch(Rectangle((-px - lim, -py - lim), 2 * lim, 2 * lim,
                                    fill=False, ec="w", ls="--", lw=1.2,
                                    label=f"pass |x|, |y| \u2264 {lim:g} mm"))
@@ -420,16 +420,42 @@ def build_figures(report: TestReport) -> dict:
         z0 = _scan_origin(axi, 2)
         fig, ax = plt.subplots(figsize=(6, 4.0))
         detail = ""
+        prof = report.axial_profile or {}
         if crit is not None:
             lo, hi = (float(v) for v in crit.peak_offset.axial_1d_window_mm)
             ax.axvspan(lo, hi, color="tab:green", alpha=0.12,
                        label=f"pass {lo:+g} \u2264 \u0394z \u2264 {hi:+g} mm")
-            detail = (f"offset {zs[ipk]:+.2f} mm, "
-                      f"margin {min(zs[ipk] - lo, hi - zs[ipk]):+.2f} mm")
+            if prof:
+                c = float(prof["center_mm"])
+                detail = (f"plateau centre {c:+.1f} mm, "
+                          f"margin {min(c - lo, hi - c):+.1f} mm")
+                if prof.get("shallow_ratio") is not None:
+                    detail += (f"; P({crit.axial_profile.shallow_probe_mm:+g})/P(0)"
+                               f" = {float(prof['shallow_ratio']):.2f}")
+            else:
+                detail = (f"offset {zs[ipk]:+.2f} mm, "
+                          f"margin {min(zs[ipk] - lo, hi - zs[ipk]):+.2f} mm")
         ax.axvline(0.0, color="0.7", lw=0.7)
         ylabel = _1d_errorbar(ax, zs, pnp_kPa, axi, "tab:green")
         ax.plot(zs[ipk], pnp_kPa[ipk], "r*", ms=12,
-                label=f"axial peak \u0394z = {zs[ipk]:+.2f} mm")
+                label=f"highest point \u0394z = {zs[ipk]:+.2f} mm")
+        if prof:
+            p_lo, p_hi = (float(v) for v in prof["plateau_mm"])
+            ax.axvspan(p_lo, p_hi, color="tab:purple", alpha=0.10,
+                       label=f"top plateau {p_lo:+g} to {p_hi:+g} mm")
+            ax.axvline(float(prof["center_mm"]), color="tab:purple", ls="--",
+                       lw=1.2,
+                       label=f"plateau centre {float(prof['center_mm']):+.1f} mm")
+            if crit is not None and prof.get("shallow_ratio") is not None:
+                zp = float(crit.axial_profile.shallow_probe_mm)
+                ax.axvline(zp, color="0.4", ls=":", lw=1.0,
+                           label=f"shape probe {zp:+g} mm "
+                                 f"(ratio {float(prof['shallow_ratio']):.2f})")
+            if (crit is not None and prof.get("step_at_mm") is not None
+                    and float(prof["step_frac"])
+                    > float(crit.axial_profile.max_step_frac)):
+                ax.axvline(float(prof["step_at_mm"]), color="tab:red", lw=1.5,
+                           label=f"step {100 * float(prof['step_frac']):.0f}%")
         _1d_legend(ax)
         ax.set_xlabel(f"\u0394z commanded focus (z\u2080 = {z0:.2f} mm, hydrophone depth)")
         ax.set_ylabel(ylabel)
@@ -966,8 +992,16 @@ def write_csv_bundle(report: TestReport, out_dir: Path,
 
     # Depth-calibration traces, so the depth picks (and the plane-wave
     # template) can be re-run offline.
+    # Plane-wave tank-state re-checks (D.17); the start-of-run check is
+    # the depth calibration itself, saved above it.
+    state_shots = [
+        ("tank_state_" + re.sub(r"[^a-z0-9]+", "_", c["label"].lower()).strip("_"),
+         c.get("result") or {})
+        for c in getattr(report, "tank_state_checks", []) or []
+        if c.get("label") != "start of run"]
     for name, dc in (("depth_cal_plane_wave", report.depth_cal_plane_wave),
-                     ("depth_cal_focused", report.depth_cal_focused)):
+                     ("depth_cal_focused", report.depth_cal_focused),
+                     *state_shots):
         if not dc or dc.get("t_us") is None:
             continue
         try:
@@ -983,6 +1017,19 @@ def write_csv_bundle(report: TestReport, out_dir: Path,
             np.savez_compressed(raw_dir / f"{name}.npz", **arrays, **scalars)
         except Exception as e:  # noqa: BLE001 - raw dump is best-effort
             logger.warning("Could not save %s raw NPZ: %s", name, e)
+    checks = {
+        "tank_state_checks": [
+            {k: v for k, v in c.items() if k != "result"}
+            for c in getattr(report, "tank_state_checks", []) or []],
+        "hv_readback": list(getattr(report, "hv_readback", []) or []),
+        "axial_profile": dict(getattr(report, "axial_profile", {}) or {}),
+    }
+    if any(checks.values()):
+        try:
+            (raw_dir / "run_checks.json").write_text(
+                json.dumps(checks, indent=1, default=float), encoding="utf-8")
+        except Exception as e:  # noqa: BLE001 - raw dump is best-effort
+            logger.warning("Could not save run_checks.json: %s", e)
 
     # Waveform at peak (single trace).
     wf = report.waveform_at_peak

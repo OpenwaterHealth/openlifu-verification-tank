@@ -39,7 +39,10 @@ def test_standard_configuration_is_pinned():
         "n_averages": 3,
         "pnp_n_averages": 5,
     }
-    assert d["by_freq_kHz"] == {"155": _STANDARD_PLAN, "400": _STANDARD_PLAN}
+    # 155 kHz sweeps up to 50 V, where its shallow-focus state showed.
+    plan_155 = {**_STANDARD_PLAN, "voltage_sweep": {
+        "voltages_V": [10.0, 20.0, 30.0, 40.0, 50.0], "range_mv": 200}}
+    assert d["by_freq_kHz"] == {"155": plan_155, "400": _STANDARD_PLAN}
     assert d["sos_water_m_per_s"] == 1500.0
     assert d["acceptance"] == asdict(AcceptanceCriteria())
     assert ScanConfig().differences_from_standard() == []
