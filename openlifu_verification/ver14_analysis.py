@@ -558,7 +558,13 @@ def report(res: dict, st: dict, spec2: dict | None, budget: dict | None) -> str:
           f"- Water {_water_temp_text(st)}, dissolved oxygen {st.get('water_do_mg_l') or 'NOT MEASURED'} mg/L; "
           f"scope {_fmt(st.get('scope_bits'), 3)} bits",
           f"- Checks: depth {st.get('depth_ok')}, tilt {st.get('tilt_ok')}, pulse-length {st.get('pulse_check_ok')}, "
-          f"train {st.get('train_check_ok')}", ""]
+          f"train {st.get('train_check_ok')}"]
+    if res.get("emission_window_points"):
+        pts = ", ".join(f"{g} {n}" for g, n in res["emission_window_points"].items())
+        L.append(f"- Points read from the emission window (under one clean cycle): {pts}; their intensity "
+                 f"uncertainty is the emission vs clean spread `pickup` measured, "
+                 f"{_fmt(st.get('emission_window_spread_pct'), 3)} %")
+    L.append("")
     if spec2:
         L += [f"SPEC-2 values: {spec2.get('spec2_version', '?')} ({spec2.get('status', '')}). "
               f"Uncertainty budget: {(budget or {}).get('status', 'none')}.", "",
