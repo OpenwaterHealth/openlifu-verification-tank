@@ -46,11 +46,27 @@ def _synthetic(z_mm, *, t_us=None, phase_rad=0.0, taper=0.0,
     return t_us, amp * y / np.abs(y).max()
 
 
-def test_template_exists_for_155_khz_only():
-    tpl = _template()
+@pytest.mark.parametrize("freq", [155.0, 400.0])
+def test_templates_exist_for_both_frequencies(freq):
+    tpl = load_template(freq)
+    assert tpl is not None and tpl.frequency_kHz == freq
     assert tpl.duration_usec == 8.0
     assert 0.8 <= tpl.min_correlation <= 0.9
-    assert load_template(400.0) is None
+    assert load_template(250.0) is None
+
+
+@pytest.mark.parametrize("freq, f_lo, f_hi", [(155.0, 140, 170), (400.0, 320, 420)])
+def test_template_spectrum_is_at_its_frequency(freq, f_lo, f_hi):
+    tpl = load_template(freq)
+    f = np.fft.rfftfreq(4096, tpl.dt_us * 1e-6) / 1e3
+    assert f_lo <= f[np.abs(np.fft.rfft(tpl.pulse, 4096)).argmax()] <= f_hi
+
+
+def test_400_khz_template_rejects_a_155_khz_plane_wave():
+    t, y = _synthetic(50.0)
+    m = match_plane_wave_depth(t, y, POSITIONS, load_template(400.0),
+                               z_lo_mm=40, z_hi_mm=60)
+    assert m.correlation < 0.5
 
 
 @pytest.mark.parametrize("z_mm", [41.0, 46.5, 50.0, 53.2, 59.0])
@@ -154,7 +170,7 @@ def test_other_burst_length_falls_back_to_onset():
 def test_matched_method_without_template_is_an_error():
     t, y = _synthetic(48.3)
     with pytest.raises(ValueError, match="template"):
-        _cal(_tank(y, t, freq_kHz=400.0), method="matched")
+        _cal(_tank(y, t, freq_kHz=250.0), method="matched")
 
 
 def test_distorted_plane_wave_raises_and_keeps_the_result():

@@ -180,7 +180,9 @@ def test_tank_state_passes_when_every_check_matches():
     assert chz.report.rows[ROW["tank_state"]].status == "PASS"
 
 
-def test_no_tank_state_checks_without_a_template():
+def test_no_tank_state_checks_without_a_template(monkeypatch):
+    import openlifu_verification.plane_wave_match as pwm
+    monkeypatch.setattr(pwm, "load_template", lambda f: None)
     tank = DryRunTank(rng_seed=0)
     calls = []
     orig = tank.calibrate_hydrophone_depth

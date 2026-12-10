@@ -298,7 +298,7 @@ graded **WARN** (amber): the module is not failed for it, and D.3's
 note gives the plane-wave signal level. A weak module still fails the
 pressure checks (e.g. D.14) if its output is out of specification.
 
-**Distorted plane wave (155 kHz).** At 155 kHz the depth comes from
+**Distorted plane wave.** The depth comes from
 matching the whole plane-wave pulse against a stored reference shape,
 which tolerates noise far better than picking its first crest. The
 match also checks the tank: if the pulse shape matches poorly (match
@@ -312,7 +312,7 @@ or debris, and the hydrophone mounting, then run the test again.
 Figure 8 shows the measured pulse with the reference shape over it,
 and D.3's note gives the match r.
 
-**Tank state during the run (155 kHz).** The tank can also fall into
+**Tank state during the run.** The tank can also fall into
 (or out of) that state part-way through a test. So the plane-wave
 shot is fired again, without moving anything, before the D.14
 pressure measurement and at the end of the test. These re-checks
@@ -368,7 +368,7 @@ module passes only if every graded check passes.
 |---|---|
 | Firmware versions (B.4, C.3) | TXM ≥ 2.0.8 and console ≥ 1.2.7 |
 | Calibration dates (A.7, A.11) | Hydrophone and PicoScope calibrations ≤ 5 years old |
-| Hydrophone depth (D.3) | Plane-wave depth within 50.0 ± 2.0 mm (at 155 kHz from a match to the reference pulse shape; a match below 0.85 stops the test). If the plane wave is too weak, the focused-pulse depth is used and an in-range result is **WARN** (does not fail) |
+| Hydrophone depth (D.3) | Plane-wave depth within 50.0 ± 2.0 mm (from a match to the reference pulse shape for the frequency; a match below 0.85 stops the test). If the plane wave is too weak, the focused-pulse depth is used and an in-range result is **WARN** (does not fail) |
 | Peak X/Y position (D.5, D.6) | Peak within ±2.0 mm (155 kHz) or ±1.0 mm (400 kHz) of center on each axis (offset from center ≤ 3 mm) |
 | Lateral / elevation 1-D peak offset (D.8, D.10) | 1-D peak within 1.0 mm (155 kHz) or 0.5 mm (400 kHz) of the 2-D peak |
 | Axial 1-D peak offset (D.12) | Three checks on the axial profile. **Position:** the centre of its top plateau (the points within 90 % of the maximum, after removing single-point dropouts) is between −5 and +10 mm of the hydrophone depth; this is the row's value. **Shape:** the PNP around −12 mm is below the PNP around 0 (a ratio of 1.00 or more means the shallow-focus tank state). **Stability:** no jump between neighbouring points larger than 12 % of the maximum (the field changed during the scan). The note gives each value |
@@ -376,7 +376,7 @@ module passes only if every graded check passes.
 | Focused hydrophone depth (D.16) | Focused-pulse depth within 50 mm ± 5 % (fails if the focused arrival can't be found) |
 | Frequency response (E.13) | PNP at the nominal frequency within 40 % (155 kHz) or 15 % (400 kHz) of the sweep's peak |
 | Voltage linearity (F.8) | Linear fit of PNP vs. voltage with R² ≥ 0.99. The sweep is 10, 20, 30, 40 and 50 V at both frequencies |
-| Tank state (D.17, 155 kHz) | The plane-wave match r is at least 0.85 at the start, before D.14 and at the end of the test (see section 5). Not graded at 400 kHz until it has a reference pulse shape |
+| Tank state (D.17) | The plane-wave match r is at least 0.85 at the start, before D.14 and at the end of the test (see section 5) |
 | HV rail readback (D.18) | The measured HV rail is within 2 V of the programmed value at every reading: before and after each scan, the D.14 capture and the frequency sweep, and at each voltage-sweep point. The note names the worst reading |
 
 The default drive voltage is 40 V at 155 kHz and 20 V at 400 kHz.
