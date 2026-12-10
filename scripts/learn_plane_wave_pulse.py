@@ -14,7 +14,18 @@ depth, the script alternates between fitting the single-element pulse
 ``p`` to all runs (regularized least squares) and re-fitting each run's
 depth with that pulse. The time origin is then set so the runs' mean
 matched-filter depth equals their mean onset-picker depth (or
-``--pin-mm``), i.e. the matched filter keeps the existing D.3 scale.
+``--pin-mm``).
+
+That origin is late. At the plane wave's first arrival only the four
+central elements contribute, so the pulse's weak first half-cycle is
+lost in the noise and the onset pick (and the learned pulse, which starts
+there) begins after the true first motion. With ``--focused`` the
+origin is instead set from each run's focused shot
+(``raw/depth_cal_focused.npz``, next to the plane-wave file), where all
+elements arrive together: the template, with the focused firing delays,
+is fitted to the main focused arrival, and the time by which the trace
+leaves the noise before the template's start is added to ``t0_us``. At
+400 kHz that is about 0.56 us (0.84 mm shallower depths).
 
 It prints each run's correlation and depth. Every training run should
 match at r >= 0.95; check the result on runs that were not used for
@@ -57,6 +68,50 @@ def _operator(t, z, pos, c, tp):
     return A
 
 
+def _focused_gap_us(tpl, npz, pos, c, *, window_us=(-3.0, 8.0),
+                    span_mm=3.0, noise_k=10.0):
+    """Fit ``tpl`` to a focused shot; return ``(gap_us, r, z_mm)``,
+    where ``gap_us`` is how long before the template's start the trace
+    leaves the noise (its first motion)."""
+    with np.load(npz) as d:
+        t, y = d["t_us"].astype(float), d["mean_trace"].astype(float)
+        zf, z0 = float(d["z_focus_mm"]), float(d["distance_mm"])
+        max_delay = float(d["max_delay_us"])
+    rf = np.sqrt(pos[:, 0] ** 2 + pos[:, 1] ** 2 + zf ** 2)
+    delays = (rf.max() - rf) / c
+    if abs(delays.max() - max_delay) > 0.05:
+        raise ValueError(f"{npz}: focus delays don't match the 8x8 grid "
+                         f"({delays.max():.3f} vs {max_delay:.3f} us)")
+    tp = tpl.t0_us + tpl.dt_us * np.arange(tpl.pulse.size)
+
+    def model(tt, z):
+        r = np.sqrt(pos[:, 0] ** 2 + pos[:, 1] ** 2 + z ** 2)
+        u = tt[None, :] - (delays + r / c)[:, None]
+        return (np.interp(u.ravel(), tp, tpl.pulse, left=0, right=0)
+                .reshape(u.shape) / r[:, None]).sum(axis=0)
+
+    best = (-2.0, z0)
+    for z in np.arange(z0 - span_mm, z0 + span_mm, 0.01):
+        t_ref = delays.max() + z / c
+        m = (t >= t_ref + window_us[0]) & (t <= t_ref + window_us[1])
+        a, b = model(t[m], z), y[m]
+        a, b = a - a.mean(), b - b.mean()
+        r = float(a @ b / np.sqrt((a @ a) * (b @ b)))
+        if r > best[0]:
+            best = (r, float(z))
+    r_fit, z_fit = best
+    t_start = float((delays + np.sqrt(pos[:, 0] ** 2 + pos[:, 1] ** 2
+                                      + z_fit ** 2) / c).min()) + tpl.t0_us
+    pre = t < t_start - 8.0
+    y = y - float(np.mean(y[pre]))
+    noise = float(np.std(y[pre]))
+    i = int(np.argmax((t > t_start - 3.0) & (np.abs(y) > noise_k * noise)))
+    j = i
+    while j > 0 and np.sign(y[j - 1]) == np.sign(y[i]) and abs(y[j - 1]) > noise:
+        j -= 1
+    return t_start - float(t[j]), r_fit, z_fit
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("npz", nargs="+", type=Path)
@@ -73,10 +128,15 @@ def main(argv=None):
     ap.add_argument("--iterations", type=int, default=6)
     ap.add_argument("--pin-mm", type=float, default=None,
                     help="mean true depth of the runs (default: mean onset depth)")
+    ap.add_argument("--focused", action="store_true",
+                    help="set the time origin from each run's focused shot "
+                         "(raw/depth_cal_focused.npz) instead of the onset pick")
     ap.add_argument("--min-correlation", type=float, default=0.85)
     ap.add_argument("--sos", type=float, default=1490.0)
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
+    if a.focused and a.pin_mm is not None:
+        ap.error("--focused and --pin-mm both set the time origin; use one")
 
     c = a.sos * 1e-3
     pos = _grid_positions()
@@ -144,6 +204,30 @@ def main(argv=None):
     keep = np.flatnonzero(np.abs(p) > 1e-4)
     p = p[keep[0]:]
     t0 = float(tp[keep[0]] - s1)
+    origin = f"time origin pinned to mean depth {target:.3f} mm"
+    if a.focused:
+        tpl0 = PlaneWaveTemplate(a.frequency, a.duration_us, 0.1, t0, p, a.sos)
+        gaps = []
+        for r in runs:
+            fz = Path(r["name"]).with_name("depth_cal_focused.npz")
+            if not fz.exists():
+                print(f"  {fz}: missing, skipped")
+                continue
+            g, rf, zf = _focused_gap_us(tpl0, fz, pos, c)
+            print(f"  {fz}: focused fit r={rf:.3f} at {zf:.2f} mm, "
+                  f"first motion {g:.2f} us before the template start")
+            if rf < 0.95:
+                print("    (fit below 0.95, not used)")
+                continue
+            gaps.append(g)
+        if not gaps:
+            ap.error("--focused: no usable depth_cal_focused.npz next to the inputs")
+        t0 += float(np.mean(gaps))
+        origin = (f"time origin from the first motion in {len(gaps)} focused "
+                  f"shots ({np.mean(gaps):.3f} +/- {np.std(gaps):.3f} us before "
+                  f"the plane-wave onset scale, {np.mean(gaps) * c:.2f} mm)")
+        print(f"time origin moved {np.mean(gaps):.3f} us later: matched depths "
+              f"{np.mean(gaps) * c:.2f} mm shallower than the onset scale")
     delays = {r["delay"] for r in runs if r["delay"] is not None}
     out = {
         "frequency_kHz": a.frequency, "duration_usec": a.duration_us, "dt_us": 0.1,
@@ -153,7 +237,7 @@ def main(argv=None):
         "window_rel_us": [round(v, 3) for v in rel],
         "source": (f"Learned {datetime.date.today().isoformat()} by "
                    f"scripts/learn_plane_wave_pulse.py from {len(runs)} runs; "
-                   f"time origin pinned to mean depth {target:.3f} mm."),
+                   f"{origin}."),
     }
     txt = json.dumps(out, indent=1)[:-2]
     txt += ',\n "pulse": [' + ", ".join(f"{v:.5g}" for v in p) + "]\n}\n"

@@ -312,6 +312,15 @@ or debris, and the hydrophone mounting, then run the test again.
 Figure 8 shows the measured pulse with the reference shape over it,
 and D.3's note gives the match r.
 
+At 400 kHz the reference shape's timing comes from the focused-pulse
+shot, where every element's sound arrives together, so the pulse's
+first motion is clear. In the plane wave only the central elements
+arrive first and that start is lost in the noise, so the earlier
+onset-based depth read about 0.8 mm deep. Expect 400 kHz D.3 depths
+about 0.8 mm shallower than in earlier reports, and in
+line with the focused-pulse depth (D.16). At 155 kHz the timing still
+comes from the plane-wave onset until its shape is re-learned.
+
 **Tank state during the run.** The tank can also fall into
 (or out of) that state part-way through a test. So the plane-wave
 shot is fired again, without moving anything, before the D.14
