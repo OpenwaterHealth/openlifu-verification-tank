@@ -39,8 +39,8 @@ Run the steps in order into one session folder:
 
   session  record configuration; check scope resolution and drive
   depth    plane-wave depth calibration at 30/40/50 mm; relabels SONIQ z
-  align    find the focus-1 peak, relabel SONIQ x/y = 0 there; measure the array tilt and set
-           SONIQ's beam coordinates to follow the array axis
+  align    find the focus-1 peak, relabel SONIQ x/y = 0 there; measure the array tilt and flag
+           a bad mount (no correction: every step works in SONIQ's machine axes)
   acq      SONIQ averaging vs single records, timing, trigger jitter (gate for --averages > 1)
   rfcheck  pickup settle time, short clean windows (gate for shallow points)
   pickup   deep on axis: does averaging / band-pass bring the emission window to the clean window?
@@ -96,9 +96,7 @@ VDIV_STEPS = (0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5)
 SECONDS_PER_RECORD = 0.8     # bench, 8 Dec: about 0.7 s per arm/fire/fetch, plus the move
 MIN_Z_MM = 9.0               # never bring the hydrophone closer to the array face than this
 MAX_PULSE_US = 500.0         # 7 Dec: 500 us pulses at clinical drive are agreed for the hydrophone
-TILT_LIMIT_DEG = 5.0         # sanity gate: SONIQ's beam coordinates take the tilt out; more means a bad mount
-TILT_SE_LIMIT_DEG = 0.3      # the tilt must be known this well to correct for it
-TILT_LEVEL_DEG = 1.0         # without a correction: level within this (2 standard errors); 1 mm over 55 mm
+TILT_LEVEL_DEG = 1.0         # the fixture holds the array square; more (at 2 standard errors) is a bad mount
 MIN_INTERVAL_MS = 20.0       # single-focus repeat interval agreed for the hydrophone
 TRAIN_INTERVAL_MS = 1.25     # train mode: pulse + the firmware's 1 ms profile switch, with margin
 MAX_TRAIN_ON_US = 2000.0     # train mode: sound per record (16 x 100 us = 1.6 ms)
@@ -815,7 +813,7 @@ def step_depth(parts, args, step: Step):
 
 def step_align(parts, args, step: Step):
     soniq, tx, preset, v_per_mpa, info = parts
-    soniq.set_beam_coordinates(None)  # measure in SONIQ's machine axes; the tilt found sets its beam axes
+    soniq.use_machine_coordinates()  # every step works in SONIQ's machine axes; the tilt is only checked
     ctx = Ctx(soniq, tx, args, preset, v_per_mpa, step)
     f1 = fit_foci(preset)[0]
     d = DEFAULT_PLAN["pulse_us"]
@@ -847,40 +845,30 @@ def step_align(parts, args, step: Step):
         tilt[f"tilt_{ax}_deg"] = math.degrees(math.atan(slope))
         tilt[f"tilt_{ax}_se_deg"] = math.degrees(se)
         tilt[f"residual_{ax}_um"] = rms * 1e3
-    ok, correct, why = tilt_decision(tilt)
+    ok, why = tilt_decision(tilt)
     (logger.info if ok else logger.error)(
         "tilt %s: the array axis leans %+.2f deg (+- %.2f) in x and %+.2f deg (+- %.2f) in y, from %d on-axis foci "
         "over %.0f mm of z (line residual %.0f / %.0f um rms); %s", "OK" if ok else "CHECK", tilt["tilt_x_deg"],
         tilt["tilt_x_se_deg"], tilt["tilt_y_deg"], tilt["tilt_y_se_deg"], len(P), tilt["z_span_mm"],
         tilt["residual_x_um"], tilt["residual_y_um"], why)
-    if correct:
-        beam = apply_beam_coordinates(actx, tilt, peak["z"], args, d)
-        ok = beam["applied"]
-    else:
-        beam = {"applied": False}
     soniq.move_abs(x=0.0, y=0.0, z=peak["z"])
-    update_session(Path(args.session), focus1_peak_z_mm=peak["z"], tilt=tilt, tilt_ok=ok, beam_coordinates=beam)
-    step.json("align.json", {"peak_before_relabel": peak, "tilt": tilt, "beam_coordinates": beam})
+    update_session(Path(args.session), focus1_peak_z_mm=peak["z"], tilt=tilt, tilt_ok=ok)
+    step.json("align.json", {"peak_before_relabel": peak, "tilt": tilt})
 
 
-def tilt_decision(tilt: dict) -> tuple[bool, bool, str]:
-    """(ok, set beam coordinates, why). Over TILT_LIMIT_DEG is a bad mount. Clearly there (over
-    2 standard errors on some axis) and known to TILT_SE_LIMIT_DEG: SONIQ's beam coordinates take
-    it out. Otherwise level within TILT_LEVEL_DEG at 2 standard errors: left in machine
-    coordinates (correcting a tilt lost in the noise only adds noise). Otherwise too noisy."""
+def tilt_decision(tilt: dict) -> tuple[bool, str]:
+    """(ok, why). No tilt correction is made: the fixture holds the array square to the stage,
+    so this only catches a bad mount. OK when level within TILT_LEVEL_DEG on each axis at
+    2 standard errors."""
     t = [abs(tilt[f"tilt_{a}_deg"]) for a in ("x", "y")]
     se = [tilt[f"tilt_{a}_se_deg"] for a in ("x", "y")]
-    if max(t) > TILT_LIMIT_DEG:
-        return False, False, f"over {TILT_LIMIT_DEG:g} deg: check the array mount and run align again"
     bound = max(a + 2 * e for a, e in zip(t, se))
-    real = any(a > 2 * e for a, e in zip(t, se))  # some axis clearly leans (False for nan)
-    if real and all(e <= TILT_SE_LIMIT_DEG for e in se):
-        return True, True, "setting SONIQ's beam coordinates to follow it"
     if bound <= TILT_LEVEL_DEG:
-        return True, False, (f"level within {bound:.2f} deg (2 standard errors), under {TILT_LEVEL_DEG:g}: "
-                             "staying in machine coordinates")
-    return False, False, (f"could be up to {bound:.2f} deg but not known to {TILT_SE_LIMIT_DEG:g} deg: peaks too "
-                          "noisy; run align again (more --tilt-depths-mm, or a wider span)")
+        return True, f"level within {bound:.2f} deg (2 standard errors), under {TILT_LEVEL_DEG:g}"
+    if max(t) > TILT_LEVEL_DEG:
+        return False, f"over {TILT_LEVEL_DEG:g} deg: check the array in its fixture and run align again"
+    return False, (f"could be up to {bound:.2f} deg: beam centres too scattered; run align again "
+                   "(more --tilt-depths-mm, or a wider span)")
 
 
 def axis_centre(actx: Ctx, j: int, c: dict, half: float, d: float, label: str) -> dict:
@@ -892,93 +880,6 @@ def axis_centre(actx: Ctx, j: int, c: dict, half: float, d: float, label: str) -
             c[ax] += beam_centre(offs, vals)
     logger.info("%s: beam centre at x %+.3f, y %+.3f mm (z %g)", label, c["x"], c["y"], c["z"])
     return c
-
-
-def machine_position(soniq) -> dict:
-    """Stage position in SONIQ's machine axes, read without moving; beam coordinates back on."""
-    soniq.call("SetUseMachineCoordinates", True)
-    try:
-        return soniq.position()
-    finally:
-        soniq.call("SetUseMachineCoordinates", False)
-
-
-def soniq_angle_convention(soniq, z_peak: float, probe=(2.0, 3.0), dz: float = 10.0) -> dict:
-    """How SONIQ's X and Y angles lean its beam z axis, read from the stage (no sound).
-
-    The manual gives no sign convention. With X angle 2 and Y angle 3 deg set, a 10 mm move
-    along beam z is read back in machine axes: the axis that moved about sin(3 deg) per mm is
-    driven by the Y angle, the one that moved sin(2 deg) by the X angle, and the sign of each
-    move is the sign. Returns {"x": (angle, sign), "y": (angle, sign)}, angle "X" or "Y".
-    """
-    soniq.move_abs(x=0.0, y=0.0, z=z_peak)
-    soniq.set_beam_coordinates(*probe)
-    try:
-        m0 = machine_position(soniq)
-        p = soniq.position()
-        soniq.move_abs(z=p["z"] + dz)
-        m1 = machine_position(soniq)
-        soniq.move_abs(z=p["z"])
-    finally:
-        soniq.set_beam_coordinates(None)
-    lean = {ax: (m1[ax] - m0[ax]) / dz for ax in ("x", "y")}
-    want = {"X": math.sin(math.radians(probe[0])), "Y": math.sin(math.radians(probe[1]))}
-    conv = {}
-    for ax in ("x", "y"):
-        name = min(want, key=lambda k: abs(abs(lean[ax]) - want[k]))
-        if abs(abs(lean[ax]) - want[name]) > 0.2 * want[name]:
-            raise RuntimeError(f"SONIQ beam coordinates: a beam-z move of {dz:g} mm with X angle {probe[0]:g}, "
-                               f"Y angle {probe[1]:g} moved machine {ax} by {lean[ax] * dz:+.3f} mm, which matches "
-                               "neither angle")
-        conv[ax] = (name, 1.0 if lean[ax] > 0 else -1.0)
-    if conv["x"][0] == conv["y"][0]:
-        raise RuntimeError(f"SONIQ beam coordinates: one angle moved both x and y ({lean})")
-    logger.info("SONIQ angle convention: beam z leans in machine x with %s%s angle, in y with %s%s angle",
-                "+" if conv["x"][1] > 0 else "-", conv["x"][0], "+" if conv["y"][1] > 0 else "-", conv["y"][0])
-    return conv
-
-
-def apply_beam_coordinates(actx: Ctx, tilt: dict, z_peak: float, args, d: float) -> dict:
-    """Turn SONIQ's beam axes onto the measured array axis, relabel at the focus-1 peak, and check.
-
-    The angle signs come from the stage (soniq_angle_convention), not from sound. The check
-    then finds the deepest steered focus on the new z axis, within the scatter of one beam
-    centre (the line fit's residual) or --tilt-check-deg, whichever is larger.
-    """
-    soniq = actx.soniq
-    try:
-        conv = soniq_angle_convention(soniq, z_peak)
-    except RuntimeError as e:
-        logger.error("CHECK: %s; staying in machine coordinates. Set SONIQ's beam coordinates by hand.", e)
-        soniq.move_abs(x=0.0, y=0.0, z=z_peak)
-        return {"applied": False, "error": str(e)}
-    ang = {"X": 0.0, "Y": 0.0}
-    for ax in ("x", "y"):
-        name, sign = conv[ax]
-        ang[name] = sign * tilt[f"tilt_{ax}_deg"]
-    soniq.move_abs(x=0.0, y=0.0, z=z_peak)  # the focus-1 peak: labels are consistent here
-    soniq.set_beam_coordinates(ang["X"], ang["Y"])
-    for ax, v in (("x", 0.0), ("y", 0.0), ("z", z_peak)):
-        soniq.set_position_label(ax, v)
-    z_chk = max(args.tilt_depths_mm)
-    c = axis_centre(actx, len(args.tilt_depths_mm), {"x": 0.0, "y": 0.0, "z": z_chk}, 2.0, d, "beam_check")
-    lever = z_chk - z_peak
-    res = {ax: math.degrees(math.atan2(c[ax], lever)) for ax in ("x", "y")}
-    tol = {ax: max(args.tilt_check_deg, 3 * math.degrees(math.atan2(tilt[f"residual_{ax}_um"] * 1e-3, lever)))
-           for ax in ("x", "y")}
-    ok = all(abs(res[ax]) <= tol[ax] for ax in ("x", "y"))
-    (logger.info if ok else logger.error)(
-        "beam coordinates: X angle %+.2f, Y angle %+.2f deg; the axis now leans %+.2f deg in x, %+.2f deg in y "
-        "(allowed %.2f, %.2f: three times one beam centre's scatter)%s", ang["X"], ang["Y"], res["x"], res["y"],
-        tol["x"], tol["y"], "" if ok else "; back to machine coordinates. Run align again.")
-    out = {"x_angle_deg": ang["X"], "y_angle_deg": ang["Y"], "convention": conv, "residual_x_deg": res["x"],
-           "residual_y_deg": res["y"], "allowed_x_deg": tol["x"], "allowed_y_deg": tol["y"], "applied": ok}
-    if not ok:
-        soniq.move_abs(x=0.0, y=0.0, z=z_peak)
-        soniq.set_beam_coordinates(None)
-        for ax, v in (("x", 0.0), ("y", 0.0), ("z", z_peak)):
-            soniq.set_position_label(ax, v)
-    return out
 
 
 def beam_centre(offs, vals) -> float:
@@ -1005,12 +906,13 @@ def _line_fit(z, v) -> tuple[float, float, float]:
     return float(m), se, float(np.sqrt(np.mean(r ** 2)))
 
 
-def check_beam_coordinates(soniq, step: str, st: dict) -> None:
-    """After `align` has set SONIQ's beam axes, later steps must still be in them."""
-    if step in ("session", "depth", "align") or not (st.get("beam_coordinates") or {}).get("applied"):
+def check_tilt(step: str, st: dict) -> None:
+    """Later steps repeat align's tilt flag, so a bad mount is not missed."""
+    if step in ("session", "depth", "align") or st.get("tilt_ok", True):
         return
-    if soniq.call("GetUseMachineCoordinates"):
-        raise SystemExit("SONIQ is back in machine coordinates (restarted?): run align again")
+    t = st.get("tilt") or {}
+    logger.error("CHECK: align flagged the array tilt (%+.2f deg in x, %+.2f deg in y); check the array in its "
+                 "fixture and run align again", t.get("tilt_x_deg", float("nan")), t.get("tilt_y_deg", float("nan")))
 
 
 def step_pulse(parts, args, step: Step):
@@ -1818,8 +1720,6 @@ def build_parser():
     g.add_argument("--tilt-depths-mm", type=float, nargs="+", default=[25.0, 40.0, 55.0],
                    help="on-axis foci (focus 1's elements, steered) whose lateral peaks give the tilt")
     g.add_argument("--tilt-half-mm", type=float, default=4.0, help="lateral scan half-width for the tilt foci")
-    g.add_argument("--tilt-check-deg", type=float, default=0.2,
-                   help="smallest allowed tilt left after SONIQ's beam coordinates are set (the line fit's scatter can allow more)")
     g.add_argument("--fake-tilt-deg", type=float, nargs=2, default=None, metavar=("X", "Y"),
                    help="--fake only: tilt the simulated array's axis")
     g.add_argument("--pulse-lengths-us", type=float, nargs="+", default=[20.0, 50.0, 100.0, 200.0, 500.0])
@@ -1870,8 +1770,6 @@ def main(argv=None):
     if args.fake and st.get("fake_stage"):
         world.soniq.pos.update({int(k): v for k, v in st["fake_stage"]["pos"].items()})
         world.soniq.label_off.update({int(k): v for k, v in st["fake_stage"]["label_off"].items()})
-        world.soniq.angles = tuple(st["fake_stage"].get("angles", (0.0, 0.0)))
-        world.soniq.machine = st["fake_stage"].get("machine", True)
     soniq = SoniqClient(world.soniq) if args.fake else SoniqClient(dll_path=args.dll, host=args.host)
     try:
         with soniq:
@@ -1887,7 +1785,7 @@ def main(argv=None):
                       "peaks": step_peaks,
                       "maps": step_maps}[args.step]
                 try:
-                    check_beam_coordinates(soniq, args.step, st)
+                    check_tilt(args.step, st)
                     fn((soniq, tx, preset, v_per_mpa, info), args, step)
                 finally:
                     tx.stop()
@@ -1896,8 +1794,7 @@ def main(argv=None):
         st = session_state(session)
         extra = {}
         if args.fake:  # the fake stage keeps its place between steps, as the real one does
-            extra["fake_stage"] = {"pos": world.soniq.pos, "label_off": world.soniq.label_off,
-                                   "angles": world.soniq.angles, "machine": world.soniq.machine}
+            extra["fake_stage"] = {"pos": world.soniq.pos, "label_off": world.soniq.label_off}
         update_session(session, steps_run=st.get("steps_run", []) + [
             {"step": args.step, "at": datetime.now().isoformat(timespec="seconds")}], **extra)
 

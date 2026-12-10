@@ -253,46 +253,24 @@ def test_line_fit_slope_and_error():
 
 
 @pytest.mark.slow
-def test_tilted_array_is_measured_and_corrected(tmp_path):
-    """The fake array leans 4 deg in x and -3 deg in y. align reads the tilt back and sets SONIQ's
-    beam coordinates; at 65 mm on the new axis the I_PA matches an untilted array's."""
+def test_tilted_array_is_measured_and_flagged(tmp_path):
+    """The fake array leans 4 deg in x and -3 deg in y: align reads the tilt back and flags the
+    mount; a level array passes."""
     s = _script()
 
-    def ipa_at_65(name, tilt):
+    def align(name, tilt):
         sess = tmp_path / name
         common = ["--fake", "--session", str(sess), "--arm-delay-s", "0", "--refire-after-s", "0.01",
                   "--fake-tilt-deg", *tilt]
         s.main(["session", *common, "--water-temp-c", "22", "--water-do-mg-l", "3"])
         s.main(["align", *common])
-        s.main(["pickup", *common, "--pk-depths", "65", "--pk-records", "2"])
-        rows = s.read_csv(sess / "pickup" / "pickup.csv")
-        return json.loads((sess / "session.json").read_text()),             [r["ipa_clean"] for r in rows if r["records_averaged"] == 2][0]
+        return json.loads((sess / "session.json").read_text())
 
-    _, level = ipa_at_65("level", ["0", "0"])
-    st, tilted = ipa_at_65("tilted", ["4", "-3"])
+    assert align("level", ["0", "0"])["tilt_ok"]
+    st = align("tilted", ["4", "-3"])
     assert st["tilt"]["tilt_x_deg"] == pytest.approx(4.0, abs=0.2)
     assert st["tilt"]["tilt_y_deg"] == pytest.approx(-3.0, abs=0.2)
-    assert st["tilt_ok"] and st["beam_coordinates"]["applied"]
-    assert tilted == pytest.approx(level, rel=0.03)
-
-
-def test_fake_soniq_beam_coordinates_follow_the_tilted_axis():
-    """Beam coordinates in the fake SONIQ: a move along the new z axis drifts in machine x and y."""
-    from openlifu_verification.soniq_client import FakeSoniq, SoniqClient
-    fs = FakeSoniq(lambda t, p: np.zeros_like(t))
-    c = SoniqClient(fs)
-    with c:
-        c.move_abs(x=0.0, y=0.0, z=33.5)
-        c.set_beam_coordinates(1.0, 2.0)  # 1 deg about X, 2 deg about Y
-        c.set_position_label("x", 0.0)
-        c.set_position_label("y", 0.0)
-        c.set_position_label("z", 33.5)
-        c.move_abs(z=53.5)
-        assert c.position() == pytest.approx({"x": 0.0, "y": 0.0, "z": 53.5}, abs=1e-9)
-        assert fs.pos[0] == pytest.approx(20 * math.sin(math.radians(2)) * math.cos(math.radians(1)), abs=1e-3)
-        assert fs.pos[1] == pytest.approx(-20 * math.sin(math.radians(1)), abs=1e-3)
-        c.set_beam_coordinates(None)
-        assert fs.GetUseMachineCoordinates()
+    assert not st["tilt_ok"]
 
 
 def test_beam_centre_fits_the_main_lobe():
@@ -305,23 +283,10 @@ def test_beam_centre_fits_the_main_lobe():
 
 
 def test_tilt_decision():
-    """9 Dec bench: 0.39 +- 0.26 and 0.12 +- 0.41 deg is level within 1 deg; no correction needed."""
+    """Bench: 9 Dec 0.39 +- 0.26 / 0.12 +- 0.41 deg and 10 Dec 0.38 +- 0.07 / 0.23 +- 0.05 deg are level."""
     s = _script()
     t = lambda x, sx, y, sy: {"tilt_x_deg": x, "tilt_x_se_deg": sx, "tilt_y_deg": y, "tilt_y_se_deg": sy}
-    assert s.tilt_decision(t(0.39, 0.26, 0.12, 0.41))[:2] == (True, False)
-    assert s.tilt_decision(t(0.37, 0.23, 0.13, 0.26))[:2] == (True, False)  # 10:03 run: not clearly there
-    assert s.tilt_decision(t(1.7, 0.1, 1.2, 0.1))[:2] == (True, True)
-    assert s.tilt_decision(t(0.9, 0.5, 0.1, 0.1))[:2] == (False, False)
-    assert s.tilt_decision(t(6.0, 0.1, 0.0, 0.1))[:2] == (False, False)
-
-
-def test_soniq_angle_convention_is_read_from_the_stage():
-    from openlifu_verification.soniq_client import FakeSoniq, SoniqClient
-    s = _script()
-    fs = FakeSoniq(lambda t, p: np.zeros_like(t))
-    with SoniqClient(fs) as c:
-        c.move_abs(x=0.0, y=0.0, z=33.4)
-        conv = s.soniq_angle_convention(c, 33.4)
-        assert conv == {"x": ("Y", 1.0), "y": ("X", -1.0)}  # the fake's R = Ry(Y) Rx(X)
-        assert fs.GetUseMachineCoordinates()
-        assert c.position() == pytest.approx({"x": 0.0, "y": 0.0, "z": 33.4}, abs=1e-9)
+    assert s.tilt_decision(t(0.39, 0.26, 0.12, 0.41))[0]
+    assert s.tilt_decision(t(0.38, 0.07, 0.23, 0.05))[0]
+    assert not s.tilt_decision(t(1.7, 0.1, 1.2, 0.1))[0]   # a bad mount
+    assert not s.tilt_decision(t(0.9, 0.5, 0.1, 0.1))[0]   # too scattered to say

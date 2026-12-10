@@ -573,19 +573,13 @@ class SoniqClient:
         """Relabel the current position on ``axis`` (no motion), like Position / Apply."""
         self.call("SetPosition", self.axes.index(axis), float(value_mm))
 
-    def set_beam_coordinates(self, x_angle_deg: Optional[float], y_angle_deg: Optional[float] = 0.0) -> None:
-        """SONIQ's beam coordinate system (manual 13, p. 205; Search / Align Beam): axes rotated
-        ``x_angle_deg`` about X and ``y_angle_deg`` about Y from the machine axes, then in use.
-        ``None`` goes back to machine coordinates and zeroes the X/Y angles, so none are left
-        over in SONIQ's Coordinate Settings. The rotation about Z is left as it is."""
-        if x_angle_deg is None:
-            self.call("SetUseMachineCoordinates", True)
-            self.call("SetXAngle", 0.0)
-            self.call("SetYAngle", 0.0)
-            return
-        self.call("SetXAngle", float(x_angle_deg))
-        self.call("SetYAngle", float(y_angle_deg))
-        self.call("SetUseMachineCoordinates", False)
+    def use_machine_coordinates(self) -> None:
+        """SONIQ's machine axes, with its X/Y beam angles zeroed. VER-14 works in machine axes: beam
+        coordinates set through the DLL read back as set but do not tilt the stage's moves, and
+        SONIQ's own dialog still shows Machine Coordinates (bench, 10 Dec)."""
+        self.call("SetUseMachineCoordinates", True)
+        self.call("SetXAngle", 0.0)
+        self.call("SetYAngle", 0.0)
 
     # -- acquisition ------------------------------------------------
     def digitize_async(self) -> Future:
@@ -832,8 +826,6 @@ class FakeSoniq:
     def GetOrientationZAxis(self): return 2
     # pos is the physical stage position (what the field sees); SONIQ shows and
     # moves in labels, pos + label_off. SetPosition relabels without moving.
-    # In beam coordinates the labels are rotated: machine labels = R beam labels,
-    # with R = Ry(YAngle) Rx(XAngle) (the real SONIQ's convention is checked on the bench).
     angles = (0.0, 0.0)
     machine = True
 
@@ -844,33 +836,9 @@ class FakeSoniq:
     def SetYAngle(self, v): self.angles = (self.angles[0], float(v))
     def GetYAngle(self): return self.angles[1]
     def GetZAngle(self): return 0.0
-
-    def _R(self):
-        if self.machine:
-            return np.eye(3)
-        ax, ay = np.radians(self.angles)
-        rx = np.array([[1, 0, 0], [0, np.cos(ax), -np.sin(ax)], [0, np.sin(ax), np.cos(ax)]])
-        ry = np.array([[np.cos(ay), 0, np.sin(ay)], [0, 1, 0], [-np.sin(ay), 0, np.cos(ay)]])
-        return ry @ rx
-
-    def _labels(self):
-        return np.array([self.pos[i] + self.label_off.get(i, 0.0) for i in range(3)])
-
-    def GetPosition(self, i): return float((self._R().T @ self._labels())[i])
-
-    def SetPosition(self, i, v):
-        b = self._R().T @ self._labels()
-        b[i] = v
-        m = self._R() @ b
-        for j in range(3):
-            self.label_off[j] = m[j] - self.pos[j]
-
-    def PositionerMoveAbs(self, i, v):
-        b = self._R().T @ self._labels()
-        b[i] = v
-        m = self._R() @ b
-        for j in range(3):
-            self.pos[j] = m[j] - self.label_off.get(j, 0.0)
+    def GetPosition(self, i): return self.pos[i] + self.label_off.get(i, 0.0)
+    def SetPosition(self, i, v): self.label_off[i] = v - self.pos[i]
+    def PositionerMoveAbs(self, i, v): self.pos[i] = v - self.label_off.get(i, 0.0)
     def PositionerMoveRel(self, i, v): self.pos[i] += v
     # scope
     def GetScopeModel(self): return "PS5244A-fake"
