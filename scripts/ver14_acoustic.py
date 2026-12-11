@@ -510,7 +510,7 @@ def prepare_record(ctx: Ctx, *, duration_us: float, z_max_mm: float, train: bool
     lead = (ctx.preset.n_foci - 1) * ctx.args.train_interval_ms * 1e3 if train else 0.0
     sd.set_record(ctx.soniq, start_em_us=-20.0, stop_em_us=lead + duration_us + d_max + tof + 30.0,
                   transmit_delay_us=ctx.args.transmit_delay_us, freq_kHz=ctx.preset.frequency_khz,
-                  samples_per_cycle=TRAIN_SAMPLES_PER_CYCLE if train else 40)
+                  samples_per_cycle=ctx.args.train_samples_per_cycle if train else 40)
 
 
 def shot_timing(ctx: Ctx, k: int, h, duration_us: float) -> ShotTiming:
@@ -1737,6 +1737,8 @@ def build_parser():
     g.add_argument("--pulse-repeats", type=int, default=4, help="averaged records per pulse length")
     g.add_argument("--train-repeats", type=int, default=4, help="averaged records per point and mode")
     g.add_argument("--train-interval-ms", type=float, default=TRAIN_INTERVAL_MS)
+    g.add_argument("--train-samples-per-cycle", type=float, default=TRAIN_SAMPLES_PER_CYCLE,
+                   help="sampling of the whole-train record (25 = 200k points; SONIQ crashed on that, bench 11 Dec)")
     g.add_argument("--peak-repeats", type=int, default=4, help="averaged records at each focus peak")
     g.add_argument("--foci", default="1-16")
     g = p.add_argument_group("maps")
