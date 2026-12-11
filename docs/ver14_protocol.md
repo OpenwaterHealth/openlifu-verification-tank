@@ -12,7 +12,7 @@ is switching noise; clean window with measured margins near the array; no
 dithering), for Peter's review. Replaces the hand-run ONDA/SONIQ
 procedure (P14 in the VER-14 v5 draft) for everything measured with the
 hydrophone. The balance, mains, stability, pulse-timing, display and drive-log
-parts stay manual and are listed in [Manual parts](#manual-parts-unchanged).
+parts stay manual and are listed in [Manual parts](#7-manual-parts-after-the-script).
 
 Script: `scripts/ver14_acoustic.py`. Analysis: `openlifu_verification/ver14_analysis.py`.
 Templates: `docs/ver14_spec2_nominal.json`, `docs/ver14_uncertainty_budget.json`.
@@ -277,14 +277,24 @@ settings and timing of each), plots, and the maps' per-grid CSV files. Keep
 the whole folder with the test record. SONIQ's own PNP/PPP of each record are
 in the rows beside the cleaned values.
 
-## 7. Manual parts (unchanged)
+## 7. Manual parts (after the script)
 
-These stay as in the v5 draft: radiation-force balance power at 108/120/132 V
-mains (P_120 goes into `analyze --balance-power-w`), stability over a full
-treatment, pulse timing of the clinical sequence with the 15 V `lowv` preset
-on the hydrophone, the displayed values on Home, the console drive voltage
-from the treatment log, the pad temperature rise, and the leak and visual
-check of the face after immersion.
+Every step that needs a person comes after the script has aligned and
+mapped everything (Peter, 11 Dec), apart from mounting the array at the start,
+and except `analyze`, which runs last because it needs the balance power. In
+order:
+
+1. Pulse timing of the clinical sequence with the 15 V `lowv` preset, with the
+   hydrophone back at the centre-focus peak, recorded on the timing
+   oscilloscope.
+2. On the radiation-force balance: the console drive voltage from the
+   treatment log, power at 120 V mains (P_120 goes into
+   `analyze --balance-power-w`), stability over a full treatment, and the
+   balance-linearity runs. Mains variation is shown by analysis of the
+   external medical-grade 24 V supply's datasheet, not by test.
+3. The leak and visual check of the face and housing after all immersion.
+4. `analyze`, then effective intensity from balance power, and the displayed
+   values on Home.
 
 ## 8. Bench instructions
 
