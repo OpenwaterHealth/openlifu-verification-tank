@@ -80,7 +80,7 @@ _spec.loader.exec_module(sd)
 from openlifu_verification.preset_foci import (  # noqa: E402
     BUNDLED_PRESET, BUNDLED_PRESET_SOURCE, arrival_timing_us, axis_preset, element_positions_mm, fit_foci,
     load_preset)
-from openlifu_verification.pulse_align import estimate_lag_samples  # noqa: E402
+from openlifu_verification.pulse_align import estimate_lag_samples, shift_trace  # noqa: E402
 from openlifu_verification.soniq_client import SoniqClient, SoniqError, Waveform, capture_shot  # noqa: E402
 from openlifu_verification.soniq_shot import (  # noqa: E402
     MIN_WINDOW_CYCLES, PRE_EMISSION_GUARD_US, ShotTiming, analyze_shot, averaging_gain, bandpass, drift_fit,
@@ -945,11 +945,10 @@ def step_pulse(parts, args, step: Step):
     for d in args.pulse_lengths_us:
         prepare_record(ctx, duration_us=d, z_max_mm=40.0)
         rows = take(ctx, 1, duration_us=d, repeats=args.pulse_repeats, label=f"pulse_{d:g}us", plot=True)
-        # The mean of the records (each already averaged by SONIQ) lowers the pickup further.
-        recs = step.records[-args.pulse_repeats:]
-        n_s = min(len(v) for v in recs)
-        mean_wf = replace(ctx.last_wf, volts=np.mean([np.asarray(v[:n_s], float) for v in recs], axis=0),
-                          soniq_params={})
+        # The mean of the records (each already averaged by SONIQ) lowers the pickup further; the
+        # records are lined up on the sound first, or the trigger jitter cancels part of it.
+        recs = aligned_records(step.records[-args.pulse_repeats:], step.meta[-args.pulse_repeats:])
+        mean_wf = replace(ctx.last_wf, volts=np.mean(recs, axis=0), soniq_params={})
         timing = ShotTiming(**step.meta[-1]["timing"])
         mrow, arrays, mres = _analyze(ctx, mean_wf, timing, {"label": f"pulse_{d:g}us_mean"})
         s = {"duration_us": timing.duration_us, "isppa_w_cm2": median_of(rows, "isppa_w_cm2"),
@@ -963,13 +962,20 @@ def step_pulse(parts, args, step: Step):
     for s in summary:
         s["isppa_vs_longest_pct"] = 100 * (s["isppa_w_cm2"] / ref["isppa_w_cm2"] - 1)
         s["em_vs_clean_pct"] = 100 * (s["isppa_em_w_cm2"] / s["isppa_w_cm2"] - 1)
-    fit = pulse_length_fit([s["duration_us"] for s in summary], [s["pii_w_cm2_us"] for s in summary],
+    # Pulses shorter than --pulse-steady-min-us do not reach the steady body (bench 11 Dec: 20 us,
+    # 8 cycles, read 37 % low); they are reported, not judged or fitted.
+    steady = [s for s in summary if s["duration_us"] >= args.pulse_steady_min_us]
+    fit = pulse_length_fit([s["duration_us"] for s in steady], [s["pii_w_cm2_us"] for s in steady],
                            clinical_us=preset.pulse_length_us)
-    for s, res in zip(summary, fit["residual_pct"]):
+    for s in summary:
+        s["pii_residual_pct"] = float("nan")
+    for s, res in zip(steady, fit["residual_pct"]):
         s["pii_residual_pct"] = res
+    for s in summary:
         logger.info("  %6g us: body ISPPA %.4g W/cm2 (%+.1f %% vs %g us), emission-window %+.1f %%, PII %.4g "
                     "W/cm2 us (%+.2f %% off the line)", s["duration_us"], s["isppa_w_cm2"],
-                    s["isppa_vs_longest_pct"], ref["duration_us"], s["em_vs_clean_pct"], s["pii_w_cm2_us"], res)
+                    s["isppa_vs_longest_pct"], ref["duration_us"], s["em_vs_clean_pct"], s["pii_w_cm2_us"],
+                    s["pii_residual_pct"])
     # Drift through the longest pulse, from the mean record's emission window.
     timing, arrays = last
     t_env, i_env = intensity_envelope(arrays["t_us"], arrays["p_filt_mpa"], timing,
@@ -996,16 +1002,17 @@ def step_pulse(parts, args, step: Step):
         "the hydrophone cannot bound drift over the clinical pulse; the balance (clinical pulse) does",
         ref["duration_us"], drift["drift_pct_per_ms"], drift["drift_se_pct_per_ms"], change,
         drift.get("span_us", 0.0), preset.pulse_length_us / 1000.0, drift["clinical_mean_bound_pct"])
-    ok_i = all(abs(s["isppa_vs_longest_pct"]) <= 3 for s in summary)
-    ok_line = len(summary) >= 3 and all(abs(r) <= 2 for r in fit["residual_pct"])
+    ok_i = all(abs(s["isppa_vs_longest_pct"]) <= 3 for s in steady)
+    ok_line = len(steady) >= 3 and all(abs(r) <= 2 for r in fit["residual_pct"])
     logger.info("pulse fit: body I_PA %.4g W/cm2, shortfall %.2f us; over the clinical %g us pulse the mean I_PA "
                 "is %.4f x the body (%.4g W/cm2), if the pulse stays steady", fit["body_ipa_w_cm2"],
                 fit["shortfall_us"], fit["clinical_us"], fit["clinical_ipa_factor"], fit["clinical_ipa_w_cm2"])
     freq = working_frequency(step)
     ok = ok_i and ok_line and not drift_seen
     (logger.info if ok else logger.error)(
-        "pulse-length check %s: body intensity within 3 %% across lengths: %s; PII on a straight line within 2 %% "
-        "(3+ lengths): %s; no drift over %g %% through the longest pulse: %s", "OK" if ok else "CHECK", ok_i,
+        "pulse-length check %s (lengths from %g us): body intensity within 3 %% across lengths: %s; PII on a straight line within 2 %% "
+        "(3+ lengths): %s; no drift over %g %% through the longest pulse: %s", "OK" if ok else "CHECK",
+        args.pulse_steady_min_us, ok_i,
         ok_line, args.pulse_drift_limit_pct, not drift_seen)
     f_ok = 360 <= freq["frequency_khz"] <= 440
     (logger.info if f_ok else logger.error)("acoustic working frequency %.2f kHz over %d cycles (360-440 kHz)",
@@ -1042,6 +1049,22 @@ def working_frequency(step: Step) -> dict:
         return {"frequency_khz": float("nan"), "cycles": 0, "n_records": 0}
     return {"frequency_khz": float(np.median(est)), "spread_khz": float(np.ptp(est)), "cycles": int(cycles),
             "n_records": len(est)}
+
+
+def aligned_records(recs, meta, max_shift: int = 20) -> list[np.ndarray]:
+    """The records shifted onto the first one by the sound's arrival, cut to the shortest.
+    The trigger jitters by about 150 ns rms on the bench (11 Dec, 22 deg at 400 kHz), so a
+    plain mean of records cancels part of the sound (I_PA about 13 % low with 4 records)."""
+    n_s = min(len(v) for v in recs)
+    tm = meta[0]["timing"]
+    t = meta[0]["t_first_us"] + np.arange(n_s) * meta[0]["dt_us"]
+    w = (t >= tm["first_arrival_us"] - 2.0) & (t <= tm["last_arrival_us"] + tm["duration_us"] + 5.0)
+    ref = np.asarray(recs[0][:n_s], float)
+    out = []
+    for r in recs:
+        r = np.asarray(r[:n_s], float)
+        out.append(shift_trace(r, estimate_lag_samples(r[w], ref[w], max_shift=max_shift)))
+    return out
 
 
 def record_lags_ns(step: Step, n: int) -> np.ndarray:
@@ -1288,7 +1311,8 @@ def step_pickup(parts, args, step: Step):
         soniq.move_abs(x=focus1.x_mm, y=focus1.y_mm, z=float(z))
         prepare_record(ctx, duration_us=d, z_max_mm=float(z) + 3.0)
         take(ctx, 1, duration_us=d, repeats=R, label=f"pk_z{z:g}", plot=True)
-        recs, meta = step.records[-R:], step.meta[-R:]
+        meta = step.meta[-R:]
+        recs = aligned_records(step.records[-R:], meta)  # lined up on the sound (trigger jitter)
         timing = ShotTiming(**meta[0]["timing"])
         n_s = min(len(v) for v in recs)
         t = meta[0]["t_first_us"] + np.arange(n_s) * meta[0]["dt_us"]
@@ -1747,6 +1771,8 @@ def build_parser():
     g.add_argument("--pulse-lengths-us", type=float, nargs="+", default=[20.0, 50.0, 100.0, 200.0, 500.0])
     g.add_argument("--pulse-drift-limit-pct", type=float, default=1.0,
                    help="largest I_PA change through the longest pulse before it counts as drift")
+    g.add_argument("--pulse-steady-min-us", type=float, default=50.0,
+                   help="shortest pulse judged and fitted; shorter ones are reported only")
     g.add_argument("--pulse-repeats", type=int, default=4, help="averaged records per pulse length")
     g.add_argument("--train-repeats", type=int, default=4, help="averaged records per point and mode")
     g.add_argument("--train-interval-ms", type=float, default=TRAIN_INTERVAL_MS)
