@@ -828,6 +828,16 @@ def step_align(parts, args, step: Step):
     soniq.set_position_label("y", 0.0)
     logger.info("align: focus-1 peak at SONIQ x %.3f, y %.3f, z %.2f mm; x/y relabelled 0, 0 there",
                 peak["x"], peak["y"], peak["z"])
+    if args.skip_tilt:
+        st = session_state(Path(args.session))
+        if "tilt" not in st:
+            raise SystemExit("--skip-tilt needs a tilt from an earlier align of this mounting; run align without it")
+        logger.info("align: tilt not re-measured (--skip-tilt); keeping this mounting's earlier result "
+                    "(%+.2f deg in x, %+.2f deg in y, %s)", st["tilt"]["tilt_x_deg"], st["tilt"]["tilt_y_deg"],
+                    "OK" if st.get("tilt_ok", True) else "CHECK")
+        update_session(Path(args.session), focus1_peak_z_mm=peak["z"])
+        step.json("align.json", {"peak_before_relabel": peak, "tilt": st["tilt"], "tilt_skipped": True})
+        return
     # Tilt: foci steered onto the array axis at several depths with focus 1's elements. Each
     # one's lateral peak at its own focal depth lies on the axis, so a straight line through
     # them (and the focus-1 peak) gives the axis direction in SONIQ's machine axes.
@@ -1726,6 +1736,9 @@ def build_parser():
     g = p.add_argument_group("align, pulse, train, peaks")
     g.add_argument("--align-half-mm", type=float, default=6.0)
     g.add_argument("--align-from-here", action="store_true", help="start the search at the current x/y")
+    g.add_argument("--skip-tilt", action="store_true",
+                   help="re-find the focus-1 peak only and keep the tilt from an earlier align of the same mounting "
+                        "(after a SONIQ restart; not after re-mounting the array)")
     g.add_argument("--tilt-depths-mm", type=float, nargs="+", default=[25.0, 40.0, 55.0],
                    help="on-axis foci (focus 1's elements, steered) whose lateral peaks give the tilt")
     g.add_argument("--tilt-half-mm", type=float, default=4.0, help="lateral scan half-width for the tilt foci")
