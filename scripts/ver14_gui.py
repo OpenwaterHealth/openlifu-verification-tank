@@ -266,7 +266,10 @@ class Ver14RunningDialog(RunningDialog):
         if rehearsal:
             self.setWindowTitle("VER-14 acoustic output -- Running  [REHEARSAL]")
         self._stage = StageProgress()
-        self.resize(720, 420)
+        # No gate tracker here: give the log the room.
+        self.terminal.setMinimumHeight(220)
+        self.terminal.setMaximumHeight(16777215)
+        self.resize(760, 460)
 
     def _on_raw_log(self, raw: str) -> None:
         f = self._stage.feed(raw)
@@ -496,7 +499,7 @@ class Ver14Form(QDialog):
         layout.addWidget(files)
         layout.addWidget(self.problems_label)
         layout.addLayout(buttons)
-        self.resize(640, 0)
+        self.resize(760, 0)
 
     # --- layout helpers ---
     @staticmethod
