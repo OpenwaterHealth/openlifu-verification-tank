@@ -1765,7 +1765,7 @@ def step_maps(parts, args, step: Step):
     by_n = {int(k): v for k, v in (st.get("seconds_per_record_by_averages") or {}).items()}
     sps = (st.get("seconds_per_train_record") if train else by_n.get(ctx.averages)) or \
         (float(st.get("seconds_per_record") or SECONDS_PER_RECORD) + ctx.fire_period_s())
-    sps = float(sps) + 0.15  # + the move
+    sps = float(sps) + 2.5  # + the move and analysis (bench, 14 Dec: 7.6 s a point against 4.7 s a record)
     logger.info("maps (%s mode, %d averages): %s, %s; %d points (%d with a 1-3 cycle clean window), about %d "
                 "records, about %.1f h", args.mode, ctx.averages, ", ".join(grids),
                 "all foci per record" if train else f"{len(foci)} foci", n_pts, n_short, n_rec, n_rec * sps / 3600)
@@ -1796,20 +1796,27 @@ def step_maps(parts, args, step: Step):
             ctx.vdiv = args.vdiv
             ctx.set_vdiv(ctx.vdiv)
             t0, buf, n_done = time.perf_counter(), [], 0
+            t_move = t_rec = 0.0
             step.records, step.meta = [], []
             for i, p in todo:
+                tm = time.perf_counter()
                 soniq.move_abs(**p)
+                t_move += time.perf_counter() - tm
                 keep = keep_every > 0 and i % keep_every == 0
                 extra = {"grid": g, "point": i}
-                buf += take_point(ctx, k, p, duration_us=d, label=g, keep=keep, extra=extra)
+                rows = take_point(ctx, k, p, duration_us=d, label=g, keep=keep, extra=extra)
+                t_rec += float(rows[0]["record_s"]) if rows else 0.0
+                buf += rows
                 n_done += 1
                 if len(buf) >= 50 * (preset.n_foci if train else 1):
                     write_csv(csv_path, buf, append=True)
                     buf = []
                 if n_done % 100 == 0:
                     el = time.perf_counter() - t0
-                    logger.info("maps: %s: %d/%d points, %.1f min left", stem, n_done, len(todo),
-                                el / n_done * (len(todo) - n_done) / 60)
+                    logger.info("maps: %s: %d/%d points, %.1f min left; per point %.2f s: move %.2f, arm to record and "
+                                "fetch %.2f, analysis %.2f", stem, n_done, len(todo),
+                                el / n_done * (len(todo) - n_done) / 60, el / n_done, t_move / n_done,
+                                t_rec / n_done, (el - t_move - t_rec) / n_done)
             write_csv(csv_path, buf, append=True)
             if step.records:
                 n = len(list(step.path.glob(f"{stem}_records*.npz")))

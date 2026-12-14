@@ -560,8 +560,13 @@ class SoniqClient:
         return {k: self.call("GetPosition", i) for k, i in (("x", a.x), ("y", a.y), ("z", a.z))}
 
     def move_abs(self, **target_mm: float) -> dict:
+        """Move the axes that are not already at their target (within 1 um). Each
+        PositionerMoveAbs blocks through its own start and settle even for a zero move, so a
+        map point, which changes one axis, makes one move instead of three."""
+        here = self.position()
         for k, v in target_mm.items():
-            self.call("PositionerMoveAbs", self.axes.index(k), float(v))
+            if abs(float(v) - float(here[k])) > 1e-3:
+                self.call("PositionerMoveAbs", self.axes.index(k), float(v))
         return self.position()
 
     def move_rel(self, **delta_mm: float) -> dict:
@@ -647,6 +652,9 @@ class SoniqClient:
         return {"position_mm": pos, "columns": cols}
 
 
+_LATE_ARMS = 0  # records that needed a refire, this process
+
+
 def capture_shot(soniq: SoniqClient, fire: Callable[[], None], *, arm_delay_s: float = 0.2,
                  refire_after_s: float = 0.5, max_fires: int = 8, max_rearms: int = 3,
                  timeout_s: float = 10.0) -> tuple[Waveform, dict]:
@@ -692,8 +700,12 @@ def capture_shot(soniq: SoniqClient, fire: Callable[[], None], *, arm_delay_s: f
             raise SoniqError(f"no record after {len(fire_times)} fires") from e
         fires_this_arm = len(fire_times) - fires_before
         if fires_this_arm > 1:
-            logger.info("scope armed late: this record needed %d fires (%.1f s after arming)",
-                        fires_this_arm, fire_times[-1] - t_arm)
+            global _LATE_ARMS
+            _LATE_ARMS += 1
+            (logger.info if _LATE_ARMS in (1, 10, 100, 1000) else logger.debug)(
+                "scope armed late: this record needed %d fires (%.1f s after arming)%s", fires_this_arm,
+                fire_times[-1] - t_arm, f"; {_LATE_ARMS} records so far (shown at 1, 10, 100, 1000)"
+                if _LATE_ARMS > 1 else "")
         reason = None
         wf = None
         if soniq.waveform_points() <= 0:

@@ -105,13 +105,23 @@ def load_preset(path: Optional[str | Path] = None) -> Preset:
                   delays_s=delays, apodization=apod)
 
 
+# The array fixture on the AIMS tank holds the array turned a quarter turn: the array's +x
+# runs along SONIQ's -y (bench, 14 Dec: preset focus 2 at array (3.35, 0) was found at SONIQ
+# (0.25, -3.09)). Every array is mounted the same way, so the turn is fixed here; element
+# positions, and so every focus, steered axis and arrival time, come out in SONIQ's frame.
+ARRAY_XY_TO_SONIQ = np.array([[0.0, 1.0], [-1.0, 0.0]])  # [x_s, y_s] = M @ [x_a, y_a]
+
+
 def element_positions_mm(transducer_json: Optional[str | Path] = None) -> np.ndarray:
-    """Element centres (mm, array frame) in transmitter-channel order (sorted by pin)."""
+    """Element centres (mm, SONIQ frame as mounted, see ARRAY_XY_TO_SONIQ) in transmitter-channel
+    order (sorted by pin)."""
     t = json.loads(Path(transducer_json or _TRANSDUCER_1X).read_text(encoding="utf-8"))
     els = t["elements"] if "elements" in t else t["modules"][0]["elements"]
     pos = np.array([el["position"] for el in els], dtype=float)
     pins = np.array([el.get("pin", i + 1) for i, el in enumerate(els)])
-    return pos[np.argsort(pins)]
+    pos = pos[np.argsort(pins)]
+    pos[:, :2] = pos[:, :2] @ ARRAY_XY_TO_SONIQ.T
+    return pos
 
 
 def fit_foci(preset: Preset, positions_mm: Optional[np.ndarray] = None,

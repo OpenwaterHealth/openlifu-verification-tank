@@ -35,10 +35,11 @@ def test_released_preset_is_centre_plus_ring_of_15_at_3_35_mm_35_mm():
     assert [f.z_mm for f in ring] == pytest.approx([35.0] * 15, abs=0.01)
     ang = np.degrees(np.unwrap([math.atan2(f.y_mm, f.x_mm) for f in ring]))
     assert np.diff(ang) == pytest.approx([24.0] * 14, abs=0.01)
-    assert (ring[0].x_mm, ring[0].y_mm) == pytest.approx((3.35, 0.0), abs=0.005)
+    # array (3.35, 0) as mounted: SONIQ (0, -3.35)
+    assert (ring[0].x_mm, ring[0].y_mm) == pytest.approx((0.0, -3.35), abs=0.005)
 
 
-def test_mirror_partners_pair_foci_across_y():
+def test_mirror_partners_pair_foci_across_the_array_x_axis():
     p = va.mirror_partners(load_preset())
     assert p[1] == 1 and p[2] == 2
     assert p[3] == 16 and p[9] == 10
