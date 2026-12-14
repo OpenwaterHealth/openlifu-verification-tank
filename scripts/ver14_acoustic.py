@@ -1637,18 +1637,32 @@ def step_timing(parts, args, step: Step):
            "nominal_pulse_length_ms": D / 1e3, "nominal_interval_ms": T / 1e3,
            "nominal_train_length_ms": train_us / 1e3, "nominal_pulses": tp.n_foci}
     recs = {}
-    for name, stop_us, spc, bin_us in (("pulses", 4 * T + D + 5000.0, args.timing_spc_pulses, 250.0),
-                                       ("train", train_us + 20000.0, args.timing_spc_train, 2000.0)):
-        sd.set_record(soniq, start_em_us=-5000.0, stop_em_us=stop_us, transmit_delay_us=args.transmit_delay_us,
+    # The console's trigger output marks every pulse (bench, 14 Dec: a train record armed late
+    # started at pulse 5 and held 12). The whole-train record therefore starts one interval
+    # before its trigger: a burst there means the trigger was not the first pulse, and the
+    # record is taken again. Long records arm slowly (6.5 s seen), so the arm delay is long.
+    for name, start_us, stop_us, spc, bin_us in (
+            ("pulses", -5000.0, 4 * T + D + 5000.0, args.timing_spc_pulses, 250.0),
+            ("train", -(T + 20000.0), train_us + 20000.0, args.timing_spc_train, 2000.0)):
+        sd.set_record(soniq, start_em_us=start_us, stop_em_us=stop_us, transmit_delay_us=args.transmit_delay_us,
                       freq_kHz=tp.frequency_khz, samples_per_cycle=spc)
-        wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.arm_delay_s,
-                               refire_after_s=train_us / 1e6 + 1.0, max_fires=3, timeout_s=train_us / 1e6 + 15.0)
-        t = wf.time_from_trigger_us() - args.transmit_delay_us
-        bursts = burst_edges(t, wf.volts, bin_us)
-        recs[name] = bursts
-        step.add_shot(wf, {"label": f"timing_{name}", "dt_us": wf.dt_us, "capture": cap,
-                           "t_first_us": float(t[0]), "bursts": bursts})
-        logger.info("timing %s record: %d whole bursts, %.1f us per sample", name, len(bursts), wf.dt_us)
+        for attempt in range(1, 4):
+            wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.timing_arm_delay_s,
+                                   refire_after_s=train_us / 1e6 + 2.0, max_fires=3,
+                                   timeout_s=args.timing_arm_delay_s + 3 * (train_us / 1e6 + 2.0) + 5.0)
+            t = wf.time_from_trigger_us() - args.transmit_delay_us
+            bursts = burst_edges(t, wf.volts, bin_us)
+            step.add_shot(wf, {"label": f"timing_{name}", "dt_us": wf.dt_us, "capture": cap,
+                               "t_first_us": float(t[0]), "bursts": bursts, "attempt": attempt})
+            first_ok = bool(bursts) and bursts[0][0] > -0.5 * T
+            if name == "pulses" or first_ok:
+                break
+            logger.warning("timing train record %d: a burst before the trigger (or none), so the trigger was not "
+                           "the first pulse; taking it again", attempt)
+        if name == "train" and not first_ok:
+            bursts = []  # no record starting at the first pulse: the count is not measured
+        recs[name] = [b for b in bursts if b[0] > -0.5 * T] if name == "train" else bursts
+        logger.info("timing %s record: %d whole bursts, %.1f us per sample", name, len(recs[name]), wf.dt_us)
     soniq.idle()
     b = recs["pulses"]
     if len(b) >= 2:
@@ -2026,6 +2040,8 @@ def build_parser():
     g = p.add_argument_group("timing")
     g.add_argument("--timing-preset", default=None,
                    help="the research lowv preset (default: beside the clinical one in the release package)")
+    g.add_argument("--timing-arm-delay-s", type=float, default=8.0,
+                   help="wait after arming before firing, for the long timing records (bench: 6.5 s needed)")
     g.add_argument("--timing-spc-pulses", type=float, default=0.3,
                    help="samples per carrier cycle over the few-pulse record (about 120 kS/s, 60k points)")
     g.add_argument("--timing-spc-train", type=float, default=0.0377,
