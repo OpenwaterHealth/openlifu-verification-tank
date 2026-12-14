@@ -1638,30 +1638,35 @@ def step_timing(parts, args, step: Step):
            "nominal_train_length_ms": train_us / 1e3, "nominal_pulses": tp.n_foci}
     recs = {}
     # The console's trigger output marks every pulse (bench, 14 Dec: a train record armed late
-    # started at pulse 5 and held 12). The whole-train record therefore starts one interval
-    # before its trigger: a burst there means the trigger was not the first pulse, and the
-    # record is taken again. Long records arm slowly (6.5 s seen), so the arm delay is long.
+    # started at pulse 5 and held 12). A record that starts at the first pulse holds the whole
+    # train, so the whole-train record runs one interval past the train's end (a 17th pulse
+    # would show) and is taken again until it holds the full count. A record that starts one
+    # interval before the trigger came back as NaN from SONIQ (14 Dec), so none is used. Long
+    # records arm slowly (6.5 s seen), so the arm delay is long, and a retake waits for the
+    # train in progress to end.
     for name, start_us, stop_us, spc, bin_us in (
             ("pulses", -5000.0, 4 * T + D + 5000.0, args.timing_spc_pulses, 250.0),
-            ("train", -(T + 20000.0), train_us + 20000.0, args.timing_spc_train, 2000.0)):
+            ("train", -5000.0, train_us + T + 20000.0, args.timing_spc_train, 2000.0)):
         sd.set_record(soniq, start_em_us=start_us, stop_em_us=stop_us, transmit_delay_us=args.transmit_delay_us,
                       freq_kHz=tp.frequency_khz, samples_per_cycle=spc)
         for attempt in range(1, 4):
+            if attempt > 1:
+                time.sleep(train_us / 1e6 + 1.0)
             wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.timing_arm_delay_s,
                                    refire_after_s=train_us / 1e6 + 2.0, max_fires=3,
                                    timeout_s=args.timing_arm_delay_s + 3 * (train_us / 1e6 + 2.0) + 5.0)
             t = wf.time_from_trigger_us() - args.transmit_delay_us
-            bursts = burst_edges(t, wf.volts, bin_us)
+            finite = bool(np.isfinite(wf.volts).all())
+            bursts = burst_edges(t, wf.volts, bin_us) if finite else []
             step.add_shot(wf, {"label": f"timing_{name}", "dt_us": wf.dt_us, "capture": cap,
                                "t_first_us": float(t[0]), "bursts": bursts, "attempt": attempt})
-            first_ok = bool(bursts) and bursts[0][0] > -0.5 * T
-            if name == "pulses" or first_ok:
+            whole = finite and (name == "pulses" or len(bursts) >= tp.n_foci)
+            if whole:
                 break
-            logger.warning("timing train record %d: a burst before the trigger (or none), so the trigger was not "
-                           "the first pulse; taking it again", attempt)
-        if name == "train" and not first_ok:
-            bursts = []  # no record starting at the first pulse: the count is not measured
-        recs[name] = [b for b in bursts if b[0] > -0.5 * T] if name == "train" else bursts
+            logger.warning("timing %s record %d: %s; taking it again", name, attempt,
+                           "SONIQ returned no numbers" if not finite else
+                           f"{len(bursts)} pulses, so the trigger was a later pulse of the train")
+        recs[name] = bursts
         logger.info("timing %s record: %d whole bursts, %.1f us per sample", name, len(recs[name]), wf.dt_us)
     soniq.idle()
     b = recs["pulses"]
