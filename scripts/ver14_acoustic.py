@@ -1892,7 +1892,8 @@ def run_all(argv: list[str], args) -> None:
             rest.append(a)
     for name in RUN_STEPS:
         st = session_state(session)
-        if name in ("session", "depth", "align") and name in st.get("steps_ok", []):
+        passed = {"session": True, "depth": st.get("depth_ok"), "align": st.get("tilt_ok")}.get(name)
+        if name in ("session", "depth", "align") and name in st.get("steps_ok", []) and passed:
             logger.info("run: %s already done in this session; skipped", name)
         else:
             logger.info("run: ---- %s", name)
