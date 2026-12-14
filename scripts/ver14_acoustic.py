@@ -1850,6 +1850,9 @@ METHOD_KEYS = ("acq_ok", "seconds_per_record", "seconds_per_record_by_averages",
 
 def import_method(session: Path, method_dir: Path) -> None:
     """Copy the method-validation results the run relies on into this session."""
+    if not (method_dir / "session.json").exists():
+        raise SystemExit(f"--method-session {method_dir}: no session.json there. Give the folder of the session "
+                         "where rfcheck, pickup, pulse and train were run (on this PC, e.g. runs\\ver14\\<name>)")
     m = session_state(method_dir)
     missing = [k for k in ("clean_start_margin_us", "rfcheck_ok", "emission_window_spread_pct", "shortfall_us",
                            "train_check_ok") if k not in m]
