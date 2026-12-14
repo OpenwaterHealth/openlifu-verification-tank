@@ -58,7 +58,7 @@ One sample (one array on one console). The number of samples is set by the sampl
 | 1 | Water | Fill the tank with deionized water and degas it. Measure the dissolved oxygen and the water temperature; record both. | DO ≤ 4 mg/L; temperature 19–25 °C. |
 | 2 | Water stable | Wait 30 min and measure the temperature again; record it. | Within ±1 °C of the first reading. |
 | 3 | Mount array | Fit the array face down in the array fixture (figure 1), face no more than 10 mm under the water. Shine a light across the face and look for bubbles; wipe any away with a gloved finger. | Array square in the fixture; face immersed; no bubbles. |
-| 4 | Cable | Connect: hydrophone (through its preamplifier, if fitted) to PicoScope channel A; the console's trigger output to PicoScope channel B; the PicoScope and the console to the AIMS PC by USB; the console to its power supply (figure 2). | Cables as listed. |
+| 4 | Cable | Connect: hydrophone directly to PicoScope channel A (no preamplifier); the console's trigger output to PicoScope channel B; the PicoScope and the console to the AIMS PC by USB; the console to its power supply (figure 2). | Cables as listed. |
 | 5 | Power | Switch the console on. Do not start the Valdara application on the AIMS PC. | Console power indicator on. |
 | 6 | Start SONIQ | Start SONIQ. Load the hydrophone calibration file (Setup > Measurement Setup > Load Text). Set: channel A probe 1×, Invert off, Subtract mean off, PicoScope resolution 14 bits; trigger source channel B, rising edge, 0.5 V. | Calibration loaded; settings as listed. |
 | 7 | Position hydrophone | Jog the hydrophone until its tip is under the centre of the array face, about 35 mm from it, by eye and ruler. | Tip under the face centre, about 35 mm away. |
@@ -68,8 +68,7 @@ One sample (one array on one console). The number of samples is set by the sampl
 | 11 | Start the run | Type the run command with operator initials, water temperature and DO (Bench instructions), and press Enter. | Within a minute the script prints the console and array serial numbers and firmware versions; record them. |
 | 12 | Wait for the run | Leave the tank alone while the script runs its stages (table below, about 3.5 h). Do not move the stage in SONIQ. | The last line reads 'run complete'; no error lines. If the script stops on a set-up check, do what its message says and type the same run command again; it resumes. |
 | 13 | Remove array | Switch the console off. Raise the array out of the tank and dry it. Inspect the face and housing. | No water inside; no damage. |
-| 14 | Open report | Open analysis
-eport.md in the session folder. Record the report's file name and time in the test record. | Report present, with the serial numbers recorded at 'Start the run'. |
+| 14 | Open report | Open analysiseport.md in the session folder. Record the report's file name and time in the test record. | Report present, with the serial numbers recorded at 'Start the run'. |
 | 15 | Check A1 | In the report's acceptance table, read row A1: Pulse length. Record the value. | Result 'pass': 50 ms ± 1 %. |
 | 16 | Check A2 | In the report's acceptance table, read row A2: Pulse interval. Record the value. | Result 'pass': 100 ms ± 1 %. |
 | 17 | Check A3 | In the report's acceptance table, read row A3: Train length, first pulse start to last pulse end. Record the value. | Result 'pass': 1550 ms ± 1 %. |
