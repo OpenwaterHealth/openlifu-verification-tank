@@ -549,7 +549,7 @@ class RunningDialog(QDialog):
         hfont.setBold(True)
         self.header_label.setFont(hfont)
 
-        self.section_label = QLabel("Current phase: preparing…")
+        self.section_label = QLabel("Current phase: preparing\u2026")
         self.section_label.setProperty("role", "subtle")
 
         # Chunky progress bar so it reads at a glance from across
@@ -628,9 +628,9 @@ class RunningDialog(QDialog):
     def _on_abort_clicked(self) -> None:
         self._aborting = True
         self.abort_button.setEnabled(False)
-        self.abort_button.setText("Aborting…")
+        self.abort_button.setText("Aborting\u2026")
         self.section_label.setText(
-            "Abort requested – stopping…"
+            "Abort requested \u2013 stopping\u2026"
         )
         self.abort_requested.emit()
 
@@ -676,10 +676,10 @@ class RunningDialog(QDialog):
         done_s = (self._phase_starts[self._phase_idx]
                   + min(in_phase, phase.seconds))
         self.progress.setValue(int(100 * done_s / self._total_s))
-        text = f"%p%   ·   elapsed {_fmt_duration(now - self._t_start)}"
+        text = f"%p%   \u00b7   elapsed {_fmt_duration(now - self._t_start)}"
         if self._phase_idx < len(self._phases) - 1:
             remaining = max(phase.seconds - in_phase, 0.0) + (
                 self._total_s - self._phase_starts[self._phase_idx]
                 - phase.seconds)
-            text += f"   ·   ~{_fmt_duration(remaining)} remaining"
+            text += f"   \u00b7   ~{_fmt_duration(remaining)} remaining"
         self.progress.setFormat(text)
