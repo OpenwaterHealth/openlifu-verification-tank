@@ -287,6 +287,10 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
               "water_temp_c", "water_temp_est_c", "water_do_mg_l", "array_serial"):
         if k in st:
             res[k] = st[k]
+    tm = st.get("timing") or {}
+    for k in ("pulse_length_ms", "pulse_interval_ms", "train_length_ms", "pulses_per_train"):
+        if tm.get(k) is not None:
+            res[f"timing_{k}"] = tm[k]
     if "frequency" in st:
         res["frequency_khz"] = st["frequency"]["frequency_khz"]
 
@@ -452,6 +456,8 @@ def acceptance(res: dict, spec2: dict, budget: dict | None) -> list[dict]:
     rows = []
     u_table = (budget or {}).get("expanded_uncertainty_k2", {})
     for it in spec2["items"]:
+        if it.get("ver") == "balance" and res.get("i_e_balance_w_cm2") is None:
+            continue  # judged in the radiation-force balance VER, from this report's ERA-equivalent
         v = res.get(it["key"])
         u_spec = u_table.get(it.get("uncertainty", ""), {})
         u = float("nan")
@@ -462,7 +468,7 @@ def acceptance(res: dict, spec2: dict, budget: dict | None) -> list[dict]:
             nom = it["nominal"]
             tol = nom * it["tol_pct"] / 100.0 if "tol_pct" in it else it["tol_abs"]
             lo, hi = nom - tol, nom + tol
-        row = {"item": it["id"], "requirement": it["label"], "key": it["key"], "value": v, "unit": it.get("unit", ""),
+        row = {"row": f"A{len(rows) + 1}", "item": it["id"], "requirement": it["label"], "key": it["key"], "value": v, "unit": it.get("unit", ""),
                "min": lo, "max": hi, "U_k2": u, "rule": it.get("rule", "simple"), "source": it.get("source", "")}
         if v is None or not np.isfinite(v):
             row["result"] = "not measured"
@@ -549,16 +555,25 @@ def _fmt(v, nd=4):
 
 
 def report(res: dict, st: dict, spec2: dict | None, budget: dict | None) -> str:
-    L = ["# VER-14 acoustic output: analysis report", ""]
+    acc = res.get("acceptance", [])
+    n_pass = sum(a["result"] == "pass" for a in acc)
+    verdict = "PASS" if acc and n_pass == len(acc) else "NOT PASSED"
+    L = ["# VER-14 acoustic output characterization: test report", "",
+         f"**Result: {verdict}** ({n_pass} of {len(acc)} acceptance rows pass). "
+         "The operator checks each row of the acceptance table below.", ""]
+    ms = st.get("method_session") or {}
+    L += [f"- Set-up checks: depth calibration {'OK' if st.get('depth_ok') else 'FAILED'}, "
+          f"array tilt {'OK' if st.get('tilt_ok') else 'FAILED'}",
+          f"- Method validation used: `{ms.get('path', 'none')}` (last step {ms.get('last_step_at', '-')}): "
+          f"one-cycle check {ms.get('rfcheck_ok')}, emission window {ms.get('pickup_ok')}, pulse length "
+          f"{ms.get('pulse_check_ok')}, train vs focus {ms.get('train_check_ok')}"]
     L += [f"- Array: {st.get('array_serial') or '-'}; console: {st.get('console_serial') or '-'}; "
           f"operator: {st.get('operator') or '-'}",
           f"- Preset: `{Path(res['preset']['path']).name}`, SHA-256 `{res['preset']['sha256']}`",
           f"- Drive {res['drive_voltage_v']:.3f} V (preset {res['preset']['voltage_nominal']} V, range "
           f"{res['preset']['voltage_range']}); duty {res['preset']['duty']:.3f}",
           f"- Water {_water_temp_text(st)}, dissolved oxygen {st.get('water_do_mg_l') or 'NOT MEASURED'} mg/L; "
-          f"scope {_fmt(st.get('scope_bits'), 3)} bits",
-          f"- Checks: depth {st.get('depth_ok')}, tilt {st.get('tilt_ok')}, pulse-length {st.get('pulse_check_ok')}, "
-          f"train {st.get('train_check_ok')}"]
+          f"scope {_fmt(st.get('scope_bits'), 3)} bits"]
     if res.get("emission_window_points"):
         pts = ", ".join(f"{g} {n}" for g, n in res["emission_window_points"].items())
         L.append(f"- Points read from the emission window (under one clean cycle): {pts}; their intensity "
@@ -568,12 +583,18 @@ def report(res: dict, st: dict, spec2: dict | None, budget: dict | None) -> str:
     if spec2:
         L += [f"SPEC-2 values: {spec2.get('spec2_version', '?')} ({spec2.get('status', '')}). "
               f"Uncertainty budget: {(budget or {}).get('status', 'none')}.", "",
-              "| Item | Requirement | Value | Limits | U (k=2) | Rule | Result |", "|---|---|---|---|---|---|---|"]
+              "| Row | Item | Requirement | Value | Limits | U (k=2) | Rule | Result |", "|---|---|---|---|---|---|---|---|"]
         for a in res.get("acceptance", []):
             lim = f"{_fmt(a['min'])} to {_fmt(a['max'])}"
-            L.append(f"| {a['item']} | {a['requirement']} | {_fmt(a['value'])} {a['unit']} | {lim} | {_fmt(a['U_k2'], 2)} "
+            L.append(f"| {a['row']} | {a['item']} | {a['requirement']} | {_fmt(a['value'])} {a['unit']} | {lim} | {_fmt(a['U_k2'], 2)} "
                      f"| {a['rule']} | **{a['result']}** |")
         L.append("")
+    if res.get("i_e_balance_w_cm2") is None and "era_cm2" in res:
+        L += ["## For the radiation-force balance VER", "",
+              "Output power and effective intensity are judged there, with these values from this report:", "",
+              f"- ERA-equivalent (11 mm plane): {_fmt(res.get('era_cm2'))} cm2",
+              f"- Power summed over the 11 mm plane: {_fmt(res.get('power_plane_sum_w'))} W",
+              f"- Effective intensity from the plane sum: {_fmt(res.get('i_e_plane_sum_w_cm2'))} W/cm2", ""]
     L += ["## Values", "", "| Quantity | Value |", "|---|---|"]
     for k in ("frequency_khz", "pnp_max_mpa", "pnp_derated_max_mpa", "mi_water_max", "mi_derated_max",
               "mi_derated_full_z_max", "isppa_max_w_cm2", "isppa_derated_max_w_cm2", "pnp_spread_pct", "ispta_w_cm2",

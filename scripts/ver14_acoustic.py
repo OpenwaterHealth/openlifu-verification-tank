@@ -35,7 +35,17 @@ while elements switch. Where a point still holds under one clean cycle, the
 emission-window reading (noise power subtracted) stands in if `rfcheck`
 found it agrees with the clean window.
 
-Run the steps in order into one session folder:
+Two uses (docs/ver14_protocol.md):
+
+  run      THE VER-14 TEST on one unit: session, depth, align, peaks, maps,
+           analyze in order into one session folder, then the report. Takes the
+           method results (start margin, pickup spread, train check, pulse
+           shortfall) from a method-validation session (--method-session).
+           Stops with a message if a set-up check fails; run it again to resume.
+
+  The single steps below, one at a time. acq, rfcheck, pickup, pulse and
+  train validate the measurement method on a tank set-up and hydrophone; they
+  are run once into a method-validation session, not on each unit.
 
   session  record configuration; check scope resolution and drive
   depth    plane-wave depth calibration at 30/40/50 mm; relabels SONIQ z
@@ -100,7 +110,7 @@ TILT_LEVEL_DEG = 1.0         # the fixture holds the array square; more (at 2 st
 MIN_INTERVAL_MS = 20.0       # single-focus repeat interval agreed for the hydrophone
 TRAIN_INTERVAL_MS = 1.25     # train mode: pulse + the firmware's 1 ms profile switch, with margin
 MAX_TRAIN_ON_US = 2000.0     # train mode: sound per record (16 x 100 us = 1.6 ms)
-TRAIN_SAMPLES_PER_CYCLE = 25
+TRAIN_SAMPLES_PER_CYCLE = 10  # SONIQ crashed on 25 (200k points), bench 11 Dec
 SHOT_INTERVAL_MS = 50.0      # SONIQ averaging, focus mode: one pulse per scope trigger (>= MIN_INTERVAL_MS)
 TRAIN_REPEAT_MS = 100.0      # SONIQ averaging, train mode: one whole train per scope trigger
 CLEAN_END_MARGIN_US = 1.25   # clean window ends half a cycle before the first element's sound falls
@@ -295,6 +305,31 @@ class PresetTransmitter(sd.Transmitter):
         return {"mode": "train", "cycles": n, "voltage": voltage, "interval_ms": interval_ms, "shots": shots}
 
 
+def timing_preset_path(clinical_path: str) -> Path:
+    """The research `lowv` preset beside the clinical one in the release package (the same
+    sequence at 15 V, so a hydrophone can sit in the beam for whole 50 ms pulses)."""
+    p = Path(clinical_path)
+    return p.parents[2] / "research" / "diathermy_soft_tissue_lowv" / "diathermy_soft_tissue_lowv_settings.json"
+
+
+def _load_sequence(tx, preset, voltage: float) -> None:
+    check_voltage(preset, voltage)
+    tx._preset = preset
+    tx._prepare(voltage)
+    pulse, n = _pulse(preset, preset.pulse_length_us)
+    tx.tank.lifu.txdevice.set_solution(
+        pulse=pulse, delays=preset.delays_s, apodizations=preset.apodization,
+        sequence={"pulse_interval": preset.pulse_interval_ms * 1e-3, "pulse_count": preset.n_foci,
+                  "pulse_train_interval": 0.0, "pulse_train_count": 1},
+        trigger_mode="single", profile_index=1)
+    tx.tank.enable_hv_output(wait=True)
+    logger.info("loaded the preset's own sequence: %d pulses of %g ms, %g ms apart, %g V", preset.n_foci,
+                preset.pulse_length_us / 1000.0, preset.pulse_interval_ms, voltage)
+
+
+PresetTransmitter.load_sequence = lambda self, preset, *, voltage: _load_sequence(self, preset, voltage)
+
+
 class FakePresetWorld(sd.FakeWorld):
     """The fake tank, with a field built from the preset's own delays and apodization."""
 
@@ -325,6 +360,8 @@ class FakePresetWorld(sd.FakeWorld):
         lo = np.searchsorted(t, d.min() - 1.0)
         hi = np.searchsorted(t, d.max() + D + r.max() / self.c_mm_us + 2.0)
         tt = t[lo:hi]
+        if tt.size < 2:  # this pulse falls outside the record
+            return
         p = np.zeros_like(tt)
         for di, ri in zip(d, r):
             tau = tt - di - ri / self.c_mm_us
@@ -370,6 +407,12 @@ class FakePresetWorld(sd.FakeWorld):
 
 
 class FakePresetTransmitter(sd.FakeTransmitter):
+    def load_sequence(self, preset, *, voltage):
+        check_voltage(preset, voltage)
+        n, _ = whole_cycles(preset.pulse_length_us, preset.frequency_khz)
+        self.world.state.update(row=None, train=True, preset=None, voltage=voltage,
+                                interval_ms=preset.pulse_interval_ms, duration=n * 1000.0 / preset.frequency_khz)
+
     def configure(self, **kw):
         self.world.state.update(row=None, train=False)
         return super().configure(**kw)
@@ -1513,6 +1556,113 @@ def step_peaks(parts, args, step: Step):
                     rec["mi_derated"])
         step.json("peaks.json", table)  # after every focus, so a stop loses at most one
         write_csv(step.path / "peaks.csv", table)
+    if step.records:  # the acoustic working frequency of this unit, from the peak records
+        freq = working_frequency(step)
+        if np.isfinite(freq["frequency_khz"]):
+            update_session(Path(args.session), frequency=freq)
+            logger.info("acoustic working frequency %.2f kHz (%d records)", freq["frequency_khz"], freq["n_records"])
+
+
+def burst_edges(t_us: np.ndarray, x: np.ndarray, bin_us: float) -> list[tuple[float, float]]:
+    """(on, off) times of each whole burst in a long, coarsely sampled record. The record may
+    alias the 400 kHz carrier; only where sound is present matters. Bins find the bursts, and
+    each edge is refined to the first (last) sample above half the burst level."""
+    dt = float(t_us[1] - t_us[0])
+    a = np.abs(np.asarray(x, float) - np.median(x))
+    nb = max(1, int(round(bin_us / dt)))
+    m = a.size // nb
+    env = a[:m * nb].reshape(m, nb).max(axis=1)
+    # The foci away from the hydrophone are weaker: find bursts well above the noise, then
+    # time each edge at half that burst's own level.
+    noise = float(np.percentile(env, 10))
+    thr = max(4.0 * noise, 0.1 * float(np.percentile(env, 99.5)))
+    on = env > thr
+    d = np.diff(on.astype(int))
+    rises, falls = np.flatnonzero(d == 1) + 1, np.flatnonzero(d == -1) + 1
+    out = []
+    for r in rises:
+        f = falls[falls > r]
+        if f.size == 0:
+            break
+        f = int(f[0])
+        lo, hi = max(0, (r - 1) * nb), min(a.size, (f + 1) * nb)
+        level = float(np.median(env[r:f])) if f > r else thr
+        above = np.flatnonzero(a[lo:hi] > max(thr, 0.5 * level))
+        out.append((float(t_us[lo + above[0]]), float(t_us[lo + above[-1]])))
+    return out
+
+
+def step_timing(parts, args, step: Step):
+    """Pulse timing of the clinical sequence (PRODREQ-1, 11; SPEC-2 item 3): the released
+    preset's own sequence, whole 50 ms pulses, fired at 15 V from the research `lowv` preset
+    (identical timing), with the hydrophone at the centre focus. Two long records: one over
+    a few pulses (pulse length and interval), one over the whole train (pulse count, train
+    length). Replaces the timing oscilloscope."""
+    soniq, tx, preset, v_per_mpa, info = parts
+    tpath = Path(args.timing_preset) if args.timing_preset else \
+        timing_preset_path(session_state(Path(args.session))["preset_path"])
+    if not tpath.exists():
+        if not args.fake:
+            raise SystemExit(f"timing: no lowv preset at {tpath}; pass --timing-preset <file>")
+        tpath = Path(session_state(Path(args.session))["preset_path"])  # the simulator: the clinical file
+    tp = load_preset(tpath)
+    for k in ("pulse_length_us", "pulse_interval_ms"):
+        if getattr(tp, k) != getattr(preset, k) or tp.n_foci != preset.n_foci:
+            raise SystemExit(f"timing preset {k} differs from the clinical preset; it must be the same sequence")
+    ctx = Ctx(soniq, tx, args, tp, v_per_mpa, step)
+    st = session_state(Path(args.session))
+    soniq.move_abs(x=0.0, y=0.0, z=float(st.get("focus1_peak_z_mm", fit_foci(preset)[0].z_mm)))
+    ctx.set_averages(1)
+    soniq.configure(sd.scope_config_from_args(args), freq_MHz=tp.frequency_khz / 1000.0, prf_Hz=1.0)
+    ctx.write_averages()
+    # Range: generous; clipping does not move an edge, a small signal would.
+    peaks = json.loads((Path(args.session) / "peaks" / "peaks.json").read_text()) \
+        if (Path(args.session) / "peaks" / "peaks.json").exists() else []
+    pnp = max((r["pnp_mpa"] for r in peaks), default=0.4) * tp.voltage / float(st.get("drive_voltage") or 30.0)
+    amp_v = pnp * v_per_mpa
+    ctx.set_vdiv(min((v for v in VDIV_STEPS if 4 * v >= amp_v), default=VDIV_STEPS[-1]))
+    tx.load_sequence(tp, voltage=tp.voltage)
+    T, D = tp.pulse_interval_ms * 1e3, tp.pulse_length_us
+    train_us = (tp.n_foci - 1) * T + D
+    out = {"preset": str(tpath), "preset_sha256": tp.sha256, "voltage_v": tp.voltage,
+           "nominal_pulse_length_ms": D / 1e3, "nominal_interval_ms": T / 1e3,
+           "nominal_train_length_ms": train_us / 1e3, "nominal_pulses": tp.n_foci}
+    recs = {}
+    for name, stop_us, spc, bin_us in (("pulses", 4 * T + D + 5000.0, args.timing_spc_pulses, 250.0),
+                                       ("train", train_us + 20000.0, args.timing_spc_train, 2000.0)):
+        sd.set_record(soniq, start_em_us=-5000.0, stop_em_us=stop_us, transmit_delay_us=args.transmit_delay_us,
+                      freq_kHz=tp.frequency_khz, samples_per_cycle=spc)
+        wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.arm_delay_s,
+                               refire_after_s=train_us / 1e6 + 1.0, max_fires=3, timeout_s=train_us / 1e6 + 15.0)
+        t = wf.time_from_trigger_us() - args.transmit_delay_us
+        bursts = burst_edges(t, wf.volts, bin_us)
+        recs[name] = bursts
+        step.add_shot(wf, {"label": f"timing_{name}", "dt_us": wf.dt_us, "capture": cap,
+                           "t_first_us": float(t[0]), "bursts": bursts})
+        logger.info("timing %s record: %d whole bursts, %.1f us per sample", name, len(bursts), wf.dt_us)
+    soniq.idle()
+    b = recs["pulses"]
+    if len(b) >= 2:
+        out["pulse_length_ms"] = float(np.median([off - on for on, off in b])) / 1e3
+        out["pulse_interval_ms"] = float(np.median(np.diff([on for on, _ in b]))) / 1e3
+    b = recs["train"]
+    out["pulses_per_train"] = len(b)
+    if b:
+        out["train_length_ms"] = (b[-1][1] - b[0][0]) / 1e3
+    for k in ("pulse_length", "interval", "train_length"):
+        v = out.get(f"{k}_ms" if k != "interval" else "pulse_interval_ms")
+        nom = out[f"nominal_{k}_ms"]
+        out[f"{k}_err_pct"] = 100 * (v / nom - 1) if v else float("nan")
+    ok = all(abs(out[f"{k}_err_pct"]) <= 1 for k in ("pulse_length", "interval", "train_length")) \
+        and out["pulses_per_train"] == tp.n_foci
+    out["ok"] = bool(ok)
+    (logger.info if ok else logger.error)(
+        "timing %s: pulse %.3f ms (%+.2f %%), interval %.3f ms (%+.2f %%), train %.1f ms (%+.2f %%), %d pulses per train",
+        "OK" if ok else "CHECK", out.get("pulse_length_ms", float("nan")), out["pulse_length_err_pct"],
+        out.get("pulse_interval_ms", float("nan")), out["interval_err_pct"], out.get("train_length_ms", float("nan")),
+        out["train_length_err_pct"], out["pulses_per_train"])
+    update_session(Path(args.session), timing=out)
+    step.json("timing.json", out)
 
 
 def derate(z_mm: float, f_mhz: float, alpha_db_cm_mhz: float = 0.3) -> float:
@@ -1688,7 +1838,74 @@ def parse_foci(text: str) -> list[int]:
     return out
 
 
-STEPS = ["session", "depth", "align", "acq", "rfcheck", "pickup", "pulse", "train", "peaks", "maps", "analyze"]
+STEPS = ["run", "session", "depth", "align", "acq", "rfcheck", "pickup", "pulse", "train", "peaks", "maps", "timing",
+         "analyze"]
+RUN_STEPS = ["session", "depth", "align", "peaks", "maps", "timing", "analyze"]
+# What the per-unit run takes from the method-validation session.
+METHOD_KEYS = ("acq_ok", "seconds_per_record", "seconds_per_record_by_averages", "seconds_per_train_record",
+               "clean_start_margin_us", "switching_settle_us", "rfcheck_ok", "emission_ok",
+               "pickup_ok", "pickup_records_needed", "pickup_records_needed_wide", "emission_window_spread_pct",
+               "pulse_check_ok", "pulse_fit", "shortfall_us", "train_check_ok", "train_interval_ms")
+
+
+def import_method(session: Path, method_dir: Path) -> None:
+    """Copy the method-validation results the run relies on into this session."""
+    m = session_state(method_dir)
+    missing = [k for k in ("clean_start_margin_us", "rfcheck_ok", "emission_window_spread_pct", "shortfall_us",
+                           "train_check_ok") if k not in m]
+    if missing:
+        raise SystemExit(f"--method-session {method_dir}: no {', '.join(missing)}; run rfcheck, pickup, pulse and "
+                         "train there first")
+    if not m.get("train_check_ok"):
+        raise SystemExit(f"--method-session {method_dir}: its `train` check did not pass, so the maps cannot use "
+                         "train mode")
+    runs = m.get("steps_run", [])
+    update_session(session, **{k: m[k] for k in METHOD_KEYS if k in m},
+                   method_session={"path": str(method_dir.resolve()),
+                                   "last_step_at": runs[-1]["at"] if runs else None,
+                                   "rfcheck_ok": m.get("rfcheck_ok"), "pickup_ok": m.get("pickup_ok"),
+                                   "pulse_check_ok": m.get("pulse_check_ok"), "train_check_ok": True})
+    logger.info("method results taken from %s (start margin %.2f us, emission-window spread %s %%, shortfall %.2f us)",
+                method_dir, m["clean_start_margin_us"], m.get("emission_window_spread_pct"), m["shortfall_us"])
+
+
+def run_all(argv: list[str], args) -> None:
+    """The VER-14 test on one unit: every per-unit step in order, stopping on a failed set-up check."""
+    session = Path(args.session)
+    rest, skip = [], False
+    for i, a in enumerate(argv):
+        if skip:
+            skip = False
+        elif a == "run":
+            continue
+        elif a == "--method-session":
+            skip = True
+        elif a.startswith("--method-session="):
+            continue
+        else:
+            rest.append(a)
+    for name in RUN_STEPS:
+        st = session_state(session)
+        if name in ("session", "depth", "align") and name in st.get("steps_ok", []):
+            logger.info("run: %s already done in this session; skipped", name)
+        else:
+            logger.info("run: ---- %s", name)
+            main([name, *rest])
+        st = session_state(session)
+        if name == "session":
+            if args.method_session:
+                import_method(session, Path(args.method_session))
+            elif "method_session" not in st and not args.fake:
+                raise SystemExit("run needs --method-session <folder>: the method-validation session for this tank "
+                                 "set-up and hydrophone")
+        if name == "depth" and not st.get("depth_ok"):
+            raise SystemExit("run stopped: the depth calibration failed (see depth/log.txt). Check the hydrophone "
+                             "and the water, then run the same command again")
+        if name == "align" and not st.get("tilt_ok"):
+            raise SystemExit("run stopped: the array is tilted more than 1 deg or the tilt could not be measured "
+                             "(see align/log.txt). Re-seat the array in its fixture, then run the same command again")
+    logger.info("run complete. Open %s and check each acceptance row",
+                session / "analysis" / "report.md")
 
 
 def build_parser():
@@ -1707,8 +1924,8 @@ def build_parser():
     p.add_argument("--no-autorange-down", dest="autorange_down", action="store_false")
     p.add_argument("--trigger-source", default=None)
     p.add_argument("--trigger-level-v", type=float, default=None)
-    p.add_argument("--arm-delay-s", type=float, default=0.2)
-    p.add_argument("--refire-after-s", type=float, default=0.5)
+    p.add_argument("--arm-delay-s", type=float, default=1.0)
+    p.add_argument("--refire-after-s", type=float, default=1.0)
     p.add_argument("--max-fires", type=int, default=8)
     g = p.add_argument_group("session")
     g.add_argument("--operator", default="")
@@ -1722,7 +1939,8 @@ def build_parser():
     g.add_argument("--repeats", type=int, default=16, help="shots per depth")
     g.add_argument("--sos", type=float, default=None)
     g = p.add_argument_group("averaging (SONIQ collects N triggers per record; one fire sends N pulses or trains)")
-    g.add_argument("--averages", type=int, default=4, help="triggers SONIQ averages per record (1 = off)")
+    g.add_argument("--averages", type=int, default=1,
+                   help="triggers SONIQ averages per record (1 = off; the bench trigger jitter, about 150 ns, makes averaging read low)")
     g.add_argument("--search-averages", type=int, default=1, help="averages for the peak line searches")
     g.add_argument("--map-averages", type=int, default=1,
                    help="SONIQ averages per map point (Peter, 10 Dec: averaging is for the fixed-point steps; the maps take single records)")
@@ -1785,6 +2003,16 @@ def build_parser():
     g.add_argument("--plan", default=None, help="JSON overriding parts of the default scan plan")
     g.add_argument("--grids", nargs="+", default=list(GRID_ORDER), choices=list(GRID_ORDER))
     g.add_argument("--redo", action="store_true", help="retake what is already saved")
+    g = p.add_argument_group("timing")
+    g.add_argument("--timing-preset", default=None,
+                   help="the research lowv preset (default: beside the clinical one in the release package)")
+    g.add_argument("--timing-spc-pulses", type=float, default=0.3,
+                   help="samples per carrier cycle over the few-pulse record (about 120 kS/s, 60k points)")
+    g.add_argument("--timing-spc-train", type=float, default=0.0377,
+                   help="samples per carrier cycle over the whole-train record (about 15 kS/s, 30k points)")
+    g = p.add_argument_group("run")
+    g.add_argument("--method-session", default=None,
+                   help="method-validation session folder whose acq/rfcheck/pickup/pulse/train results this run uses")
     g.add_argument("--keep-every", type=int, default=None,
                    help="keep the raw record of every Nth point (default 20 in train mode, 1 in focus mode; 0 none)")
     g.add_argument("--estimate-only", action="store_true")
@@ -1806,6 +2034,8 @@ def main(argv=None):
                         format="%(asctime)s %(levelname)s %(message)s")
     session = Path(args.session)
     session.mkdir(parents=True, exist_ok=True)
+    if args.step == "run":
+        return run_all(list(sys.argv[1:] if argv is None else argv), args)
     if args.step == "analyze":
         from openlifu_verification import ver14_analysis as va
         return va.analyze(session, balance_power_w=args.balance_power_w, spec2_path=args.spec2,
@@ -1821,6 +2051,7 @@ def main(argv=None):
         world.soniq.pos.update({int(k): v for k, v in st["fake_stage"]["pos"].items()})
         world.soniq.label_off.update({int(k): v for k, v in st["fake_stage"]["label_off"].items()})
     soniq = SoniqClient(world.soniq) if args.fake else SoniqClient(dll_path=args.dll, host=args.host)
+    finished = False
     try:
         with soniq:
             soniq.call("SetXdcrFreqMHz", args.frequency_khz / 1000.0)
@@ -1833,10 +2064,11 @@ def main(argv=None):
                 fn = {"session": step_session, "depth": step_depth, "align": step_align, "acq": step_acq,
                       "pulse": step_pulse, "rfcheck": step_rfcheck, "pickup": step_pickup, "train": step_train,
                       "peaks": step_peaks,
-                      "maps": step_maps}[args.step]
+                      "maps": step_maps, "timing": step_timing}[args.step]
                 try:
                     check_tilt(args.step, st)
                     fn((soniq, tx, preset, v_per_mpa, info), args, step)
+                    finished = True
                 finally:
                     tx.stop()
     finally:
@@ -1845,6 +2077,8 @@ def main(argv=None):
         extra = {}
         if args.fake:  # the fake stage keeps its place between steps, as the real one does
             extra["fake_stage"] = {"pos": world.soniq.pos, "label_off": world.soniq.label_off}
+        if finished:
+            extra["steps_ok"] = sorted(set(st.get("steps_ok", [])) | {args.step})
         update_session(session, steps_run=st.get("steps_run", []) + [
             {"step": args.step, "at": datetime.now().isoformat(timespec="seconds")}], **extra)
 

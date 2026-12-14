@@ -83,7 +83,7 @@ def ring_foci(radius_mm: float, z_mm: float, n_ring: int) -> list[tuple[float, f
 
 #: SONIQ's scope timebases (us/div): it snaps any other value to a nearby one, sometimes
 #: downward (bench 9 Dec: 29.3 -> 20, 11.5 -> 10), which cuts the end off the record.
-TIMEBASES_US = tuple(m * 10.0 ** e for e in range(-2, 4) for m in (1, 2, 5))
+TIMEBASES_US = tuple(m * 10.0 ** e for e in range(-2, 6) for m in (1, 2, 5))  # to 500 ms/div (timing)
 
 
 def set_record(soniq: SoniqClient, *, start_em_us: float, stop_em_us: float,
