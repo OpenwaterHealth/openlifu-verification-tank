@@ -309,7 +309,11 @@ def timing_preset_path(clinical_path: str) -> Path:
     """The research `lowv` preset beside the clinical one in the release package (the same
     sequence at 15 V, so a hydrophone can sit in the beam for whole 50 ms pulses)."""
     p = Path(clinical_path)
-    return p.parents[2] / "research" / "diathermy_soft_tissue_lowv" / "diathermy_soft_tissue_lowv_settings.json"
+    name = "diathermy_soft_tissue_lowv_settings.json"
+    beside = p.parent / name  # a copy kept next to the clinical file
+    if beside.exists() or len(p.parents) < 3:
+        return beside
+    return p.parents[2] / "research" / "diathermy_soft_tissue_lowv" / name
 
 
 def _load_sequence(tx, preset, voltage: float) -> None:
@@ -1606,7 +1610,9 @@ def step_timing(parts, args, step: Step):
         timing_preset_path(session_state(Path(args.session))["preset_path"])
     if not tpath.exists():
         if not args.fake:
-            raise SystemExit(f"timing: no lowv preset at {tpath}; pass --timing-preset <file>")
+            raise SystemExit(f"timing: no lowv preset at {tpath}. Copy diathermy_soft_tissue_lowv_settings.json from "
+                             "the release (preset_settings\\research\\diathermy_soft_tissue_lowv) next to the clinical "
+                             "preset, or pass --timing-preset <file>")
         tpath = Path(session_state(Path(args.session))["preset_path"])  # the simulator: the clinical file
     tp = load_preset(tpath)
     for k in ("pulse_length_us", "pulse_interval_ms"):
