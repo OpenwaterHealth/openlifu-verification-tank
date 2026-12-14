@@ -883,7 +883,9 @@ def step_align(parts, args, step: Step):
         return
     # Tilt: foci steered onto the array axis at several depths with focus 1's elements. Each
     # one's lateral peak at its own focal depth lies on the axis, so a straight line through
-    # them (and the focus-1 peak) gives the axis direction in SONIQ's machine axes.
+    # them gives the axis direction in SONIQ's machine axes. The focus-1 peak is kept for the
+    # record but not fitted: it comes from the I_PA peak search, a different estimator that sat
+    # 0.25 mm off the beam centres on the bench (14 Dec) and made a straight axis look scattered.
     axis = axis_preset(preset, args.tilt_depths_mm, ctx.sos, ctx.positions)
     actx = Ctx(soniq, tx, args, axis, v_per_mpa, step)
     prepare_record(actx, duration_us=d, z_max_mm=max(args.tilt_depths_mm) + 5.0)
@@ -891,8 +893,9 @@ def step_align(parts, args, step: Step):
     for j, z in enumerate(args.tilt_depths_mm, start=1):
         c = axis_centre(actx, j, {"x": 0.0, "y": 0.0, "z": float(z)}, args.tilt_half_mm, d, f"tilt_axis_z{z:g}")
         pts.append((c["x"], c["y"], float(z)))
-    P = np.array(pts)
-    tilt = {"points_mm": P.tolist(), "z_span_mm": float(np.ptp(P[:, 2]))}
+    tilt = {"points_mm": np.array(pts).tolist(), "focus1_peak_fitted": False}
+    P = np.array(pts[1:])
+    tilt["z_span_mm"] = float(np.ptp(P[:, 2]))
     for ax, col in (("x", 0), ("y", 1)):
         slope, se, rms = _line_fit(P[:, 2], P[:, col])
         tilt[f"tilt_{ax}_deg"] = math.degrees(math.atan(slope))
