@@ -531,6 +531,8 @@ class RunningDialog(QDialog):
                  on_abort: Optional[Callable[[], None]] = None,
                  abort_tooltip: str = (
                      "Stop the run and return to the start screen."),
+                 abort_text: str = "Abort",
+                 abort_busy_text: str = "Aborting\u2026",
                  extra_widgets: Sequence[QWidget] = (),
                  parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -571,6 +573,9 @@ class RunningDialog(QDialog):
         self._phase_idx = 0
         self._t_start = time.monotonic()
         self._phase_t0 = self._t_start
+        # Share of the current phase done, when the run reports it
+        # (see :meth:`set_phase_fraction`); None: follow the clock.
+        self._phase_fraction: Optional[float] = None
         self._clock = QTimer(self)
         self._clock.timeout.connect(self._refresh_time_text)
         self._clock.start(1000)
@@ -596,7 +601,8 @@ class RunningDialog(QDialog):
 
         # --- Abort ---
         self._aborting = False
-        self.abort_button = QPushButton("Abort")
+        self._abort_busy_text = abort_busy_text
+        self.abort_button = QPushButton(abort_text)
         self.abort_button.setToolTip(abort_tooltip)
         self.abort_button.clicked.connect(self._on_abort_clicked)
         if on_abort is not None:
@@ -628,7 +634,7 @@ class RunningDialog(QDialog):
     def _on_abort_clicked(self) -> None:
         self._aborting = True
         self.abort_button.setEnabled(False)
-        self.abort_button.setText("Aborting\u2026")
+        self.abort_button.setText(self._abort_busy_text)
         self.section_label.setText(
             "Abort requested \u2013 stopping\u2026"
         )
@@ -659,6 +665,7 @@ class RunningDialog(QDialog):
             if phase.marker in raw:
                 self._phase_idx = idx
                 self._phase_t0 = time.monotonic()
+                self._phase_fraction = None
                 self._refresh_time_text()
                 if not self._aborting:
                     self.section_label.setText(
@@ -669,16 +676,33 @@ class RunningDialog(QDialog):
         """Hook for subclasses: called with each raw log message
         before the phase table is checked."""
 
+    def set_phase_fraction(self, fraction: float) -> None:
+        """Report how much of the current phase is done (0..1), for
+        long phases that log their own progress. The bar then follows
+        it instead of the clock, never moving back, and the remaining
+        time comes from the rate so far."""
+        f = min(max(float(fraction), 0.0), 1.0)
+        if self._phase_fraction is None or f > self._phase_fraction:
+            self._phase_fraction = f
+            self._refresh_time_text()
+
     def _refresh_time_text(self) -> None:
         now = time.monotonic()
         phase = self._phases[self._phase_idx]
         in_phase = now - self._phase_t0
-        done_s = (self._phase_starts[self._phase_idx]
-                  + min(in_phase, phase.seconds))
+        f = self._phase_fraction
+        if f is None:
+            phase_done_s = min(in_phase, phase.seconds)
+            phase_left_s = max(phase.seconds - in_phase, 0.0)
+        else:
+            phase_done_s = f * phase.seconds
+            phase_left_s = (in_phase * (1.0 - f) / f if f >= 0.02
+                            else (1.0 - f) * phase.seconds)
+        done_s = self._phase_starts[self._phase_idx] + phase_done_s
         self.progress.setValue(int(100 * done_s / self._total_s))
         text = f"%p%   \u00b7   elapsed {_fmt_duration(now - self._t_start)}"
         if self._phase_idx < len(self._phases) - 1:
-            remaining = max(phase.seconds - in_phase, 0.0) + (
+            remaining = phase_left_s + (
                 self._total_s - self._phase_starts[self._phase_idx]
                 - phase.seconds)
             text += f"   \u00b7   ~{_fmt_duration(remaining)} remaining"
