@@ -697,7 +697,9 @@ def step_depth(soniq, tx, args, out: StepDir, v_per_mpa):
             per = ", ".join(f"{z:g} mm {r:+.0f} um" for z, r in zip(zs, resid_um))
             logger.warning("CHECK: fit residuals too large (%s); a depth is mispicked - see its png and "
                            "re-run without it", per)
-    if args.apply and rows:
+    if args.apply and rows and fit and fit["residual_rms_um"] > 100:
+        logger.warning("depth: SONIQ z NOT relabelled, because the fit failed; the stage keeps its labels")
+    elif args.apply and rows:
         off = fit["offset_fit_mm"] if fit else rows[0]["offset_mm"]
         z_now = soniq.position()["z"]
         soniq.set_position_label("z", z_now + off)
