@@ -51,6 +51,25 @@ def clean_pnp_window_us(*, duration_us: float, arrival_us: float,
     return float(start), float(stop)
 
 
+def _parabolic_peaks(y: np.ndarray, idx: np.ndarray) -> np.ndarray:
+    """Peak heights refined by a parabola through each sample and its neighbours.
+
+    A sampled peak sits up to half a sample from the true one. At 10 samples
+    per cycle that reads a sine's peak up to 5 % low (bench 11 Dec, the 16-focus
+    train records); the parabola brings it within about 0.5 %. End samples
+    are left as they are."""
+    idx = np.asarray(idx, dtype=int)
+    out = y[idx].astype(float).copy()
+    inner = (idx > 0) & (idx < y.size - 1)
+    i = idx[inner]
+    a, b, c = y[i - 1], y[i], y[i + 1]
+    den = a - 2.0 * b + c
+    with np.errstate(divide="ignore", invalid="ignore"):
+        d = np.where(den < 0, 0.5 * (a - c) / den, 0.0)
+    out[inner] = b - 0.25 * (a - c) * d
+    return out
+
+
 def windowed_pnp(t_us: np.ndarray, trace: np.ndarray,
                  window_us: tuple[float, float], *,
                  frequency_kHz: Optional[float] = None) -> dict:
@@ -85,10 +104,11 @@ def windowed_pnp(t_us: np.ndarray, trace: np.ndarray,
         # 0.75 period rejects noise ripples while never skipping a real cycle.
         distance = max(1, int(0.75 * 1e3 / float(frequency_kHz) / dt_us))
     idx, _ = find_peaks(neg, height=0.0, distance=distance)
-    peaks = neg[idx]
+    peaks = _parabolic_peaks(neg, idx)
+    top = max(float(neg.max()), float(peaks.max()) if idx.size else float("-inf"))
     return {
         "window_us": (lo, hi),
-        "pnp": float(neg.max()),
+        "pnp": float(top),
         "peak_t_us": t_win[idx],
         "peak_values": peaks,
         "n_peaks": int(idx.size),
