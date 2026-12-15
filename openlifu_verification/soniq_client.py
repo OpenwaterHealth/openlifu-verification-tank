@@ -24,6 +24,7 @@ scope waits for its trigger.
 from __future__ import annotations
 
 import ctypes
+import re
 import logging
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -55,6 +56,7 @@ RESULT_CODES = {
 PARAM_PNP = "Peak Negative Pressure"
 PARAM_PPP = "Peak Positive Pressure"
 PARAM_PULSE_AVERAGE = "Pulse Average"
+PARAM_PII = "Pulse Intensity Integral"
 
 _STR_BUF = 1024
 
@@ -182,6 +184,30 @@ _SIGNATURES: dict[str, tuple] = {
     "Get1DScanPoints": (_I, []),
     "Get1DScanDataPoint": (_D, [_I]),
     "Get1DScanPosition": (_D, [_I]),
+    # 2D scan (manual 13.7.5; the position getters really are spelled "2d")
+    "Set2DScanFirstAxis": (None, [_I]),
+    "Set2DScanSecondAxis": (None, [_I]),
+    "Set2DScanFirstPoints": (None, [_I]),
+    "Set2DScanSecondPoints": (None, [_I]),
+    "Set2DScanFirstStart": (None, [_D]),
+    "Set2DScanSecondStart": (None, [_D]),
+    "Set2DScanFirstEnd": (None, [_D]),
+    "Set2DScanSecondEnd": (None, [_D]),
+    "Set2DScanPause": (None, [_I]),
+    "Set2DScanAfterScan": (None, [_S]),
+    "Set2DScanAutoScale": (None, [_B]),
+    "Set2DScanRealTimePlotting": (None, [_B]),
+    "Set2DScanRecordWaveforms": (None, [_B]),
+    "Set2DScanElliptical": (None, [_B]),
+    "Clear2DScanParameters": (None, []),
+    "Add2DScanParameter": (None, [_S]),
+    "Set2DScanSelected": (None, [_I]),
+    "Start2DScan": (_I, []),
+    "Get2DScanFirstPoints": (_I, []),
+    "Get2DScanSecondPoints": (_I, []),
+    "Get2DScanDataPoint": (_D, [_I, _I]),
+    "Get2dScanFirstPosition": (_D, [_I]),
+    "Get2dScanSecondPosition": (_D, [_I]),
     # files
     "SaveFileAs": (_I, [_S]),
     "AddComment": (None, [_S]),
@@ -652,6 +678,83 @@ class SoniqClient:
         return {"position_mm": pos, "columns": cols}
 
 
+    def scan_2d(self, *, first_axis: str, first_mm: tuple[float, float], first_points: int,
+                second_axis: str, second_mm: tuple[float, float], second_points: int,
+                params=(PARAM_PNP, PARAM_PPP, PARAM_PII), record_waveforms: bool = True,
+                pause_ms: int = 0, real_time_plotting: bool = False) -> dict:
+        """Run SONIQ's own 2D scan (the transmitter must be free-running) and return its
+        parameter grids, indexed [first, second]. SONIQ moves the first axis in the outer loop.
+        Positions are SONIQ's position labels, as move_abs uses. The waveforms, if recorded,
+        go only into SONIQ's file: save it with save_as and read it with read_soniq_file."""
+        def work():
+            d = self.dll
+            d.Set2DScanFirstAxis(self.axes.index(first_axis))
+            d.Set2DScanSecondAxis(self.axes.index(second_axis))
+            d.Set2DScanFirstPoints(int(first_points))
+            d.Set2DScanSecondPoints(int(second_points))
+            d.Set2DScanFirstStart(float(first_mm[0]))
+            d.Set2DScanFirstEnd(float(first_mm[1]))
+            d.Set2DScanSecondStart(float(second_mm[0]))
+            d.Set2DScanSecondEnd(float(second_mm[1]))
+            d.Set2DScanPause(int(pause_ms))
+            d.Set2DScanAfterScan("GoBack")
+            d.Set2DScanAutoScale(False)
+            d.Set2DScanElliptical(False)
+            d.Set2DScanRealTimePlotting(bool(real_time_plotting))
+            d.Set2DScanRecordWaveforms(bool(record_waveforms))
+            d.Clear2DScanParameters()
+            for p in params:
+                d.Add2DScanParameter(p)
+            result = d.Start2DScan()
+            n1, n2 = d.Get2DScanFirstPoints(), d.Get2DScanSecondPoints()
+            pos1 = np.array([d.Get2dScanFirstPosition(i) for i in range(n1)])
+            pos2 = np.array([d.Get2dScanSecondPosition(j) for j in range(n2)])
+            grids = {}
+            for k, p in enumerate(params):
+                d.Set2DScanSelected(k)
+                grids[p] = np.array([[d.Get2DScanDataPoint(i, j) for j in range(n2)] for i in range(n1)])
+            return result, pos1, pos2, grids
+        result, pos1, pos2, grids = self._exec.submit(work).result()
+        self.check(result, "Start2DScan")
+        return {"first_axis": first_axis, "second_axis": second_axis, "first_mm": pos1, "second_mm": pos2,
+                "grids": grids}
+
+
+def read_soniq_file(path) -> dict[str, list[list[str]]]:
+    """A SONIQ data file (tab-separated text, manual 11.2) as {section name: rows of fields}."""
+    sections: dict[str, list[list[str]]] = {}
+    cur = None
+    for line in Path(path).read_text(encoding="latin-1").splitlines():
+        if line.startswith("[") and line.rstrip().endswith("]"):
+            cur = line.strip()[1:-1]
+            sections[cur] = []
+        elif cur is not None and line.strip():
+            sections[cur].append(line.split("\t"))
+    return sections
+
+
+def soniq_2d_grids(sections: dict) -> dict[str, dict]:
+    """The parameter grids of a SONIQ 2D scan file: {parameter: {first_mm, second_mm, values}}.
+    Each "[2D Scan Data n]" has the second-axis positions across the top and the first-axis
+    position at the start of each row (as SONIQ 5.2 writes them)."""
+    names = {}
+    for row in sections.get("2D Scan", []):
+        m = re.match(r"Parameter (\d+)$", row[0])
+        if m and len(row) > 1:
+            names[int(m.group(1))] = row[1]
+    out = {}
+    for name, rows in sections.items():
+        m = re.match(r"2D Scan Data (\d+)$", name)
+        if not m or not rows:
+            continue
+        second = np.array([float(v) for v in rows[0][1:] if v.strip()])
+        first = np.array([float(r[0]) for r in rows[1:]])
+        vals = np.array([[float(v) for v in r[1:1 + second.size]] for r in rows[1:]])
+        out[names.get(int(m.group(1)), f"parameter {m.group(1)}")] = {
+            "first_mm": first, "second_mm": second, "values": vals}
+    return out
+
+
 _LATE_ARMS = 0  # records that needed a refire, this process
 
 
@@ -793,6 +896,8 @@ class FakeSoniq:
         self._fired = threading.Event()
         self._record = None
         self.connected = False
+        #: the transmitter is free-running: the scope triggers without a fire
+        self.free_running = False
 
     # trigger side, called by the fake transmitter
     def fire(self):
@@ -947,6 +1052,8 @@ class FakeSoniq:
         self._fired.clear()
         time.sleep(self.arm_latency_s)
         self._armed.set()
+        if self.free_running:
+            self._fired.set()
         ok = self._fired.wait(timeout=5.0 if self.empty_after_s is None else self.empty_after_s)
         self._armed.clear()
         if not ok:
@@ -1007,3 +1114,50 @@ class FakeSoniq:
     def Get1DScanPoints(self): return len(self._s1["pos"])
     def Get1DScanPosition(self, i): return float(self._s1["pos"][i])
     def Get1DScanDataPoint(self, i): return float(self._s1["data"][i, self._s1.get("sel", 0)])
+
+    # 2D scan: every point records at once (free-running transmitter); positions are labels.
+    def _s2set(self, k, v): self._s2 = {**getattr(self, "_s2", {"params": []}), k: v}
+    def Set2DScanFirstAxis(self, v): self._s2set("a1", int(v))
+    def Set2DScanSecondAxis(self, v): self._s2set("a2", int(v))
+    def Set2DScanFirstPoints(self, v): self._s2set("n1", int(v))
+    def Set2DScanSecondPoints(self, v): self._s2set("n2", int(v))
+    def Set2DScanFirstStart(self, v): self._s2set("s1", float(v))
+    def Set2DScanSecondStart(self, v): self._s2set("s2", float(v))
+    def Set2DScanFirstEnd(self, v): self._s2set("e1", float(v))
+    def Set2DScanSecondEnd(self, v): self._s2set("e2", float(v))
+    def Set2DScanPause(self, v): pass
+    def Set2DScanAfterScan(self, v): pass
+    def Set2DScanAutoScale(self, v): pass
+    def Set2DScanRealTimePlotting(self, v): pass
+    def Set2DScanRecordWaveforms(self, v): self._s2set("wf", bool(v))
+    def Set2DScanElliptical(self, v): pass
+    def Clear2DScanParameters(self): self._s2set("params", [])
+    def Add2DScanParameter(self, v): self._s2["params"].append(v)
+    def Set2DScanSelected(self, v): self._s2["sel"] = int(v)
+
+    def Start2DScan(self):
+        c = self._s2
+        if not self.free_running:
+            return 36  # ScopeTimedOut: nothing triggers the scope
+        a1, a2 = c["a1"], c["a2"]
+        back = dict(self.pos)
+        c["p1"] = np.linspace(c["s1"], c["e1"], c["n1"])
+        c["p2"] = np.linspace(c["s2"], c["e2"], c["n2"])
+        data = np.zeros((c["n1"], c["n2"], len(c["params"])))
+        c["records"] = []
+        for i, u in enumerate(c["p1"]):
+            for j, w in enumerate(c["p2"]):
+                self.pos[a1] = u - self.label_off.get(a1, 0.0)
+                self.pos[a2] = w - self.label_off.get(a2, 0.0)
+                self._record = self._record_now()
+                c["records"].append(self._record.copy())
+                data[i, j] = [self.WaveformCalculate(q) if q != PARAM_PII else float("nan") for q in c["params"]]
+        self.pos.update(back)
+        c["data"] = data
+        return 1
+
+    def Get2DScanFirstPoints(self): return len(self._s2["p1"])
+    def Get2DScanSecondPoints(self): return len(self._s2["p2"])
+    def Get2dScanFirstPosition(self, i): return float(self._s2["p1"][i])
+    def Get2dScanSecondPosition(self, j): return float(self._s2["p2"][j])
+    def Get2DScanDataPoint(self, i, j): return float(self._s2["data"][i, j, self._s2.get("sel", 0)])

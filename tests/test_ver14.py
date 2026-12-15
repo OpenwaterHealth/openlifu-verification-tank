@@ -291,3 +291,50 @@ def test_tilt_decision():
     assert s.tilt_decision(t(0.38, 0.07, 0.23, 0.05))[0]
     assert not s.tilt_decision(t(1.7, 0.1, 1.2, 0.1))[0]   # a bad mount
     assert not s.tilt_decision(t(0.9, 0.5, 0.1, 0.1))[0]   # too scattered to say
+
+
+def _free_record(start_pulse: int, n: int = 16, T: float = 1200.0, dt: float = 0.25, drive: float = 100.0,
+                 weak=()):
+    """A free-running train record that triggered on ``start_pulse``: pickup bursts in each
+    pulse slot (weaker for the ``weak`` foci), noise in the empty one."""
+    rng = np.random.default_rng(start_pulse)
+    t = np.arange(-20.0, (n + 1) * T, dt)
+    v = rng.normal(0, 2e-4, t.size)
+    for k in range(1, n + 1):
+        s_ = (k - start_pulse) % (n + 1)
+        m = (t >= s_ * T) & (t < s_ * T + drive)
+        v[m] += (8e-4 if k in weak else 2e-3) * np.sin(2 * np.pi * 0.4 * t[m] + k)
+    tb = dt * t.size / 10.0
+    return Waveform(volts=v, timebase_us=tb, delay_us=t[0] + tb, volts_per_div=0.01, offset_to_first_div_us=0.0)
+
+
+@pytest.mark.parametrize("start", [1, 2, 9, 16])
+def test_free_slot_order_puts_focus_1_after_the_empty_slot(start):
+    s = _script()
+    order, lev = s.free_slot_order(_free_record(start, weak=(5, 6)), 16, 1200.0, 0.0, 100.0)
+    assert order is not None
+    assert order[start] == 0  # the scope triggered on this pulse
+    assert sorted(order.values()) == sorted(set(range(17)) - {(17 - start) % 17})
+    assert order[1] == (order[16] + 2) % 17  # the empty slot lies between focus 16 and focus 1
+
+
+def test_free_slot_order_refuses_a_record_without_one_empty_slot():
+    s = _script()
+    wf = _free_record(1)
+    t = wf.time_from_trigger_us()
+    v = wf.volts.copy()
+    v[(t >= 16 * 1200.0) & (t < 16 * 1200.0 + 100.0)] += 2e-3  # a 17th pulse fills the empty slot
+    assert s.free_slot_order(Waveform(volts=v, timebase_us=wf.timebase_us, delay_us=wf.delay_us,
+                                      volts_per_div=0.01, offset_to_first_div_us=0.0), 16, 1200.0, 0.0, 100.0)[0] is None
+
+
+def test_soniq_2d_grids_reads_a_2d_scan_file(tmp_path):
+    from openlifu_verification.soniq_client import read_soniq_file, soniq_2d_grids
+    f = tmp_path / "scan.snq"
+    f.write_text("[Soniq Version]\nNumber\t5.3.7.0\n\n[2D Scan]\nParameter 0\tPeak Negative Pressure\tMPa\n"
+                 "Parameter 1\tVRMS\tVRMS\nFirst Axis\t0\n\n[2D Scan Data 0]\n\t-1\t0\t1\n-2\t0.1\t0.2\t0.3\n"
+                 "2\t0.4\t0.5\t0.6\n\n[2D Scan Data 1]\n\t-1\t0\t1\n-2\t1\t2\t3\n2\t4\t5\t6\n", encoding="latin-1")
+    g = soniq_2d_grids(read_soniq_file(f))
+    pnp = g["Peak Negative Pressure"]
+    assert pnp["first_mm"].tolist() == [-2.0, 2.0] and pnp["second_mm"].tolist() == [-1.0, 0.0, 1.0]
+    assert pnp["values"][1, 2] == 0.6 and g["VRMS"]["values"][0, 1] == 2.0
