@@ -198,6 +198,9 @@ _SIGNATURES: dict[str, tuple] = {
     "Set2DScanAutoScale": (None, [_B]),
     "Set2DScanRealTimePlotting": (None, [_B]),
     "Set2DScanRecordWaveforms": (None, [_B]),
+    # Not in the 5.3 manual; the 5.3.7 dialog has these boxes. Called only if the DLL exports them.
+    "Set2DScanRecordPressureWaveforms": (None, [_B]),
+    "Set2DScanSaveWaveforms": (None, [_B]),
     "Set2DScanElliptical": (None, [_B]),
     "Clear2DScanParameters": (None, []),
     "Add2DScanParameter": (None, [_S]),
@@ -702,6 +705,11 @@ class SoniqClient:
             d.Set2DScanElliptical(False)
             d.Set2DScanRealTimePlotting(bool(real_time_plotting))
             d.Set2DScanRecordWaveforms(bool(record_waveforms))
+            for name in ("Set2DScanRecordPressureWaveforms", "Set2DScanSaveWaveforms"):
+                try:
+                    getattr(d, name)(bool(record_waveforms))
+                except AttributeError:
+                    logger.info("SONIQ's DLL has no %s: set that box in the 2D scan dialog", name)
             d.Clear2DScanParameters()
             for p in params:
                 d.Add2DScanParameter(p)
@@ -731,6 +739,13 @@ def read_soniq_file(path) -> dict[str, list[list[str]]]:
         elif cur is not None and line.strip():
             sections[cur].append(line.split("\t"))
     return sections
+
+
+def soniq_scan_flags(sections: dict, section: str = "2D Scan") -> dict[str, str]:
+    """The waveform switches a SONIQ scan file was saved with (Record Waveforms, Record Pressure
+    Waveforms, Save Waveforms), as written in its scan section."""
+    keys = ("Record Waveforms", "Record Pressure Waveforms", "Save Waveforms")
+    return {r[0]: r[1].strip() for r in sections.get(section, []) if len(r) > 1 and r[0] in keys}
 
 
 def soniq_2d_grids(sections: dict) -> dict[str, dict]:
@@ -1081,7 +1096,12 @@ class FakeSoniq:
 
     def SaveFileAs(self, p):  # bench, 8 Dec: a relative path returned 51
         import os
-        return 1 if os.path.isabs(p) else 51
+        if not os.path.isabs(p):
+            return 51
+        # SONIQ 5.3.7 left Save Waveforms FALSE when only RecordWaveforms was set (bench, 15 Dec)
+        Path(p).write_text("[2D Scan]\nRecord Waveforms\tTRUE\nRecord Pressure Waveforms\tFALSE\n"
+                           "Save Waveforms\tFALSE\n", encoding="latin-1")
+        return 1
     def AddComment(self, p): pass
 
     # 1D scan: the transmitter runs continuously, so every point records at once.

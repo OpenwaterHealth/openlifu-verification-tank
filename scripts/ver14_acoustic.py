@@ -92,7 +92,7 @@ from openlifu_verification.preset_foci import (  # noqa: E402
     load_preset)
 from openlifu_verification.pulse_align import estimate_lag_samples, shift_trace  # noqa: E402
 from openlifu_verification.soniq_client import (  # noqa: E402
-    PARAM_PII, PARAM_PNP, PARAM_PPP, SoniqClient, SoniqError, Waveform, capture_shot)
+    PARAM_PII, PARAM_PNP, PARAM_PPP, read_soniq_file, soniq_scan_flags, SoniqClient, SoniqError, Waveform, capture_shot)
 from openlifu_verification.soniq_shot import (  # noqa: E402
     MIN_WINDOW_CYCLES, PRE_EMISSION_GUARD_US, ShotTiming, analyze_shot, averaging_gain, bandpass, drift_fit,
     emission_vs_clean, emission_window_intensity, intensity_envelope, pickup_onset_us, plot_shot, pulse_length_fit,
@@ -370,8 +370,18 @@ def _free_train(self, preset, *, voltage: float, duration_us: float, interval_ms
     return {"mode": "free_train", "cycles": n, "voltage": voltage, "interval_ms": interval_ms, "period_ms": period_ms}
 
 
+def _hv_reading(self) -> float:
+    """The console's measured HV output (V), NaN if it cannot be read."""
+    try:
+        return float(self.tank.lifu.hvcontroller.get_voltage())
+    except Exception as e:  # noqa: BLE001 -- a diagnostic, never a reason to stop
+        logger.warning("HV readback failed: %s", e)
+        return float("nan")
+
+
 PresetTransmitter.run_free_focus = _free_focus
 PresetTransmitter.run_free_train = _free_train
+PresetTransmitter.hv_reading = _hv_reading
 
 
 def timing_preset_path(clinical_path: str) -> Path:
@@ -519,6 +529,9 @@ class FakePresetTransmitter(sd.FakeTransmitter):
     def stop(self):
         self.world.soniq.free_running = False
         self.world.state["free"] = False
+
+    def hv_reading(self):
+        return float(self.world.state.get("voltage") or float("nan"))
 
     def load_train(self, preset, *, voltage, duration_us, interval_ms=TRAIN_INTERVAL_MS, shots=1,
                    repeat_ms=TRAIN_REPEAT_MS):
@@ -1745,14 +1758,18 @@ def step_compare(parts, args, step: Step):
         n = preset.n_foci
         ctx.set_averages(1, gated=False)
         prepare_record(ctx, duration_us=d, z_max_mm=z + 5.0, slots=n + 1, interval_ms=args.free_train_interval_ms)
+        hv_idle = tx.hv_reading()
         tx.run_free_train(preset, voltage=ctx.voltage, duration_us=d, interval_ms=args.free_train_interval_ms,
                           duty_ok=args.free_train_duty_ok)
         ctx.free_running = True
         retakes = 0
+        logger.info("B: HV %.2f V before the train started (set %.2f V)", hv_idle, ctx.voltage)
         try:
             t0 = time.perf_counter()
             for i, p in enumerate(pts):
                 soniq.move_abs(**p)
+                hv = tx.hv_reading()
+                logger.info("B point %d: HV %.2f V while free-running", i, hv)
                 h = (p["x"], p["y"], p["z"])
                 timings = {k: shot_timing(ctx, k, h, d) for k in range(1, n + 1)}
                 lo = min(tm.first_arrival_us for tm in timings.values()) - 2.0
@@ -1773,7 +1790,8 @@ def step_compare(parts, args, step: Step):
                     seg = segment(wf, order[f.index] + 1, T, args.transmit_delay_us)
                     base = {"label": "cmp_B", "mode": "free_train", "method": "B", "point": i, "focus": f.index,
                             "slot": order[f.index], "x_mm": h[0], "y_mm": h[1], "z_mm": h[2],
-                            "record_s": round(cap["record_s"], 3)}
+                            "record_s": round(cap["record_s"], 3), "hv_v": hv,
+                            "interval_ms": args.free_train_interval_ms}
                     row, _, _ = _analyze(ctx, seg, timings[f.index], base)
                     rows.append(row)
                 if i % args.keep_every_cmp == 0:
@@ -1785,6 +1803,7 @@ def step_compare(parts, args, step: Step):
             tx.stop()
             ctx.free_running = False
             ctx.loaded = None
+        logger.info("B: HV %.2f V after the train stopped", tx.hv_reading())
         logger.info("B: %d points in %.0f s (%.2f s per point), %d retakes for a missing empty slot", len(pts),
                     times["B"], times["B"] / len(pts), retakes)
 
@@ -1808,12 +1827,18 @@ def step_compare(parts, args, step: Step):
                 capture_ranged(ctx, [(tm.first_arrival_us - 2.0, tm.last_arrival_us + tm.duration_us + 5.0)])
                 if vdiv_by_focus.get(f.index, 0.0) > ctx.vdiv:
                     ctx.set_vdiv(vdiv_by_focus[f.index])
+                hv = tx.hv_reading()
+                logger.info("C focus %d: HV %.2f V while free-running", f.index, hv)
                 scan = soniq.scan_2d(first_axis="x", first_mm=offs, first_points=n_side, second_axis="y",
                                      second_mm=offs_y, second_points=n_side,
                                      params=(PARAM_PNP, PARAM_PPP, PARAM_PII), record_waveforms=True)
                 path = (step.path / f"C_f{f.index:02d}.snq").resolve()
                 try:
                     soniq.save_as(str(path))
+                    flags = soniq_scan_flags(read_soniq_file(path))
+                    if flags.get("Save Waveforms") != "TRUE":
+                        logger.warning("C focus %d: SONIQ's file has %s: the per-point waveforms are not in it. "
+                                       "Tick Save Waveforms in SONIQ's 2D scan dialog", f.index, flags)
                 except SoniqError as e:
                     logger.error("SONIQ could not save the focus %d scan (%s): its waveforms are lost", f.index, e)
                 times["C_by_focus"][f.index] = time.perf_counter() - tf
@@ -1824,7 +1849,8 @@ def step_compare(parts, args, step: Step):
                                      "x_mm": float(xa), "y_mm": float(yb), "z_mm": z, "vdiv": ctx.vdiv,
                                      "soniq_pnp_mpa": float(g[PARAM_PNP][a, b]),
                                      "soniq_ppp_mpa": float(g[PARAM_PPP][a, b]),
-                                     "soniq_pii": float(g[PARAM_PII][a, b]), "soniq_file": path.name})
+                                     "soniq_pii": float(g[PARAM_PII][a, b]), "soniq_file": path.name,
+                                     "hv_v": hv})
             finally:
                 tx.stop()
                 ctx.free_running = False
@@ -2363,6 +2389,7 @@ def build_parser():
     g.add_argument("--keep-every-cmp", type=int, default=1, help="keep the raw record of every Nth point (A, B)")
     g.add_argument("--free-focus-interval-ms", type=float, default=FREE_FOCUS_MIN_INTERVAL_MS)
     g.add_argument("--free-train-interval-ms", type=float, default=FREE_TRAIN_INTERVAL_MS)
+    g.add_argument("--cmp-tag", default="", help="write compare_<tag> instead of compare (keeps earlier runs)")
     g.add_argument("--free-train-duty-ok", action="store_true",
                    help="allow the free-running train's duty (16 x 100 us per 20.4 ms, 7.8 %%) at the hydrophone")
     g = p.add_argument_group("run")
@@ -2399,7 +2426,8 @@ def main(argv=None):
     preset = load_preset(args.preset or st.get("preset_path"))
     if st.get("preset_sha256") not in (None, preset.sha256):
         raise SystemExit("this session was started with a different preset file (sha256 differs)")
-    step = Step(session, args.step, args)
+    step = Step(session, f"{args.step}_{args.cmp_tag}" if args.step == "compare" and args.cmp_tag else args.step,
+                args)
     step.json(f"args_{datetime.now():%Y%m%d-%H%M%S}.json", vars(args))
     world = FakePresetWorld(args) if args.fake else None
     if args.fake and st.get("fake_stage"):

@@ -338,3 +338,13 @@ def test_soniq_2d_grids_reads_a_2d_scan_file(tmp_path):
     pnp = g["Peak Negative Pressure"]
     assert pnp["first_mm"].tolist() == [-2.0, 2.0] and pnp["second_mm"].tolist() == [-1.0, 0.0, 1.0]
     assert pnp["values"][1, 2] == 0.6 and g["VRMS"]["values"][0, 1] == 2.0
+
+
+def test_soniq_scan_flags_reads_the_waveform_switches(tmp_path):
+    from openlifu_verification.soniq_client import read_soniq_file, soniq_scan_flags
+    f = tmp_path / "scan.snq"
+    # As the bench's 15 Dec C_f01.snq has them
+    f.write_text("[2D Scan]\nAfter Scan\tGoBack\nRecord Waveforms\tTRUE\nRecord Pressure Waveforms\tFALSE\n"
+                 "Save Waveforms\tFALSE\n", encoding="latin-1")
+    assert soniq_scan_flags(read_soniq_file(f)) == {"Record Waveforms": "TRUE", "Record Pressure Waveforms": "FALSE",
+                                                     "Save Waveforms": "FALSE"}
