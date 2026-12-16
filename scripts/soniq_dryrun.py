@@ -537,8 +537,16 @@ def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: floa
     _check_pickup(onsets, f"depth {z_label:g} mm")
     _check_identical(traces, f"depth {z_label:g} mm")
     traces = np.array(traces)
-    aligned, lags = align_pulse_traces(traces, dt_s=(t[1] - t[0]) * 1e-6,
-                                       max_shift_samples=int(0.5 / (t[1] - t[0])))
+    # Records jitter against the trigger (bench, 16 Dec: up to 0.35 us between the 16 records),
+    # so lining them up on the first record makes each depth inherit that record's delay, and
+    # the fitted speed of sound comes out tens of m/s off. Line them up on the median record.
+    max_shift = int(0.5 / (t[1] - t[0]))
+    _, lags = align_pulse_traces(traces, dt_s=(t[1] - t[0]) * 1e-6, max_shift_samples=max_shift)
+    ref = int(np.argsort(lags)[len(lags) // 2])
+    aligned, lags = align_pulse_traces(traces, dt_s=(t[1] - t[0]) * 1e-6, max_shift_samples=max_shift,
+                                       reference=ref)
+    logger.info("depth %g mm: records spread %.0f ns in time; lined up on the median one (record %d)",
+                z_label, float(np.ptp(lags) * 1e9), ref)
     mean = aligned.mean(axis=0)
     # The plane-wave firing step leaves a slowly decaying offset under the trace
     # after the pickup (verificationtank.calibrate_hydrophone_depth). Levelled
