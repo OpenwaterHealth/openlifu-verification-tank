@@ -117,7 +117,7 @@ def test_fake_session_end_to_end(tmp_path):
         "zpeak": {"inner_half_mm": 4, "inner_step_mm": 2, "outer_half_mm": 12, "outer_step_mm": 6},
         "plane11": {"inner_half_mm": 6, "inner_step_mm": 3, "outer_half_mm": 12, "outer_step_mm": 6},
         "post": {"inner_half_mm": 4, "inner_step_mm": 4, "outer_half_mm": 12, "outer_step_mm": 12}}))
-    s.main(["maps", *common, "--plan", str(plan), "--free-train-duty-ok"])  # --mode free, the default
+    s.main(["maps", *common, "--plan", str(plan)])  # --mode free, the default, at its agreed duty
     chk = list(csv.DictReader((sess / "maps" / "free_check.csv").open()))
     assert {r["grid"] for r in chk} == {"axial_xz", "axial_yz", "zpeak", "plane11", "post"}
     assert [r["focus"] for r in chk[:2]] == ["1", "2"]          # the foci `peaks` measured, before each grid
@@ -353,3 +353,14 @@ def test_soniq_scan_flags_reads_the_waveform_switches(tmp_path):
                  "Save Waveforms\tFALSE\n", encoding="latin-1")
     assert soniq_scan_flags(read_soniq_file(f)) == {"Record Waveforms": "TRUE", "Record Pressure Waveforms": "FALSE",
                                                      "Save Waveforms": "FALSE"}
+
+
+def test_free_train_duty_is_accepted_at_the_agreed_interval_only():
+    """16 Dec: the free-running train's 7.8 % duty at 1.2 ms needs no flag; anything denser does."""
+    s = _script()
+    preset = load_preset()
+    v = preset.voltage_range[0]
+    assert s.check_free_train(preset, v, 100.0, 1.2, duty_ok=False) == pytest.approx(17 * 1.2)
+    with pytest.raises(SystemExit, match="--free-train-duty-ok"):
+        s.check_free_train(preset, v, 100.0, 1.15, duty_ok=False)
+    assert s.check_free_train(preset, v, 100.0, 1.15, duty_ok=True) == pytest.approx(17 * 1.15)

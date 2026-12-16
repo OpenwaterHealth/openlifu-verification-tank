@@ -121,6 +121,8 @@ FREE_POINT_S = 5.5  # maps --mode free: move, record and analysis per point (ben
 FREE_CHECK_TOL = 0.10  # maps --mode free: the train's reading at each focus's peak against `peaks`, before each grid
 FREE_TRAIN_INTERVAL_MS = 1.2  # free-running train: 17 slots must fit a 20 ms record (SONIQ's next timebase is 50 ms)
 TRAIN_MODE_DUTY = MAX_TRAIN_ON_US / (2 * 16 * TRAIN_INTERVAL_MS * 1e3)  # the repeated-train limit: 1.6 ms per 40 ms
+# Peter, 16 Dec: the free-running train's 7.8 % (16 x 100 us every 17 x 1.2 ms) is accepted without a flag.
+FREE_TRAIN_DUTY = 16 * 100.0 / (17 * FREE_TRAIN_INTERVAL_MS * 1e3)
 
 # The default scan plan (Q14-9, Q14-10). Every grid is in SONIQ positions in the
 # array frame once `depth` and `align` have relabelled SONIQ.
@@ -320,17 +322,17 @@ def check_free_focus(preset, voltage: float, duration_us: float, interval_ms: fl
 
 def check_free_train(preset, voltage: float, duration_us: float, interval_ms: float, duty_ok: bool) -> float:
     """The free-running train's period (16 pulses and one empty slot); its duty needs --free-train-duty-ok
-    when it is above the repeated-train limit."""
+    when it is above the agreed 7.8 %."""
     check_voltage(preset, voltage)
     if interval_ms * 1e3 < duration_us + 1000.0:
         raise SystemExit("free-running train: the pulse interval must exceed the pulse by the firmware's 1 ms "
                          "profile switch")
     period_ms = (preset.n_foci + 1) * interval_ms
     duty = preset.n_foci * duration_us / (period_ms * 1e3)
-    if duty > TRAIN_MODE_DUTY + 1e-9 and not duty_ok:
+    if duty > FREE_TRAIN_DUTY + 1e-9 and not duty_ok:
         raise SystemExit(f"free-running train: {preset.n_foci} x {duration_us:g} us every {period_ms:g} ms is "
-                         f"{100 * duty:.1f} % duty at the hydrophone, above the {100 * TRAIN_MODE_DUTY:.1f} % "
-                         "of the repeated trains. Add --free-train-duty-ok to run it")
+                         f"{100 * duty:.1f} % duty at the hydrophone, above the {100 * FREE_TRAIN_DUTY:.1f} % agreed "
+                         "for it. Add --free-train-duty-ok to run it")
     return period_ms
 
 
@@ -2329,9 +2331,9 @@ def run_all(argv: list[str], args) -> None:
     if args.mode == "free" and not args.free_train_duty_ok:
         d, n = load_plan(args)["pulse_us"], 16
         duty = n * d / ((n + 1) * args.free_train_interval_ms * 1e3)
-        if duty > TRAIN_MODE_DUTY + 1e-9:
+        if duty > FREE_TRAIN_DUTY + 1e-9:
             raise SystemExit(f"run: maps --mode free (the default) runs the train at {100 * duty:.1f} % duty, above "
-                             f"the {100 * TRAIN_MODE_DUTY:.1f} % of the repeated trains. Add --free-train-duty-ok "
+                             f"the {100 * FREE_TRAIN_DUTY:.1f} % agreed for it. Add --free-train-duty-ok "
                              "(or choose --mode train)")
     rest, skip = [], False
     for i, a in enumerate(argv):
@@ -2487,7 +2489,7 @@ def build_parser():
     g.add_argument("--free-train-interval-ms", type=float, default=FREE_TRAIN_INTERVAL_MS)
     g.add_argument("--cmp-tag", default="", help="write compare_<tag> instead of compare (keeps earlier runs)")
     g.add_argument("--free-train-duty-ok", action="store_true",
-                   help="allow the free-running train's duty (16 x 100 us per 20.4 ms, 7.8 %%) at the hydrophone")
+                   help="allow a free-running train above the agreed 7.8 %% duty (a shorter interval or longer pulse)")
     g = p.add_argument_group("run")
     g.add_argument("--method-session", default=None,
                    help="method-validation session folder whose acq/rfcheck/pickup/pulse/train results this run uses")
