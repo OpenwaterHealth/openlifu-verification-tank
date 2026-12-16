@@ -2404,6 +2404,8 @@ def build_parser():
     g.add_argument("--uncertainty", default=str(ROOT / "docs" / "ver14_uncertainty_budget.json"))
     g.add_argument("--mirror", action="store_true",
                    help="fill foci missing from focus-mode maps from their mirror partner")
+    p.add_argument("--allow-low-bits", action="store_true",
+                   help="keep going when the scope digitizes below 12 bits (otherwise the step stops at its first record)")
     p.add_argument("-v", "--verbose", action="store_true")
     return p
 
@@ -2412,6 +2414,7 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     args.allow_full_drive = True  # VER-14 drives at the preset's own voltage; check_* guard it
     args.foci_list = parse_foci(args.foci)
+    sd.STOP_BELOW_BITS = None if args.allow_low_bits else 12
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     session = Path(args.session)

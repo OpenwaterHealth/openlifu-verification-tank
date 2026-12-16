@@ -580,6 +580,8 @@ def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: floa
 
 
 _RES_WARNED = False
+# Set by a caller (ver14_acoustic) to stop at the first record below this many bits, instead of warning.
+STOP_BELOW_BITS = None
 
 
 def _check_identical(records, what: str) -> None:
@@ -598,6 +600,10 @@ def _check_resolution(wf) -> float:
     logger.info("scope resolution seen in the record: %.1f bits (%.3g mV step on %.3g V full scale)",
                 bits, 2 * wf.full_scale_v() / 2 ** bits * 1e3 if np.isfinite(bits) else float("nan"),
                 wf.full_scale_v())
+    if STOP_BELOW_BITS is not None and np.isfinite(bits) and bits < STOP_BELOW_BITS:
+        raise SystemExit(f"STOPPED: the scope is digitizing at about {bits:.0f} bits. Set 14 bits in SONIQ's "
+                         "oscilloscope dialog (the SONIQ API cannot set it), then rerun this step. "
+                         "Add --allow-low-bits to run anyway.")
     if np.isfinite(bits) and bits < 11 and not _RES_WARNED:
         _RES_WARNED = True
         logger.warning("CHECK: the scope is digitizing at about %.0f bits. Set 14 bits (or more) in "

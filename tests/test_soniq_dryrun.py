@@ -423,3 +423,18 @@ def test_channel_settings_written_only_when_they_differ():
     with SoniqClient(fake) as s:
         s.configure(ScopeConfig(channel=1), freq_MHz=0.4, prf_Hz=50)
     assert writes == []
+
+
+def test_low_scope_resolution_stops_the_step_when_asked():
+    sd = _load_script()
+    wf = _burst_wf(vdiv=0.005)[0]
+    step = 2 * wf.full_scale_v() / 2 ** 9           # a 9-bit record, as on the bench on 16 Dec
+    wf.volts = np.round(wf.volts / step) * step
+    assert sd._check_resolution(wf) == pytest.approx(9.0, abs=0.1)   # default: warn and carry on
+    sd.STOP_BELOW_BITS = 12
+    with pytest.raises(SystemExit, match="14 bits"):
+        sd._check_resolution(wf)
+    wf = _burst_wf(vdiv=0.005)[0]
+    fine = 2 * wf.full_scale_v() / 2 ** 14
+    wf.volts = np.round(wf.volts / fine) * fine
+    assert sd._check_resolution(wf) > 12               # a 14-bit record passes
