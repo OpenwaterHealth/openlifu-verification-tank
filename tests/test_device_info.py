@@ -144,3 +144,32 @@ def test_read_lifu_identity_reads_every_module_and_the_console():
     assert [m["sn"] for m in ident["modules"]] == ["TXM-A", ""]  # stripped; unreadable config left empty
     assert [m["fw"] for m in ident["modules"]] == ["v0", "v1"]
     assert ident["modules"][0]["hwid"] != ident["modules"][1]["hwid"]
+
+
+class _Lifu:
+    """A LIFU interface as a context manager, with chosen devices connected."""
+
+    def __init__(self, tx_ok=True, hv_ok=True, console=("CON-1",), modules=("TXM-A", "TXM-B")):
+        self.txdevice, self.hvcontroller = _Dev(list(modules)), _Dev(list(console))
+        self._ok = (tx_ok, hv_ok)
+
+    def is_device_connected(self):
+        return self._ok
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_read_lifu_serials_from_the_user_configs():
+    """VER-14 form: the array serial comes from each TXM module's user config, the console's from its own."""
+    from openlifu_verification.device_info import read_lifu_serials
+    assert read_lifu_serials(_Lifu) == {"console": "CON-1", "modules": ["TXM-A", "TXM-B"],
+                                        "console_connected": True, "tx_connected": True}
+    assert read_lifu_serials(lambda: _Lifu(hv_ok=False)) == {
+        "console": "", "modules": ["TXM-A", "TXM-B"], "console_connected": False, "tx_connected": True}
+    assert read_lifu_serials(lambda: _Lifu(tx_ok=False))["modules"] == []
+    with pytest.raises(RuntimeError, match="Neither"):
+        read_lifu_serials(lambda: _Lifu(tx_ok=False, hv_ok=False))

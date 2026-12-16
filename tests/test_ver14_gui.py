@@ -104,6 +104,60 @@ def test_form_widgets_map_to_argv_and_remember_files(tmp_path, settings):
     assert not again.method_edit.isEnabled()
 
 
+SERIALS = {"console": "WL134Q00007", "modules": ["VA-0012", "VA-0012"], "console_connected": True,
+           "tx_connected": True}
+
+
+def test_serials_fill_from_the_device_user_configs(settings):
+    dlg = gui.Ver14Form(settings=settings, read_serials=lambda: SERIALS)
+    dlg.read_from_devices()
+    assert not dlg.start_button.isEnabled()  # the run waits for the USB ports
+    dlg._serial_reader.wait()
+    QApplication.processEvents()
+    assert dlg.serial_edit.text() == "VA-0012"  # both modules carry the array's serial
+    assert dlg.console_edit.text() == "WL134Q00007" and dlg.console_edit.isReadOnly()
+    assert dlg.serial_note.text() == "Read from the TXM user config"
+    assert dlg.console_note.text() == "Read from the console user config"
+    assert dlg.session_edit.text() == gui.default_session_folder("VA-0012")
+    assert dlg.start_button.isEnabled()
+
+
+def test_typed_serial_is_kept_and_the_device_serial_shown(settings):
+    dlg = gui.Ver14Form(settings=settings, read_serials=None)
+    dlg.serial_edit.setText("VA-0099")
+    dlg.on_serials_read(SERIALS)
+    assert dlg.serial_edit.text() == "VA-0099"
+    assert "says VA-0012" in dlg.serial_note.text()
+    # A serial the devices filled in is replaced on the next read.
+    dlg.serial_edit.setText("")
+    dlg.on_serials_read({**SERIALS, "modules": ["VA-0013"]})
+    dlg.on_serials_read({**SERIALS, "modules": ["VA-0014"]})
+    assert dlg.serial_edit.text() == "VA-0014"
+
+
+@pytest.mark.parametrize("serials, error, array_note, console_note", [
+    (None, "Neither the console nor the transmitter is connected.",
+     "Could not read the devices: type the serial from the array label", ""),
+    ({"console": "", "modules": [], "console_connected": True, "tx_connected": False}, "",
+     "Transmitter not connected: type the serial from the array label", "No serial in the console user config"),
+    ({"console": "C", "modules": ["", ""], "console_connected": False, "tx_connected": True}, "",
+     "No serial in the TXM user config: type it from the array label", "Console not connected"),
+    ({"console": "C", "modules": ["A", ""], "console_connected": True, "tx_connected": True}, "",
+     "Read from the TXM user configs (one module has no serial)", "Read from the console user config"),
+])
+def test_serial_notes_say_what_to_do(settings, serials, error, array_note, console_note):
+    dlg = gui.Ver14Form(settings=settings, read_serials=None)
+    dlg.on_serials_read(serials, error)
+    assert (dlg.serial_note.text(), dlg.console_note.text()) == (array_note, console_note)
+    assert dlg.serial_note.toolTip() == error
+    assert dlg.serial_edit.text() == ("A" if serials and serials["modules"] == ["A", ""] else "")
+
+
+def test_array_serial_joins_distinct_module_serials():
+    assert gui.array_serial_from(["FAKE-TXM0", "FAKE-TXM1"]) == "FAKE-TXM0/FAKE-TXM1"
+    assert gui.array_serial_from(["VA-1", "", "VA-1"]) == "VA-1"
+
+
 def test_start_with_missing_fields_shows_problems_and_does_not_run(settings, monkeypatch):
     ran = []
     monkeypatch.setattr(gui, "run_once", lambda *a, **k: ran.append(a))

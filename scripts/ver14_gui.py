@@ -3,6 +3,11 @@
 The operator fills in the form (initials, array serial, water temperature
 and dissolved oxygen, the clinical preset file, the method-validation
 session folder and the session folder for this unit) and clicks Start.
+When the form opens, or on "Read from devices", the array serial is read
+from the transmitter modules' user configs and the console serial from
+the console's, as the run records them. A serial the operator typed is
+kept.
+
 The run goes on a background thread while a progress dialog shows the
 current stage (session, depth, align, peaks, maps, timing, analyze), a
 progress bar and the log. The bar follows the focus count in ``peaks``
@@ -36,7 +41,7 @@ import traceback
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import matplotlib
 
@@ -71,6 +76,7 @@ from openlifu_verification.gui_common import (  # noqa: E402
     _Phase,
     apply_theme,
 )
+from openlifu_verification.device_info import read_lifu_serials  # noqa: E402
 from openlifu_verification.paths import APP_ICON  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -409,15 +415,71 @@ class ResultDialog(QDialog):
 
 
 # ----------------------------------------------------------------------
+# Serial numbers from the device user configs
+# ----------------------------------------------------------------------
+def array_serial_from(modules: list[str]) -> str:
+    """The array serial as the run records it: the TXM modules' serials,
+    each once, joined with "/"."""
+    return "/".join(dict.fromkeys(sn for sn in modules if sn))
+
+
+def serial_status(serials: Optional[dict], error: str = "") -> tuple[str, str]:
+    """Operator-facing notes for the array and console serial fields,
+    from :func:`read_lifu_serials`'s result (or the error it raised)."""
+    if serials is None:
+        return "Could not read the devices: type the serial from the array label", ""
+    if not serials.get("tx_connected"):
+        array = "Transmitter not connected: type the serial from the array label"
+    elif not array_serial_from(serials.get("modules") or []):
+        array = "No serial in the TXM user config: type it from the array label"
+    elif not all(serials["modules"]):
+        array = "Read from the TXM user configs (one module has no serial)"
+    else:
+        array = "Read from the TXM user config"
+    if not serials.get("console_connected"):
+        console = "Console not connected"
+    elif not serials.get("console"):
+        console = "No serial in the console user config"
+    else:
+        console = "Read from the console user config"
+    return array, console
+
+
+class _SerialReader(QThread):
+    """Reads the serials once, off the GUI thread. Emits
+    ``done(serials or None, error)``."""
+
+    done = Signal(object, str)
+
+    def __init__(self, read: Callable[[], dict], parent=None):
+        super().__init__(parent)
+        self._read = read
+
+    def run(self) -> None:
+        try:
+            serials = self._read()
+        except Exception as e:  # noqa: BLE001 - shown to the operator
+            logger.warning("Could not read the device serial numbers: %s", e)
+            self.done.emit(None, str(e))
+            return
+        self.done.emit(serials, "")
+
+
+# ----------------------------------------------------------------------
 # Form
 # ----------------------------------------------------------------------
 class Ver14Form(QDialog):
     """The start screen: what the run needs, then Start."""
 
     def __init__(self, settings: Optional[QSettings] = None,
+                 read_serials: Optional[Callable[[], dict]] = read_lifu_serials,
                  parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setWindowTitle("VER-14 acoustic output run")
+        self._read_serials = read_serials
+        self._serial_reader: Optional[_SerialReader] = None
+        self._serial_autofill = ""  # what the devices filled in, if the operator kept it
+        self._shown_once = False
         self._settings = settings if settings is not None else QSettings(
             SETTINGS_ORG, SETTINGS_APP)
 
@@ -439,8 +501,31 @@ class Ver14Form(QDialog):
         self.operator_edit.setMaxLength(8)
         self.serial_edit = QLineEdit()
         self.serial_edit.setPlaceholderText("as on the array label")
+        self.read_button = QPushButton("Read from devices")
+        self.read_button.setToolTip(
+            "Read the serial numbers from the transmitter (TXM) and console "
+            "user configs. Plug in the array and console first.")
+        self.read_button.clicked.connect(self.read_from_devices)
+        self.read_button.setEnabled(read_serials is not None)
+        serial_row = QWidget()
+        sr = QHBoxLayout(serial_row)
+        sr.setContentsMargins(0, 0, 0, 0)
+        sr.addWidget(self.serial_edit, 1)
+        sr.addWidget(self.read_button)
+        self.serial_note = QLabel("")
+        self.serial_note.setProperty("role", "subtle")
+        self.serial_note.setWordWrap(True)
+        self.console_edit = QLineEdit()
+        self.console_edit.setReadOnly(True)
+        self.console_edit.setPlaceholderText("read from the console")
+        self.console_note = QLabel("")
+        self.console_note.setProperty("role", "subtle")
+        self.console_note.setWordWrap(True)
         uf.addRow("Operator initials", self.operator_edit)
-        uf.addRow("Array serial", self.serial_edit)
+        uf.addRow("Array serial", serial_row)
+        uf.addRow("", self.serial_note)
+        uf.addRow("Console serial", self.console_edit)
+        uf.addRow("", self.console_note)
 
         # --- Water ---
         water = QGroupBox("Water")
@@ -523,6 +608,51 @@ class Ver14Form(QDialog):
         b.clicked.connect(on_browse)
         row.addWidget(b)
         return w
+
+    # --- serial numbers from the devices ---
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._shown_once:
+            self._shown_once = True
+            self.read_from_devices()
+
+    def read_from_devices(self) -> None:
+        """Read the TXM and console serials in the background; Start
+        waits until the read is done (the run needs the USB ports)."""
+        if self._read_serials is None or (
+                self._serial_reader is not None and self._serial_reader.isRunning()):
+            return
+        self.serial_note.setText("Reading the device user configs\u2026")
+        self.console_note.setText("")
+        self.read_button.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self._serial_reader = _SerialReader(self._read_serials, self)
+        self._serial_reader.done.connect(self.on_serials_read)
+        self._serial_reader.start()
+
+    def on_serials_read(self, serials: Optional[dict], error: str = "") -> None:
+        """Fill the serial fields from what the devices report. A serial
+        the operator typed is kept."""
+        self.read_button.setEnabled(self._read_serials is not None)
+        self.start_button.setEnabled(True)
+        array_note, console_note = serial_status(serials, error)
+        array = array_serial_from((serials or {}).get("modules") or [])
+        typed = self.serial_edit.text().strip()
+        if array and (not typed or typed == self._serial_autofill):
+            self._serial_autofill = array
+            self.serial_edit.setText(array)
+        elif array and typed != array:
+            array_note = (f"The TXM user config says {array}; keeping the "
+                          "serial typed here")
+        self.serial_note.setText(array_note)
+        self.serial_note.setToolTip(error)
+        self.console_edit.setText((serials or {}).get("console") or "")
+        self.console_note.setText(console_note)
+
+    def done(self, result: int) -> None:
+        if self._serial_reader is not None:
+            self._serial_reader.wait()
+        super().done(result)
 
     # --- field behaviour ---
     def _on_serial_changed(self, text: str) -> None:
@@ -622,7 +752,9 @@ def run_once(form: RunForm, parent: Optional[QWidget] = None) -> str:
 
     kind = outcome["kind"]
     if kind == "completed":
-        ResultDialog(Path(outcome["payload"]), form.array_serial, parent).exec()
+        # A rehearsal records the simulated array, so its serial is not compared.
+        ResultDialog(Path(outcome["payload"]), "" if form.rehearsal else form.array_serial,
+                     parent).exec()
     elif kind == "stopped":
         QMessageBox.information(
             parent, "Run stopped",
