@@ -1,5 +1,6 @@
 """VER-14 scripted acquisition: preset geometry, train segmentation, analysis
 helpers, and a fake end-to-end session (no hardware)."""
+import csv
 import importlib.util
 import json
 import math
@@ -107,7 +108,7 @@ def test_fake_session_end_to_end(tmp_path):
     s.main(["rfcheck", *common, "--rf-depths", "11", "25", "30", "35", "--rf-foci", "1", "--rf-records", "4",
             "--averages", "2"])
     s.main(["pickup", *common, "--pk-depths", "50", "--pk-records", "4"])
-    s.main(["pulse", *common, "--pulse-lengths-us", "20", "50", "100", "--pulse-repeats", "2", "--averages", "2"])
+    s.main(["pulse", *common, "--pulse-lengths-us", "20", "50", "100", "200", "--pulse-repeats", "2", "--averages", "2"])
     s.main(["train", *common, "--train-repeats", "3", "--averages", "2"])
     s.main(["peaks", *common, "--foci", "1-2", "--peak-repeats", "3", "--averages", "2"])
     plan = tmp_path / "plan.json"
@@ -116,7 +117,11 @@ def test_fake_session_end_to_end(tmp_path):
         "zpeak": {"inner_half_mm": 4, "inner_step_mm": 2, "outer_half_mm": 12, "outer_step_mm": 6},
         "plane11": {"inner_half_mm": 6, "inner_step_mm": 3, "outer_half_mm": 12, "outer_step_mm": 6},
         "post": {"inner_half_mm": 4, "inner_step_mm": 4, "outer_half_mm": 12, "outer_step_mm": 12}}))
-    s.main(["maps", *common, "--plan", str(plan)])
+    s.main(["maps", *common, "--plan", str(plan), "--free-train-duty-ok"])  # --mode free, the default
+    chk = list(csv.DictReader((sess / "maps" / "free_check.csv").open()))
+    assert {r["grid"] for r in chk} == {"axial_xz", "axial_yz", "zpeak", "plane11", "post"}
+    assert [r["focus"] for r in chk[:2]] == ["1", "2"]          # the foci `peaks` measured, before each grid
+    assert all(abs(float(r["ratio"]) - 1) < 0.1 for r in chk)
     st = json.loads((sess / "session.json").read_text())
     assert st["depth_ok"] and st["tilt_ok"] and st["pulse_check_ok"] and st["train_check_ok"]
     assert st["acq_ok"] and st["rfcheck_ok"] and st["noise_random"] and st["emission_ok"]

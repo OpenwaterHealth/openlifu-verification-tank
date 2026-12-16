@@ -117,6 +117,8 @@ TRAIN_REPEAT_MS = 100.0      # SONIQ averaging, train mode: one whole train per 
 CLEAN_END_MARGIN_US = 1.25   # clean window ends half a cycle before the first element's sound falls
 CLEAN_START_MARGIN_US = 2.0  # until `rfcheck` measures how long the pickup takes to die away
 FREE_FOCUS_MIN_INTERVAL_MS = 5.0  # Peter, 15 Dec: one focus free-running, 100 us every 5 ms (2 % duty), is ok
+FREE_POINT_S = 5.5  # maps --mode free: move, record and analysis per point (bench, 15 Dec: 5.5 s; 16 Dec: 3.8 s)
+FREE_CHECK_TOL = 0.10  # maps --mode free: the train's reading at each focus's peak against `peaks`, before each grid
 FREE_TRAIN_INTERVAL_MS = 1.2  # free-running train: 17 slots must fit a 20 ms record (SONIQ's next timebase is 50 ms)
 TRAIN_MODE_DUTY = MAX_TRAIN_ON_US / (2 * 16 * TRAIN_INTERVAL_MS * 1e3)  # the repeated-train limit: 1.6 ms per 40 ms
 
@@ -1716,6 +1718,45 @@ def compare_grid(centre: dict, half: float, step: float) -> list[dict]:
     return pts
 
 
+def take_free_point(ctx: Ctx, p: dict, d: float, foci: list[int], *, interval_ms: float, base: dict,
+                    keep: bool) -> tuple[list[dict], int]:
+    """One record at p (already moved there) while the train free-runs (16 pulses and an empty
+    slot), cut into one row per focus in ``foci``. Returns the rows and the retakes needed."""
+    n = ctx.preset.n_foci
+    T = interval_ms * 1e3
+    hv = ctx.tx.hv_reading()
+    h = (p["x"], p["y"], p["z"])
+    timings = {k: shot_timing(ctx, k, h, d) for k in range(1, n + 1)}
+    lo = min(tm.first_arrival_us for tm in timings.values()) - 2.0
+    hi = max(tm.last_arrival_us + tm.duration_us for tm in timings.values()) + 5.0
+    win = [(s_ * T + lo, s_ * T + hi) for s_ in range(n + 1)]
+    retakes, order = 0, None
+    for attempt in range(3):
+        wf, cap = capture_ranged(ctx, win)
+        order, lev = free_slot_order(wf, n, T, ctx.args.transmit_delay_us, d)
+        if order:
+            break
+        retakes += 1
+        logger.warning("free train at (%.2f, %.2f, %.2f): no single empty slot in the record (slot levels %s mV); "
+                       "retaking", *h, np.round(1e3 * lev, 2).tolist())
+    if not order:
+        logger.error("free train at (%.2f, %.2f, %.2f): 3 records without a single empty slot; point skipped", *h)
+        return [], retakes
+    rows = []
+    for k in foci:
+        seg = segment(wf, order[k] + 1, T, ctx.args.transmit_delay_us)
+        row, _, _ = _analyze(ctx, seg, timings[k], {**base, "mode": "free_train", "focus": k, "slot": order[k],
+                                                    "x_mm": h[0], "y_mm": h[1], "z_mm": h[2],
+                                                    "record_s": round(cap["record_s"], 3), "hv_v": hv,
+                                                    "interval_ms": interval_ms})
+        rows.append(row)
+    if keep:
+        ctx.step.add_shot(wf, {**base, "position": h, "interval_us": T, "slots": order, "capture": cap,
+                               "dt_us": wf.dt_us,
+                               "t_first_us": float(wf.time_from_trigger_us()[0] - ctx.args.transmit_delay_us)})
+    return rows, retakes
+
+
 def step_compare(parts, args, step: Step):
     """Three ways to take the same small x-y grid, for the map method:
     A, the current maps: at each point, each focus armed, fired and recorded in turn;
@@ -1754,7 +1795,6 @@ def step_compare(parts, args, step: Step):
                     times["A"] / len(pts))
 
     if "B" in args.cmp_methods:
-        T = args.free_train_interval_ms * 1e3
         n = preset.n_foci
         ctx.set_averages(1, gated=False)
         prepare_record(ctx, duration_us=d, z_max_mm=z + 5.0, slots=n + 1, interval_ms=args.free_train_interval_ms)
@@ -1768,36 +1808,13 @@ def step_compare(parts, args, step: Step):
             t0 = time.perf_counter()
             for i, p in enumerate(pts):
                 soniq.move_abs(**p)
-                hv = tx.hv_reading()
-                logger.info("B point %d: HV %.2f V while free-running", i, hv)
-                h = (p["x"], p["y"], p["z"])
-                timings = {k: shot_timing(ctx, k, h, d) for k in range(1, n + 1)}
-                lo = min(tm.first_arrival_us for tm in timings.values()) - 2.0
-                hi = max(tm.last_arrival_us + tm.duration_us for tm in timings.values()) + 5.0
-                win = [(s_ * T + lo, s_ * T + hi) for s_ in range(n + 1)]
-                for attempt in range(3):
-                    wf, cap = capture_ranged(ctx, win)
-                    order, lev = free_slot_order(wf, n, T, args.transmit_delay_us, d)
-                    if order:
-                        break
-                    retakes += 1
-                    logger.warning("B point %d: no single empty slot in the record (slot levels %s mV); retaking",
-                                   i, np.round(1e3 * lev, 2).tolist())
-                if not order:
-                    logger.error("B point %d: 3 records without a single empty slot; point skipped", i)
-                    continue
-                for f in foci:
-                    seg = segment(wf, order[f.index] + 1, T, args.transmit_delay_us)
-                    base = {"label": "cmp_B", "mode": "free_train", "method": "B", "point": i, "focus": f.index,
-                            "slot": order[f.index], "x_mm": h[0], "y_mm": h[1], "z_mm": h[2],
-                            "record_s": round(cap["record_s"], 3), "hv_v": hv,
-                            "interval_ms": args.free_train_interval_ms}
-                    row, _, _ = _analyze(ctx, seg, timings[f.index], base)
-                    rows.append(row)
-                if i % args.keep_every_cmp == 0:
-                    step.add_shot(wf, {"label": "cmp_B", "point": i, "position": h, "interval_us": T,
-                                       "slots": order, "capture": cap, "dt_us": wf.dt_us,
-                                       "t_first_us": float(wf.time_from_trigger_us()[0] - args.transmit_delay_us)})
+                r, n_re = take_free_point(ctx, p, d, [f.index for f in foci],
+                                          interval_ms=args.free_train_interval_ms,
+                                          base={"label": "cmp_B", "method": "B", "point": i},
+                                          keep=i % args.keep_every_cmp == 0)
+                logger.info("B point %d: HV %.2f V while free-running", i, r[0]["hv_v"] if r else float("nan"))
+                rows += r
+                retakes += n_re
             times["B"] = time.perf_counter() - t0
         finally:
             tx.stop()
@@ -2092,13 +2109,26 @@ def step_maps(parts, args, step: Step):
     plan = load_plan(args)
     d = plan["pulse_us"]
     train = args.mode == "train"
+    free = args.mode == "free"  # the train free-running, one record per point (compare B, 15-16 Dec)
     if train and not st.get("train_check_ok") and not args.fake:
-        raise SystemExit("maps --mode train needs a passed `train` step in this session (or use --mode focus)")
-    ctx.set_averages(args.map_averages)
+        raise SystemExit("maps --mode train needs a passed `train` step in this session (or use --mode free)")
+    if free:
+        if args.map_averages > 1:
+            raise SystemExit("maps --mode free takes one record per point; --map-averages must be 1")
+        check_free_train(preset, ctx.voltage, d, args.free_train_interval_ms, args.free_train_duty_ok)
+        ctx.set_averages(1, gated=False)
+    else:
+        ctx.set_averages(args.map_averages)
+    peaks_path = Path(args.session) / "peaks" / "peaks.json"
+    peaks = [r for r in json.loads(peaks_path.read_text()) if r["focus"] in args.foci_list] \
+        if free and peaks_path.exists() else []
+    if free and not peaks:
+        logger.warning("CHECK: no `peaks` results in this session, so the free-running train's level cannot be "
+                       "checked before each grid")
     grids = [g for g in GRID_ORDER if g in args.grids]
     foci = args.foci_list
     zp = st.get("z_peak_mm")
-    k0 = None if train else foci[0]
+    k0 = None if train or free else foci[0]
     n_pts = n_short = n_none = 0
     for g in grids:
         for p in grid_points(g, plan, zp if zp is not None else 35.0):
@@ -2115,18 +2145,20 @@ def step_maps(parts, args, step: Step):
                        "window reading stands in (marked 'emission'; pickup and echo uncertainty: see `pickup`, "
                        "emission vs clean %s)", n_none, ctx.start_margin_us,
                        "within limits" if st.get("pickup_ok") else "NOT within 2 %")
-    n_rec = n_pts * (1 if train else len(foci))
+    n_rec = n_pts * (1 if train or free else len(foci))
     by_n = {int(k): v for k, v in (st.get("seconds_per_record_by_averages") or {}).items()}
     sps = (st.get("seconds_per_train_record") if train else by_n.get(ctx.averages)) or \
         (float(st.get("seconds_per_record") or SECONDS_PER_RECORD) + ctx.fire_period_s())
     sps = float(sps) + 2.5  # + the move and analysis (bench, 14 Dec: 7.6 s a point against 4.7 s a record)
+    if free:
+        sps = FREE_POINT_S
     logger.info("maps (%s mode, %d averages): %s, %s; %d points (%d with a 1-3 cycle clean window), about %d "
                 "records, about %.1f h", args.mode, ctx.averages, ", ".join(grids),
-                "all foci per record" if train else f"{len(foci)} foci", n_pts, n_short, n_rec, n_rec * sps / 3600)
+                "all foci per record" if train or free else f"{len(foci)} foci", n_pts, n_short, n_rec, n_rec * sps / 3600)
     if args.estimate_only:
         return
     step.json("plan.json", plan)
-    keep_every = args.keep_every if args.keep_every is not None else (20 if train else 1)
+    keep_every = args.keep_every if args.keep_every is not None else (20 if train or free else 1)
     for g in grids:
         if g == "zpeak":
             if zp is None:
@@ -2135,48 +2167,103 @@ def step_maps(parts, args, step: Step):
                 update_session(Path(args.session), z_peak_mm=zp)
             logger.info("maps: z_peak plane at z = %.1f mm", zp)
         pts = grid_points(g, plan, zp)
-        prepare_record(ctx, duration_us=d, z_max_mm=max(p["z"] for p in pts), train=train)
-        for k in ([None] if train else foci):
-            stem = f"{g}_train" if train else f"{g}_f{k:02d}"
-            csv_path = step.path / f"{stem}.csv"
-            if args.redo and csv_path.exists():
-                csv_path.unlink()
-            done = {int(r["point"]) for r in read_csv(csv_path)} if csv_path.exists() else set()
-            todo = [(i, p) for i, p in enumerate(pts) if i not in done and p["z"] >= MIN_Z_MM]
-            if not todo:
-                logger.info("maps: %s already complete", stem)
-                continue
-            logger.info("maps: %s: %d of %d points to take", stem, len(todo), len(pts))
-            ctx.vdiv = args.vdiv
-            ctx.set_vdiv(ctx.vdiv)
-            t0, buf, n_done = time.perf_counter(), [], 0
-            t_move = t_rec = 0.0
-            step.records, step.meta = [], []
-            for i, p in todo:
-                tm = time.perf_counter()
-                soniq.move_abs(**p)
-                t_move += time.perf_counter() - tm
-                keep = keep_every > 0 and i % keep_every == 0
-                extra = {"grid": g, "point": i}
-                rows = take_point(ctx, k, p, duration_us=d, label=g, keep=keep, extra=extra)
-                t_rec += float(rows[0]["record_s"]) if rows else 0.0
-                buf += rows
-                n_done += 1
-                if len(buf) >= 50 * (preset.n_foci if train else 1):
-                    write_csv(csv_path, buf, append=True)
-                    buf = []
-                if n_done % 100 == 0:
-                    el = time.perf_counter() - t0
-                    logger.info("maps: %s: %d/%d points, %.1f min left; per point %.2f s: move %.2f, arm to record and "
-                                "fetch %.2f, analysis %.2f", stem, n_done, len(todo),
-                                el / n_done * (len(todo) - n_done) / 60, el / n_done, t_move / n_done,
-                                t_rec / n_done, (el - t_move - t_rec) / n_done)
+        z_max = max([p["z"] for p in pts] + [r["z_mm"] for r in peaks])
+        if free:
+            prepare_record(ctx, duration_us=d, z_max_mm=z_max, slots=preset.n_foci + 1,
+                           interval_ms=args.free_train_interval_ms)
+            hv_idle = tx.hv_reading()
+            tx.run_free_train(preset, voltage=ctx.voltage, duration_us=d, interval_ms=args.free_train_interval_ms,
+                              duty_ok=args.free_train_duty_ok)
+            ctx.free_running = True
+            logger.info("maps: %s: the train free-running; HV %.2f V before it started (set %.2f V)", g, hv_idle,
+                        ctx.voltage)
+        else:
+            prepare_record(ctx, duration_us=d, z_max_mm=z_max, train=train)
+        try:
+            if free and peaks:
+                # 15 Dec: one free-running map read a quarter of the level everywhere, for no reason
+                # found since. Before each grid, read each focus at its own peak and compare with `peaks`.
+                chk = []
+                for r in peaks:
+                    pos = {"x": r["x_mm"], "y": r["y_mm"], "z": r["z_mm"]}
+                    soniq.move_abs(**pos)
+                    got, _ = take_free_point(ctx, pos, d, [r["focus"]], interval_ms=args.free_train_interval_ms,
+                                             base={"label": f"{g}_check", "grid": g}, keep=False)
+                    ratio = got[0]["pnp_mpa"] / r["pnp_mpa"] if got else float("nan")
+                    chk.append({"grid": g, "focus": r["focus"], "peaks_pnp_mpa": r["pnp_mpa"],
+                                "free_pnp_mpa": got[0]["pnp_mpa"] if got else float("nan"), "ratio": ratio,
+                                "hv_v": got[0]["hv_v"] if got else float("nan")})
+                write_csv(step.path / "free_check.csv", chk, append=True)
+                ratios = np.array([c["ratio"] for c in chk], float)
+                med = float(np.nanmedian(ratios)) if np.isfinite(ratios).any() else float("nan")
+                off = [c["focus"] for c in chk if not abs(c["ratio"] - 1) <= FREE_CHECK_TOL]
+                logger.info("maps: %s: free-running train against `peaks` at each focus's peak: median ratio %.3f "
+                            "(range %.3f-%.3f)", g, med, np.nanmin(ratios), np.nanmax(ratios))
+                if not abs(med - 1) <= FREE_CHECK_TOL:
+                    raise SystemExit(f"STOPPED: the free-running train reads {med:.2f} x the `peaks` level at the "
+                                     f"foci's peaks (limit +/-{100 * FREE_CHECK_TOL:.0f} %); see "
+                                     "maps/free_check.csv and the HV in the log. Rerun maps to resume.")
+                if off:
+                    logger.warning("CHECK: maps: %s: foci %s read more than %.0f %% off their `peaks` level", g,
+                                   off, 100 * FREE_CHECK_TOL)
+            for k in ([None] if train or free else foci):
+                _map_grid(ctx, step, args, g, k, pts, d, free, keep_every)
+        finally:
+            if free:
+                tx.stop()
+                ctx.free_running = False
+                ctx.loaded = None
+                logger.info("maps: %s: HV %.2f V after the train stopped", g, tx.hv_reading())
+
+
+def _map_grid(ctx: Ctx, step: Step, args, g: str, k, pts: list, d: float, free: bool, keep_every: int) -> None:
+    """Take one grid's remaining points for focus k (None: every focus per record), appending to its csv."""
+    soniq, preset = ctx.soniq, ctx.preset
+    stem = f"{g}_train" if k is None else f"{g}_f{k:02d}"
+    csv_path = step.path / f"{stem}.csv"
+    if args.redo and csv_path.exists():
+        csv_path.unlink()
+    done = {int(r["point"]) for r in read_csv(csv_path)} if csv_path.exists() else set()
+    todo = [(i, p) for i, p in enumerate(pts) if i not in done and p["z"] >= MIN_Z_MM]
+    if not todo:
+        logger.info("maps: %s already complete", stem)
+        return
+    logger.info("maps: %s: %d of %d points to take", stem, len(todo), len(pts))
+    ctx.vdiv = args.vdiv
+    ctx.set_vdiv(ctx.vdiv)
+    t0, buf, n_done = time.perf_counter(), [], 0
+    t_move = t_rec = 0.0
+    step.records, step.meta = [], []
+    for i, p in todo:
+        tm = time.perf_counter()
+        soniq.move_abs(**p)
+        t_move += time.perf_counter() - tm
+        keep = keep_every > 0 and i % keep_every == 0
+        extra = {"grid": g, "point": i}
+        if free:
+            rows, _ = take_free_point(ctx, p, d, list(range(1, preset.n_foci + 1)),
+                                      interval_ms=args.free_train_interval_ms,
+                                      base={"label": g, **extra}, keep=keep)
+        else:
+            rows = take_point(ctx, k, p, duration_us=d, label=g, keep=keep, extra=extra)
+        t_rec += float(rows[0]["record_s"]) if rows else 0.0
+        buf += rows
+        n_done += 1
+        if len(buf) >= 50 * (preset.n_foci if k is None else 1):
             write_csv(csv_path, buf, append=True)
-            if step.records:
-                n = len(list(step.path.glob(f"{stem}_records*.npz")))
-                save_records(step.path / f"{stem}_records{n:02d}.npz", step.records, step.meta)
-            step.records, step.meta, step.rows = [], [], []
-            logger.info("maps: %s: %d points in %.1f min", stem, n_done, (time.perf_counter() - t0) / 60)
+            buf = []
+        if n_done % 100 == 0:
+            el = time.perf_counter() - t0
+            logger.info("maps: %s: %d/%d points, %.1f min left; per point %.2f s: move %.2f, arm to record and "
+                        "fetch %.2f, analysis %.2f", stem, n_done, len(todo),
+                        el / n_done * (len(todo) - n_done) / 60, el / n_done, t_move / n_done,
+                        t_rec / n_done, (el - t_move - t_rec) / n_done)
+    write_csv(csv_path, buf, append=True)
+    if step.records:
+        n = len(list(step.path.glob(f"{stem}_records*.npz")))
+        save_records(step.path / f"{stem}_records{n:02d}.npz", step.records, step.meta)
+    step.records, step.meta, step.rows = [], [], []
+    logger.info("maps: %s: %d points in %.1f min", stem, n_done, (time.perf_counter() - t0) / 60)
 
 
 def load_plan(args) -> dict:
@@ -2239,6 +2326,13 @@ def import_method(session: Path, method_dir: Path) -> None:
 def run_all(argv: list[str], args) -> None:
     """The VER-14 test on one unit: every per-unit step in order, stopping on a failed set-up check."""
     session = Path(args.session)
+    if args.mode == "free" and not args.free_train_duty_ok:
+        d, n = load_plan(args)["pulse_us"], 16
+        duty = n * d / ((n + 1) * args.free_train_interval_ms * 1e3)
+        if duty > TRAIN_MODE_DUTY + 1e-9:
+            raise SystemExit(f"run: maps --mode free (the default) runs the train at {100 * duty:.1f} % duty, above "
+                             f"the {100 * TRAIN_MODE_DUTY:.1f} % of the repeated trains. Add --free-train-duty-ok "
+                             "(or choose --mode train)")
     rest, skip = [], False
     for i, a in enumerate(argv):
         if skip:
@@ -2367,7 +2461,9 @@ def build_parser():
     g.add_argument("--peak-repeats", type=int, default=4, help="averaged records at each focus peak")
     g.add_argument("--foci", default="1-16")
     g = p.add_argument_group("maps")
-    g.add_argument("--mode", choices=["train", "focus"], default="train")
+    g.add_argument("--mode", choices=["free", "train", "focus"], default="free",
+                   help="free (default): the train free-running, one record per point; train: the train fired "
+                        "per point; focus: each focus fired per point")
     g.add_argument("--plan", default=None, help="JSON overriding parts of the default scan plan")
     g.add_argument("--grids", nargs="+", default=list(GRID_ORDER), choices=list(GRID_ORDER))
     g.add_argument("--redo", action="store_true", help="retake what is already saved")
