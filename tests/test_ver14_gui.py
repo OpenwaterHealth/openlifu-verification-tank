@@ -54,7 +54,7 @@ def test_argv_for_a_rehearsal_needs_no_method_session(tmp_path):
     form = _form(tmp_path, rehearsal=True, method_session="", preset="", water_temp_c="22,0")
     assert gui.validate(form) == []
     argv = gui.build_argv(form)
-    assert argv[-5:] == ["--fake", "--foci", "1-2", "--grids", "axial_xz"]
+    assert argv[-7:] == ["--fake", "--foci", "1-2", "--grids", "axial_xz", "--timing-arm-delay-s", "1"]
     assert "--method-session" not in argv and "--preset" not in argv
     assert argv[argv.index("--water-temp-c") + 1] == "22"
     # A method folder left in the form is not passed to a rehearsal.

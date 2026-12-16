@@ -18,7 +18,8 @@ result line of ``analysis/report.md`` is shown with an "Open report"
 button.
 
 "Rehearsal (simulated hardware)" runs on the simulated tank
-(``--fake --foci 1-2 --grids axial_xz``) and needs no method session.
+(``--fake --foci 1-2 --grids axial_xz``, with a 1 s timing arm delay) and needs
+no method session.
 
 Example::
 
@@ -77,7 +78,9 @@ logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
 
 #: Extra arguments of a rehearsal on the simulated tank.
-REHEARSAL_ARGS = ["--fake", "--foci", "1-2", "--grids", "axial_xz"]
+#: The simulated scope gives up 5 s after arming, so the timing stage's 8 s arm
+#: delay (for the real SONIQ's long records) is cut to 1 s.
+REHEARSAL_ARGS = ["--fake", "--foci", "1-2", "--grids", "axial_xz", "--timing-arm-delay-s", "1"]
 
 #: The stages of ``ver14_acoustic.py run`` with their expected length on
 #: the tank (s). Each starts at its ``run: ---- <stage>`` log line.
