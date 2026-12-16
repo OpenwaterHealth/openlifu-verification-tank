@@ -92,7 +92,8 @@ from openlifu_verification.preset_foci import (  # noqa: E402
     BUNDLED_PRESET, BUNDLED_PRESET_SOURCE, arrival_timing_us, axis_preset, element_positions_mm, fit_foci,
     load_preset)
 from openlifu_verification.pulse_align import estimate_lag_samples, shift_trace  # noqa: E402
-from openlifu_verification.soniq_client import SoniqClient, SoniqError, Waveform, capture_shot  # noqa: E402
+from openlifu_verification.soniq_client import (  # noqa: E402
+    PARAM_PII, PARAM_PNP, PARAM_PPP, read_soniq_file, soniq_scan_flags, SoniqClient, SoniqError, Waveform, capture_shot)
 from openlifu_verification.soniq_shot import (  # noqa: E402
     MIN_WINDOW_CYCLES, PRE_EMISSION_GUARD_US, ShotTiming, analyze_shot, averaging_gain, bandpass, drift_fit,
     emission_vs_clean, emission_window_intensity, intensity_envelope, pickup_onset_us, plot_shot, pulse_length_fit,
@@ -116,6 +117,9 @@ SHOT_INTERVAL_MS = 50.0      # SONIQ averaging, focus mode: one pulse per scope 
 TRAIN_REPEAT_MS = 100.0      # SONIQ averaging, train mode: one whole train per scope trigger
 CLEAN_END_MARGIN_US = 1.25   # clean window ends half a cycle before the first element's sound falls
 CLEAN_START_MARGIN_US = 2.0  # until `rfcheck` measures how long the pickup takes to die away
+FREE_FOCUS_MIN_INTERVAL_MS = 5.0  # Peter, 15 Dec: one focus free-running, 100 us every 5 ms (2 % duty), is ok
+FREE_TRAIN_INTERVAL_MS = 1.2  # free-running train: 17 slots must fit a 20 ms record (SONIQ's next timebase is 50 ms)
+TRAIN_MODE_DUTY = MAX_TRAIN_ON_US / (2 * 16 * TRAIN_INTERVAL_MS * 1e3)  # the repeated-train limit: 1.6 ms per 40 ms
 
 # The default scan plan (Q14-9, Q14-10). Every grid is in SONIQ positions in the
 # array frame once `depth` and `align` have relabelled SONIQ.
@@ -321,11 +325,90 @@ class PresetTransmitter(sd.Transmitter):
         return {"mode": "train", "cycles": n, "voltage": voltage, "interval_ms": interval_ms, "shots": shots}
 
 
+def check_free_focus(preset, voltage: float, duration_us: float, interval_ms: float) -> None:
+    check_voltage(preset, voltage)
+    if duration_us > DEFAULT_PLAN["pulse_us"] or interval_ms < FREE_FOCUS_MIN_INTERVAL_MS:
+        raise SystemExit(f"free-running focus: {duration_us:g} us every {interval_ms:g} ms is beyond what was agreed "
+                         f"({DEFAULT_PLAN['pulse_us']:g} us every {FREE_FOCUS_MIN_INTERVAL_MS:g} ms)")
+
+
+def check_free_train(preset, voltage: float, duration_us: float, interval_ms: float, duty_ok: bool) -> float:
+    """The free-running train's period (16 pulses and one empty slot); its duty needs --free-train-duty-ok
+    when it is above the repeated-train limit."""
+    check_voltage(preset, voltage)
+    if interval_ms * 1e3 < duration_us + 1000.0:
+        raise SystemExit("free-running train: the pulse interval must exceed the pulse by the firmware's 1 ms "
+                         "profile switch")
+    period_ms = (preset.n_foci + 1) * interval_ms
+    duty = preset.n_foci * duration_us / (period_ms * 1e3)
+    if duty > TRAIN_MODE_DUTY + 1e-9 and not duty_ok:
+        raise SystemExit(f"free-running train: {preset.n_foci} x {duration_us:g} us every {period_ms:g} ms is "
+                         f"{100 * duty:.1f} % duty at the hydrophone, above the {100 * TRAIN_MODE_DUTY:.1f} % "
+                         "of the repeated trains. Add --free-train-duty-ok to run it")
+    return period_ms
+
+
+def _free_focus(self, preset, k: int, *, voltage: float, duration_us: float, interval_ms: float) -> dict:
+    """Focus k's row, repeating every ``interval_ms`` until stop(): SONIQ's own scans run on it."""
+    check_free_focus(preset, voltage, duration_us, interval_ms)
+    self._preset = preset
+    self._prepare(voltage)
+    pulse, n = _pulse(preset, duration_us)
+    delays, apod = preset.row(k)
+    self.tank.lifu.txdevice.set_solution(
+        pulse=pulse, delays=delays, apodizations=apod,
+        sequence={"pulse_interval": interval_ms * 1e-3, "pulse_count": 1,
+                  "pulse_train_interval": 0.0, "pulse_train_count": 1},
+        trigger_mode="continuous", profile_index=1, profile_increment=False)
+    self.tank.enable_hv_output(wait=True)
+    self.tank.lifu.txdevice.start_trigger()
+    logger.info("focus %d free-running: %d cycles every %g ms, %g V", k, n, interval_ms, voltage)
+    return {"mode": "free_focus", "focus": k, "cycles": n, "voltage": voltage, "interval_ms": interval_ms}
+
+
+def _free_train(self, preset, *, voltage: float, duration_us: float, interval_ms: float, duty_ok: bool) -> dict:
+    """All 16 rows ``interval_ms`` apart, then one empty slot, repeating until stop(). The
+    trigger output marks every pulse, so a record may start at any of them; the empty slot
+    says which (focus 1 follows it)."""
+    period_ms = check_free_train(preset, voltage, duration_us, interval_ms, duty_ok)
+    self._preset = preset
+    self._prepare(voltage)
+    pulse, n = _pulse(preset, duration_us)
+    self.tank.lifu.txdevice.set_solution(
+        pulse=pulse, delays=preset.delays_s, apodizations=preset.apodization,
+        sequence={"pulse_interval": interval_ms * 1e-3, "pulse_count": preset.n_foci,
+                  "pulse_train_interval": period_ms * 1e-3, "pulse_train_count": 1},
+        trigger_mode="continuous", profile_index=1)
+    self.tank.enable_hv_output(wait=True)
+    self.tank.lifu.txdevice.start_trigger()
+    logger.info("the %d-focus train free-running: %d cycles per pulse, %g ms apart, one empty slot, %g ms period, "
+                "%g V", preset.n_foci, n, interval_ms, period_ms, voltage)
+    return {"mode": "free_train", "cycles": n, "voltage": voltage, "interval_ms": interval_ms, "period_ms": period_ms}
+
+
+def _hv_reading(self) -> float:
+    """The console's measured HV output (V), NaN if it cannot be read."""
+    try:
+        return float(self.tank.lifu.hvcontroller.get_voltage())
+    except Exception as e:  # noqa: BLE001 -- a diagnostic, never a reason to stop
+        logger.warning("HV readback failed: %s", e)
+        return float("nan")
+
+
+PresetTransmitter.run_free_focus = _free_focus
+PresetTransmitter.run_free_train = _free_train
+PresetTransmitter.hv_reading = _hv_reading
+
+
 def timing_preset_path(clinical_path: str) -> Path:
     """The research `lowv` preset beside the clinical one in the release package (the same
     sequence at 15 V, so a hydrophone can sit in the beam for whole 50 ms pulses)."""
     p = Path(clinical_path)
-    return p.parents[2] / "research" / "diathermy_soft_tissue_lowv" / "diathermy_soft_tissue_lowv_settings.json"
+    name = "diathermy_soft_tissue_lowv_settings.json"
+    beside = p.parent / name  # a copy kept next to the clinical file
+    if beside.exists() or len(p.parents) < 3:
+        return beside
+    return p.parents[2] / "research" / "diathermy_soft_tissue_lowv" / name
 
 
 def _load_sequence(tx, preset, voltage: float) -> None:
@@ -412,8 +495,10 @@ class FakePresetWorld(sd.FakeWorld):
         v = np.zeros_like(t)
         if s.get("train"):
             T = s["interval_ms"] * 1e3
-            for k in range(1, self.preset.n_foci + 1):
-                tk = t - (k - 1) * T
+            n = self.preset.n_foci
+            j = int(self.rng.integers(1, n + 1)) if s.get("free") else 1  # the pulse the scope triggered on
+            for k in range(1, n + 1):
+                tk = t - ((k - j) % (n + 1) if s.get("free") else k - 1) * T
                 vk = np.zeros_like(t)
                 self._row(k, tk, h, vk)
                 v += vk
@@ -450,6 +535,30 @@ class FakePresetTransmitter(sd.FakeTransmitter):
                                 preset=preset, hv_on=True)
         return {"mode": "focus", "focus": k, "cycles": n, "voltage": voltage, "shots": shots}
 
+    def run_free_focus(self, preset, k, *, voltage, duration_us, interval_ms):
+        check_free_focus(preset, voltage, duration_us, interval_ms)
+        n, _ = whole_cycles(duration_us, preset.frequency_khz)
+        self.world.state.update(row=k, train=False, free=False, voltage=voltage,
+                                duration=n * 1000.0 / preset.frequency_khz, preset=preset)
+        self.world.soniq.free_running = True
+        return {"mode": "free_focus", "focus": k, "cycles": n, "voltage": voltage, "interval_ms": interval_ms}
+
+    def run_free_train(self, preset, *, voltage, duration_us, interval_ms, duty_ok):
+        period_ms = check_free_train(preset, voltage, duration_us, interval_ms, duty_ok)
+        n, _ = whole_cycles(duration_us, preset.frequency_khz)
+        self.world.state.update(row=None, train=True, free=True, preset=None, voltage=voltage,
+                                interval_ms=interval_ms, duration=n * 1000.0 / preset.frequency_khz)
+        self.world.soniq.free_running = True
+        return {"mode": "free_train", "cycles": n, "voltage": voltage, "interval_ms": interval_ms,
+                "period_ms": period_ms}
+
+    def stop(self):
+        self.world.soniq.free_running = False
+        self.world.state["free"] = False
+
+    def hv_reading(self):
+        return float(self.world.state.get("voltage") or float("nan"))
+
     def load_train(self, preset, *, voltage, duration_us, interval_ms=TRAIN_INTERVAL_MS, shots=1,
                    repeat_ms=TRAIN_REPEAT_MS):
         check_train_drive(preset, voltage, duration_us, interval_ms, repeat_ms)
@@ -480,6 +589,7 @@ class Ctx:
             self.frequency_khz = preset.frequency_khz
         self.state = st
         self.averages = 1
+        self.free_running = False  # the transmitter repeats by itself: records need no fire
 
     def set_averages(self, n: int, *, gated: bool = True) -> None:
         """SONIQ averages ``n`` triggers per record; one fire then sends n pulses (or trains)."""
@@ -568,18 +678,23 @@ def water_temp(st: dict) -> float:
     return 22.0
 
 
-def prepare_record(ctx: Ctx, *, duration_us: float, z_max_mm: float, train: bool = False) -> None:
-    """Scope set up from the start of emission to past the ring-down at z_max (whole train if train)."""
+def prepare_record(ctx: Ctx, *, duration_us: float, z_max_mm: float, train: bool = False,
+                   slots: int | None = None, interval_ms: float | None = None) -> None:
+    """Scope set up from the start of emission to past the ring-down at z_max (whole train if
+    train; ``slots`` pulse slots ``interval_ms`` apart if given)."""
     ctx.soniq.configure(sd.scope_config_from_args(ctx.args), freq_MHz=ctx.preset.frequency_khz / 1000.0,
                         prf_Hz=50.0)
     ctx.write_averages()  # configure() writes SONIQ's averaging off; this sets ctx.averages
     ctx.set_vdiv(ctx.vdiv)
     d_max = float(ctx.preset.delays_s.max() * 1e6)
     tof = math.hypot(z_max_mm, 25.0) / (ctx.sos * 1e-3)
-    lead = (ctx.preset.n_foci - 1) * ctx.args.train_interval_ms * 1e3 if train else 0.0
+    if slots:
+        lead = (slots - 1) * interval_ms * 1e3
+    else:
+        lead = (ctx.preset.n_foci - 1) * ctx.args.train_interval_ms * 1e3 if train else 0.0
     sd.set_record(ctx.soniq, start_em_us=-20.0, stop_em_us=lead + duration_us + d_max + tof + 30.0,
                   transmit_delay_us=ctx.args.transmit_delay_us, freq_kHz=ctx.preset.frequency_khz,
-                  samples_per_cycle=ctx.args.train_samples_per_cycle if train else 40)
+                  samples_per_cycle=ctx.args.train_samples_per_cycle if train or slots else 40)
 
 
 def shot_timing(ctx: Ctx, k: int, h, duration_us: float) -> ShotTiming:
@@ -597,8 +712,12 @@ def capture_ranged(ctx: Ctx, windows: list[tuple[float, float]]):
     # One fire sends ctx.averages pulses (or trains); refire only once they are all out.
     refire = max(a.refire_after_s, ctx.fire_period_s() + 0.5)
     for _ in range(len(VDIV_STEPS)):
-        wf, cap = capture_shot(ctx.soniq, ctx.tx.fire, arm_delay_s=a.arm_delay_s, refire_after_s=refire,
-                               max_fires=a.max_fires, timeout_s=refire * a.max_fires + 2.0)
+        if ctx.free_running:  # the next trigger comes by itself; "fires" count waits
+            wf, cap = capture_shot(ctx.soniq, lambda: None, arm_delay_s=0.0, refire_after_s=1.0, max_fires=5,
+                                   timeout_s=8.0)
+        else:
+            wf, cap = capture_shot(ctx.soniq, ctx.tx.fire, arm_delay_s=a.arm_delay_s, refire_after_s=refire,
+                                   max_fires=a.max_fires, timeout_s=refire * a.max_fires + 2.0)
         cap["averages"] = ctx.averages
         t = wf.time_from_trigger_us() - ctx.args.transmit_delay_us
         acoustic = np.zeros(t.size, bool)
@@ -910,7 +1029,9 @@ def step_align(parts, args, step: Step):
         return
     # Tilt: foci steered onto the array axis at several depths with focus 1's elements. Each
     # one's lateral peak at its own focal depth lies on the axis, so a straight line through
-    # them (and the focus-1 peak) gives the axis direction in SONIQ's machine axes.
+    # them gives the axis direction in SONIQ's machine axes. The focus-1 peak is kept for the
+    # record but not fitted: it comes from the I_PA peak search, a different estimator that sat
+    # 0.25 mm off the beam centres on the bench (14 Dec) and made a straight axis look scattered.
     axis = axis_preset(preset, args.tilt_depths_mm, ctx.sos, ctx.positions)
     actx = Ctx(soniq, tx, args, axis, v_per_mpa, step)
     prepare_record(actx, duration_us=d, z_max_mm=max(args.tilt_depths_mm) + 5.0)
@@ -918,8 +1039,9 @@ def step_align(parts, args, step: Step):
     for j, z in enumerate(args.tilt_depths_mm, start=1):
         c = axis_centre(actx, j, {"x": 0.0, "y": 0.0, "z": float(z)}, args.tilt_half_mm, d, f"tilt_axis_z{z:g}")
         pts.append((c["x"], c["y"], float(z)))
-    P = np.array(pts)
-    tilt = {"points_mm": P.tolist(), "z_span_mm": float(np.ptp(P[:, 2]))}
+    tilt = {"points_mm": np.array(pts).tolist(), "focus1_peak_fitted": False}
+    P = np.array(pts[1:])
+    tilt["z_span_mm"] = float(np.ptp(P[:, 2]))
     for ax, col in (("x", 0), ("y", 1)):
         slope, se, rms = _line_fit(P[:, 2], P[:, col])
         tilt[f"tilt_{ax}_deg"] = math.degrees(math.atan(slope))
@@ -1593,6 +1715,220 @@ def step_peaks(parts, args, step: Step):
             logger.info("acoustic working frequency %.2f kHz (%d records)", freq["frequency_khz"], freq["n_records"])
 
 
+def free_slot_order(wf: Waveform, n: int, interval_us: float, transmit_delay_us: float,
+                    drive_us: float) -> tuple[dict | None, np.ndarray]:
+    """{focus: slot} in a free-running train record of n pulses and one empty slot, or None when
+    the record does not show exactly one empty slot (one slot under half the next quietest).
+    A slot's level is the RMS over its first ``drive_us``: the drive pickup, which every pulse
+    has wherever the hydrophone is, plus any sound. Focus 1 is the slot after the empty one."""
+    t = wf.time_from_trigger_us() - transmit_delay_us
+    v = wf.volts - np.median(wf.volts)
+    lev = np.full(n + 1, np.nan)
+    for s_ in range(n + 1):
+        m = (t >= s_ * interval_us) & (t < s_ * interval_us + drive_us)
+        if m.sum() > 10:
+            lev[s_] = float(np.sqrt(np.mean(v[m] ** 2)))
+    if not np.isfinite(lev).all():
+        return None, lev
+    g = int(np.argmin(lev))
+    if lev[g] > 0.5 * float(np.min(np.delete(lev, g))):
+        return None, lev
+    return {k: (g + k) % (n + 1) for k in range(1, n + 1)}, lev
+
+
+def compare_grid(centre: dict, half: float, step: float) -> list[dict]:
+    """The comparison grid, serpentine in y within x (the order SONIQ's 2D scan uses)."""
+    offs = np.arange(-half, half + 1e-9, step)
+    pts = []
+    for i, dx in enumerate(offs):
+        for dy in (offs if i % 2 == 0 else offs[::-1]):
+            pts.append({"x": centre["x"] + float(dx), "y": centre["y"] + float(dy), "z": centre["z"]})
+    return pts
+
+
+def step_compare(parts, args, step: Step):
+    """Three ways to take the same small x-y grid, for the map method:
+    A, the current maps: at each point, each focus armed, fired and recorded in turn;
+    B, the train free-running (16 pulses and an empty slot): one record per point;
+    C, each focus free-running in turn while SONIQ runs its own 2D scan, waveforms recorded.
+    Writes compare.csv (one row per method, focus and point) and the time each took."""
+    soniq, tx, preset, v_per_mpa, info = parts
+    ctx = Ctx(soniq, tx, args, preset, v_per_mpa, step)
+    d = DEFAULT_PLAN["pulse_us"]
+    st = session_state(Path(args.session))
+    foci = [f for f in fit_foci(preset) if f.index in args.foci_list]
+    z = args.cmp_z if args.cmp_z is not None else fit_foci(preset)[0].z_mm
+    centre = {"x": args.cmp_centre[0], "y": args.cmp_centre[1], "z": z}
+    pts = compare_grid(centre, args.cmp_half_mm, args.cmp_step_mm)
+    n_side = int(round(2 * args.cmp_half_mm / args.cmp_step_mm)) + 1
+    logger.info("compare: %d x %d grid, %g mm steps, at z %.2f mm around (%.2f, %.2f); foci %s; methods %s", n_side,
+                n_side, args.cmp_step_mm, z, centre["x"], centre["y"], [f.index for f in foci], args.cmp_methods)
+    times: dict = {}
+    vdiv_by_focus: dict = {}
+    rows: list[dict] = []
+
+    if "A" in args.cmp_methods:
+        prepare_record(ctx, duration_us=d, z_max_mm=z + 5.0)
+        t0 = time.perf_counter()
+        for i, p in enumerate(pts):
+            soniq.move_abs(**p)
+            tp = time.perf_counter()
+            for f in foci:
+                r = take(ctx, f.index, duration_us=d, repeats=1, label="cmp_A", keep=i % args.keep_every_cmp == 0,
+                         extra={"method": "A", "point": i})
+                vdiv_by_focus[f.index] = max(vdiv_by_focus.get(f.index, 0.0), r[0]["vdiv"])
+                rows += r
+            logger.debug("A point %d: %.1f s", i, time.perf_counter() - tp)
+        times["A"] = time.perf_counter() - t0
+        logger.info("A: %d points x %d foci in %.0f s (%.2f s per point)", len(pts), len(foci), times["A"],
+                    times["A"] / len(pts))
+
+    if "B" in args.cmp_methods:
+        T = args.free_train_interval_ms * 1e3
+        n = preset.n_foci
+        ctx.set_averages(1, gated=False)
+        prepare_record(ctx, duration_us=d, z_max_mm=z + 5.0, slots=n + 1, interval_ms=args.free_train_interval_ms)
+        hv_idle = tx.hv_reading()
+        tx.run_free_train(preset, voltage=ctx.voltage, duration_us=d, interval_ms=args.free_train_interval_ms,
+                          duty_ok=args.free_train_duty_ok)
+        ctx.free_running = True
+        retakes = 0
+        logger.info("B: HV %.2f V before the train started (set %.2f V)", hv_idle, ctx.voltage)
+        try:
+            t0 = time.perf_counter()
+            for i, p in enumerate(pts):
+                soniq.move_abs(**p)
+                hv = tx.hv_reading()
+                logger.info("B point %d: HV %.2f V while free-running", i, hv)
+                h = (p["x"], p["y"], p["z"])
+                timings = {k: shot_timing(ctx, k, h, d) for k in range(1, n + 1)}
+                lo = min(tm.first_arrival_us for tm in timings.values()) - 2.0
+                hi = max(tm.last_arrival_us + tm.duration_us for tm in timings.values()) + 5.0
+                win = [(s_ * T + lo, s_ * T + hi) for s_ in range(n + 1)]
+                for attempt in range(3):
+                    wf, cap = capture_ranged(ctx, win)
+                    order, lev = free_slot_order(wf, n, T, args.transmit_delay_us, d)
+                    if order:
+                        break
+                    retakes += 1
+                    logger.warning("B point %d: no single empty slot in the record (slot levels %s mV); retaking",
+                                   i, np.round(1e3 * lev, 2).tolist())
+                if not order:
+                    logger.error("B point %d: 3 records without a single empty slot; point skipped", i)
+                    continue
+                for f in foci:
+                    seg = segment(wf, order[f.index] + 1, T, args.transmit_delay_us)
+                    base = {"label": "cmp_B", "mode": "free_train", "method": "B", "point": i, "focus": f.index,
+                            "slot": order[f.index], "x_mm": h[0], "y_mm": h[1], "z_mm": h[2],
+                            "record_s": round(cap["record_s"], 3), "hv_v": hv,
+                            "interval_ms": args.free_train_interval_ms}
+                    row, _, _ = _analyze(ctx, seg, timings[f.index], base)
+                    rows.append(row)
+                if i % args.keep_every_cmp == 0:
+                    step.add_shot(wf, {"label": "cmp_B", "point": i, "position": h, "interval_us": T,
+                                       "slots": order, "capture": cap, "dt_us": wf.dt_us,
+                                       "t_first_us": float(wf.time_from_trigger_us()[0] - args.transmit_delay_us)})
+            times["B"] = time.perf_counter() - t0
+        finally:
+            tx.stop()
+            ctx.free_running = False
+            ctx.loaded = None
+        logger.info("B: HV %.2f V after the train stopped", tx.hv_reading())
+        logger.info("B: %d points in %.0f s (%.2f s per point), %d retakes for a missing empty slot", len(pts),
+                    times["B"], times["B"] / len(pts), retakes)
+
+    if "C" in args.cmp_methods:
+        prepare_record(ctx, duration_us=d, z_max_mm=z + 5.0)
+        offs = (centre["x"] - args.cmp_half_mm, centre["x"] + args.cmp_half_mm)
+        offs_y = (centre["y"] - args.cmp_half_mm, centre["y"] + args.cmp_half_mm)
+        times["C_by_focus"] = {}
+        t0 = time.perf_counter()
+        for f in foci:
+            tx.run_free_focus(preset, f.index, voltage=ctx.voltage, duration_us=d,
+                              interval_ms=args.free_focus_interval_ms)
+            ctx.free_running = True
+            try:
+                tf = time.perf_counter()
+                # Range the scope on the grid point nearest this focus; A's largest range if A ran.
+                near = min(pts, key=lambda q: (q["x"] - f.x_mm) ** 2 + (q["y"] - f.y_mm) ** 2)
+                soniq.move_abs(**near)
+                h = (near["x"], near["y"], near["z"])
+                tm = shot_timing(ctx, f.index, h, d)
+                capture_ranged(ctx, [(tm.first_arrival_us - 2.0, tm.last_arrival_us + tm.duration_us + 5.0)])
+                if vdiv_by_focus.get(f.index, 0.0) > ctx.vdiv:
+                    ctx.set_vdiv(vdiv_by_focus[f.index])
+                hv = tx.hv_reading()
+                logger.info("C focus %d: HV %.2f V while free-running", f.index, hv)
+                scan = soniq.scan_2d(first_axis="x", first_mm=offs, first_points=n_side, second_axis="y",
+                                     second_mm=offs_y, second_points=n_side,
+                                     params=(PARAM_PNP, PARAM_PPP, PARAM_PII), record_waveforms=True)
+                path = (step.path / f"C_f{f.index:02d}.snq").resolve()
+                try:
+                    soniq.save_as(str(path))
+                    flags = soniq_scan_flags(read_soniq_file(path))
+                    if flags.get("Save Waveforms") != "TRUE":
+                        logger.warning("C focus %d: SONIQ's file has %s: the per-point waveforms are not in it. "
+                                       "Tick Save Waveforms in SONIQ's 2D scan dialog", f.index, flags)
+                except SoniqError as e:
+                    logger.error("SONIQ could not save the focus %d scan (%s): its waveforms are lost", f.index, e)
+                times["C_by_focus"][f.index] = time.perf_counter() - tf
+                for a, xa in enumerate(scan["first_mm"]):
+                    for b, yb in enumerate(scan["second_mm"]):
+                        g = scan["grids"]
+                        rows.append({"label": "cmp_C", "mode": "free_focus", "method": "C", "focus": f.index,
+                                     "x_mm": float(xa), "y_mm": float(yb), "z_mm": z, "vdiv": ctx.vdiv,
+                                     "soniq_pnp_mpa": float(g[PARAM_PNP][a, b]),
+                                     "soniq_ppp_mpa": float(g[PARAM_PPP][a, b]),
+                                     "soniq_pii": float(g[PARAM_PII][a, b]), "soniq_file": path.name,
+                                     "hv_v": hv})
+            finally:
+                tx.stop()
+                ctx.free_running = False
+                ctx.loaded = None
+            logger.info("C focus %d: %d points in %.0f s", f.index, n_side ** 2, times["C_by_focus"][f.index])
+        times["C"] = time.perf_counter() - t0
+        logger.info("C: %d foci x %d points in %.0f s (%.2f s per point and focus)", len(foci), n_side ** 2,
+                    times["C"], times["C"] / (len(foci) * n_side ** 2))
+
+    soniq.move_abs(**centre)
+    write_csv(step.path / "compare.csv", rows)
+    summary = compare_summary(rows)
+    step.json("compare.json", {"grid": {"centre": centre, "half_mm": args.cmp_half_mm, "step_mm": args.cmp_step_mm,
+                                        "points": len(pts)},
+                               "foci": [f.index for f in foci], "times_s": times, "summary": summary})
+    for line in summary["lines"]:
+        logger.info("compare: %s", line)
+    logger.info("C's waveforms are in the C_fNN.snq files; they are read once the SONIQ file layout for recorded "
+                "waveforms is known (needs a sample file)")
+
+
+def compare_summary(rows: list[dict]) -> dict:
+    """Per focus, B and C against A at the same points: median and worst difference in PNP."""
+    def key(r):
+        return (r["focus"], round(r["x_mm"], 2), round(r["y_mm"], 2))
+    by = {m: {key(r): r for r in rows if r.get("method") == m} for m in "ABC"}
+    out, lines = {}, []
+    for m, field, ref in (("B", "pnp_mpa", "pnp_mpa"), ("C", "soniq_pnp_mpa", "soniq_pnp_mpa")):
+        diffs = []
+        for k, r in by[m].items():
+            a = by["A"].get(k)
+            if a is None:
+                continue
+            x, y = r.get(field), a.get(ref)
+            if isinstance(x, float) and isinstance(y, float) and np.isfinite(x) and np.isfinite(y) and y > 0:
+                diffs.append((k, 100.0 * (x / y - 1.0), y))
+        if not diffs:
+            continue
+        top = max(d[2] for d in diffs)
+        strong = [d for d in diffs if d[2] >= 0.25 * top]  # points with real signal
+        pct = np.array([d[1] for d in strong])
+        out[m] = {"compared_on": f"{field} vs A {ref}", "points": len(diffs), "strong_points": len(strong),
+                  "median_pct": float(np.median(pct)), "worst_pct": float(pct[np.argmax(np.abs(pct))])}
+        lines.append(f"{m} vs A ({field}): median {out[m]['median_pct']:+.2f} %, worst {out[m]['worst_pct']:+.2f} % "
+                     f"over {len(strong)} points above a quarter of the peak")
+    return {**out, "lines": lines}
+
+
 def burst_edges(t_us: np.ndarray, x: np.ndarray, bin_us: float) -> list[tuple[float, float]]:
     """(on, off) times of each whole burst in a long, coarsely sampled record. The record may
     alias the 400 kHz carrier; only where sound is present matters. Bins find the bursts, and
@@ -1633,7 +1969,9 @@ def step_timing(parts, args, step: Step):
         timing_preset_path(session_state(Path(args.session))["preset_path"])
     if not tpath.exists():
         if not args.fake:
-            raise SystemExit(f"timing: no lowv preset at {tpath}; pass --timing-preset <file>")
+            raise SystemExit(f"timing: no lowv preset at {tpath}. Copy diathermy_soft_tissue_lowv_settings.json from "
+                             "the release (preset_settings\\research\\diathermy_soft_tissue_lowv) next to the clinical "
+                             "preset, or pass --timing-preset <file>")
         tpath = Path(session_state(Path(args.session))["preset_path"])  # the simulator: the clinical file
     tp = load_preset(tpath)
     for k in ("pulse_length_us", "pulse_interval_ms"):
@@ -1658,18 +1996,37 @@ def step_timing(parts, args, step: Step):
            "nominal_pulse_length_ms": D / 1e3, "nominal_interval_ms": T / 1e3,
            "nominal_train_length_ms": train_us / 1e3, "nominal_pulses": tp.n_foci}
     recs = {}
-    for name, stop_us, spc, bin_us in (("pulses", 4 * T + D + 5000.0, args.timing_spc_pulses, 250.0),
-                                       ("train", train_us + 20000.0, args.timing_spc_train, 2000.0)):
-        sd.set_record(soniq, start_em_us=-5000.0, stop_em_us=stop_us, transmit_delay_us=args.transmit_delay_us,
+    # The console's trigger output marks every pulse (bench, 14 Dec: a train record armed late
+    # started at pulse 5 and held 12). A record that starts at the first pulse holds the whole
+    # train, so the whole-train record runs one interval past the train's end (a 17th pulse
+    # would show) and is taken again until it holds the full count. A record that starts one
+    # interval before the trigger came back as NaN from SONIQ (14 Dec), so none is used. Long
+    # records arm slowly (6.5 s seen), so the arm delay is long, and a retake waits for the
+    # train in progress to end.
+    for name, start_us, stop_us, spc, bin_us in (
+            ("pulses", -5000.0, 4 * T + D + 5000.0, args.timing_spc_pulses, 250.0),
+            ("train", -5000.0, train_us + T + 20000.0, args.timing_spc_train, 2000.0)):
+        sd.set_record(soniq, start_em_us=start_us, stop_em_us=stop_us, transmit_delay_us=args.transmit_delay_us,
                       freq_kHz=tp.frequency_khz, samples_per_cycle=spc)
-        wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.arm_delay_s,
-                               refire_after_s=train_us / 1e6 + 1.0, max_fires=3, timeout_s=train_us / 1e6 + 15.0)
-        t = wf.time_from_trigger_us() - args.transmit_delay_us
-        bursts = burst_edges(t, wf.volts, bin_us)
+        for attempt in range(1, 4):
+            if attempt > 1:
+                time.sleep(train_us / 1e6 + 1.0)
+            wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.timing_arm_delay_s,
+                                   refire_after_s=train_us / 1e6 + 2.0, max_fires=3,
+                                   timeout_s=args.timing_arm_delay_s + 3 * (train_us / 1e6 + 2.0) + 5.0)
+            t = wf.time_from_trigger_us() - args.transmit_delay_us
+            finite = bool(np.isfinite(wf.volts).all())
+            bursts = burst_edges(t, wf.volts, bin_us) if finite else []
+            step.add_shot(wf, {"label": f"timing_{name}", "dt_us": wf.dt_us, "capture": cap,
+                               "t_first_us": float(t[0]), "bursts": bursts, "attempt": attempt})
+            whole = finite and (name == "pulses" or len(bursts) >= tp.n_foci)
+            if whole:
+                break
+            logger.warning("timing %s record %d: %s; taking it again", name, attempt,
+                           "SONIQ returned no numbers" if not finite else
+                           f"{len(bursts)} pulses, so the trigger was a later pulse of the train")
         recs[name] = bursts
-        step.add_shot(wf, {"label": f"timing_{name}", "dt_us": wf.dt_us, "capture": cap,
-                           "t_first_us": float(t[0]), "bursts": bursts})
-        logger.info("timing %s record: %d whole bursts, %.1f us per sample", name, len(bursts), wf.dt_us)
+        logger.info("timing %s record: %d whole bursts, %.1f us per sample", name, len(recs[name]), wf.dt_us)
     soniq.idle()
     b = recs["pulses"]
     if len(b) >= 2:
@@ -1792,7 +2149,7 @@ def step_maps(parts, args, step: Step):
     by_n = {int(k): v for k, v in (st.get("seconds_per_record_by_averages") or {}).items()}
     sps = (st.get("seconds_per_train_record") if train else by_n.get(ctx.averages)) or \
         (float(st.get("seconds_per_record") or SECONDS_PER_RECORD) + ctx.fire_period_s())
-    sps = float(sps) + 0.15  # + the move
+    sps = float(sps) + 2.5  # + the move and analysis (bench, 14 Dec: 7.6 s a point against 4.7 s a record)
     logger.info("maps (%s mode, %d averages): %s, %s; %d points (%d with a 1-3 cycle clean window), about %d "
                 "records, about %.1f h", args.mode, ctx.averages, ", ".join(grids),
                 "all foci per record" if train else f"{len(foci)} foci", n_pts, n_short, n_rec, n_rec * sps / 3600)
@@ -1823,24 +2180,31 @@ def step_maps(parts, args, step: Step):
             ctx.vdiv = args.vdiv
             ctx.set_vdiv(ctx.vdiv)
             t0, buf, n_done = time.perf_counter(), [], 0
+            t_move = t_rec = 0.0
             step.records, step.meta = [], []
             for i, p in todo:
                 if ABORT.is_set():
                     write_csv(csv_path, buf, append=True)  # keep the points taken; a rerun resumes after them
                     buf = []
                     check_abort()
+                tm = time.perf_counter()
                 soniq.move_abs(**p)
+                t_move += time.perf_counter() - tm
                 keep = keep_every > 0 and i % keep_every == 0
                 extra = {"grid": g, "point": i}
-                buf += take_point(ctx, k, p, duration_us=d, label=g, keep=keep, extra=extra)
+                rows = take_point(ctx, k, p, duration_us=d, label=g, keep=keep, extra=extra)
+                t_rec += float(rows[0]["record_s"]) if rows else 0.0
+                buf += rows
                 n_done += 1
                 if len(buf) >= 50 * (preset.n_foci if train else 1):
                     write_csv(csv_path, buf, append=True)
                     buf = []
                 if n_done % 100 == 0:
                     el = time.perf_counter() - t0
-                    logger.info("maps: %s: %d/%d points, %.1f min left", stem, n_done, len(todo),
-                                el / n_done * (len(todo) - n_done) / 60)
+                    logger.info("maps: %s: %d/%d points, %.1f min left; per point %.2f s: move %.2f, arm to record and "
+                                "fetch %.2f, analysis %.2f", stem, n_done, len(todo),
+                                el / n_done * (len(todo) - n_done) / 60, el / n_done, t_move / n_done,
+                                t_rec / n_done, (el - t_move - t_rec) / n_done)
             write_csv(csv_path, buf, append=True)
             if step.records:
                 n = len(list(step.path.glob(f"{stem}_records*.npz")))
@@ -1873,7 +2237,7 @@ def parse_foci(text: str) -> list[int]:
 
 
 STEPS = ["run", "session", "depth", "align", "acq", "rfcheck", "pickup", "pulse", "train", "peaks", "maps", "timing",
-         "analyze"]
+         "compare", "analyze"]
 RUN_STEPS = ["session", "depth", "align", "peaks", "maps", "timing", "analyze"]
 # What the per-unit run takes from the method-validation session.
 METHOD_KEYS = ("acq_ok", "seconds_per_record", "seconds_per_record_by_averages", "seconds_per_train_record",
@@ -1884,6 +2248,9 @@ METHOD_KEYS = ("acq_ok", "seconds_per_record", "seconds_per_record_by_averages",
 
 def import_method(session: Path, method_dir: Path) -> None:
     """Copy the method-validation results the run relies on into this session."""
+    if not (method_dir / "session.json").exists():
+        raise SystemExit(f"--method-session {method_dir}: no session.json there. Give the folder of the session "
+                         "where rfcheck, pickup, pulse and train were run (on this PC, e.g. runs\\ver14\\<name>)")
     m = session_state(method_dir)
     missing = [k for k in ("clean_start_margin_us", "rfcheck_ok", "emission_window_spread_pct", "shortfall_us",
                            "train_check_ok") if k not in m]
@@ -1921,7 +2288,8 @@ def run_all(argv: list[str], args) -> None:
     for name in RUN_STEPS:
         check_abort()
         st = session_state(session)
-        if name in ("session", "depth", "align") and name in st.get("steps_ok", []):
+        passed = {"session": True, "depth": st.get("depth_ok"), "align": st.get("tilt_ok")}.get(name)
+        if name in ("session", "depth", "align") and name in st.get("steps_ok", []) and passed:
             logger.info("run: %s already done in this session; skipped", name)
         else:
             logger.info("run: ---- %s", name)
@@ -2041,10 +2409,24 @@ def build_parser():
     g = p.add_argument_group("timing")
     g.add_argument("--timing-preset", default=None,
                    help="the research lowv preset (default: beside the clinical one in the release package)")
+    g.add_argument("--timing-arm-delay-s", type=float, default=8.0,
+                   help="wait after arming before firing, for the long timing records (bench: 6.5 s needed)")
     g.add_argument("--timing-spc-pulses", type=float, default=0.3,
                    help="samples per carrier cycle over the few-pulse record (about 120 kS/s, 60k points)")
     g.add_argument("--timing-spc-train", type=float, default=0.0377,
                    help="samples per carrier cycle over the whole-train record (about 15 kS/s, 30k points)")
+    g = p.add_argument_group("compare (map methods A, B, C on a small x-y grid)")
+    g.add_argument("--cmp-methods", nargs="+", default=["A", "B", "C"], choices=["A", "B", "C"])
+    g.add_argument("--cmp-half-mm", type=float, default=4.0)
+    g.add_argument("--cmp-step-mm", type=float, default=2.0)
+    g.add_argument("--cmp-z", type=float, default=None, help="grid depth, mm (default: focus 1's preset depth)")
+    g.add_argument("--cmp-centre", type=float, nargs=2, default=[0.0, 0.0], metavar=("X", "Y"))
+    g.add_argument("--keep-every-cmp", type=int, default=1, help="keep the raw record of every Nth point (A, B)")
+    g.add_argument("--free-focus-interval-ms", type=float, default=FREE_FOCUS_MIN_INTERVAL_MS)
+    g.add_argument("--free-train-interval-ms", type=float, default=FREE_TRAIN_INTERVAL_MS)
+    g.add_argument("--cmp-tag", default="", help="write compare_<tag> instead of compare (keeps earlier runs)")
+    g.add_argument("--free-train-duty-ok", action="store_true",
+                   help="allow the free-running train's duty (16 x 100 us per 20.4 ms, 7.8 %%) at the hydrophone")
     g = p.add_argument_group("run")
     g.add_argument("--method-session", default=None,
                    help="method-validation session folder whose acq/rfcheck/pickup/pulse/train results this run uses")
@@ -2079,7 +2461,8 @@ def main(argv=None):
     preset = load_preset(args.preset or st.get("preset_path"))
     if st.get("preset_sha256") not in (None, preset.sha256):
         raise SystemExit("this session was started with a different preset file (sha256 differs)")
-    step = Step(session, args.step, args)
+    step = Step(session, f"{args.step}_{args.cmp_tag}" if args.step == "compare" and args.cmp_tag else args.step,
+                args)
     step.json(f"args_{datetime.now():%Y%m%d-%H%M%S}.json", vars(args))
     world = FakePresetWorld(args) if args.fake else None
     if args.fake and st.get("fake_stage"):
@@ -2099,7 +2482,7 @@ def main(argv=None):
                 fn = {"session": step_session, "depth": step_depth, "align": step_align, "acq": step_acq,
                       "pulse": step_pulse, "rfcheck": step_rfcheck, "pickup": step_pickup, "train": step_train,
                       "peaks": step_peaks,
-                      "maps": step_maps, "timing": step_timing}[args.step]
+                      "maps": step_maps, "timing": step_timing, "compare": step_compare}[args.step]
                 try:
                     check_tilt(args.step, st)
                     fn((soniq, tx, preset, v_per_mpa, info), args, step)

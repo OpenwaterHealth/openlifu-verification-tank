@@ -55,19 +55,20 @@ def _key(x, y, z):
 
 
 def mirror_partners(preset, tol_mm: float = 0.05, tol_ns: float = 1.0) -> dict:
-    """Focus j that is focus k mirrored in y (x, y, z) -> (x, -y, z), with the
-    same apodization and delays on the mirrored elements. {} if the preset is
-    not mirror-symmetric that way."""
+    """Focus j that is focus k mirrored across the array's x axis, with the same apodization and
+    delays on the mirrored elements. {} if the preset is not mirror-symmetric that way. As
+    mounted (preset_foci.ARRAY_XY_TO_SONIQ) the array's y runs along SONIQ x, so in SONIQ's
+    frame the mirror is (x, y, z) -> (-x, y, z)."""
     foci = fit_foci(preset)
     P = element_positions_mm()
     emap = []
     for p in P:
-        d = np.linalg.norm(P[:, :2] - np.array([p[0], -p[1]]), axis=1)
+        d = np.linalg.norm(P[:, :2] - np.array([-p[0], p[1]]), axis=1)
         emap.append(int(np.argmin(d)))
     emap = np.array(emap)
     out = {}
     for f in foci:
-        d = [math.dist((f.x_mm, -f.y_mm, f.z_mm), (g.x_mm, g.y_mm, g.z_mm)) for g in foci]
+        d = [math.dist((-f.x_mm, f.y_mm, f.z_mm), (g.x_mm, g.y_mm, g.z_mm)) for g in foci]
         j = int(np.argmin(d))
         if d[j] > tol_mm:
             return {}
@@ -110,7 +111,7 @@ class GridData:
             for k, j in partners.items():
                 if self.source[k] == "missing" and self.source.get(j) == "measured":
                     for key, i in self.index.items():
-                        m = self.index.get(_key(key[0], -key[1], key[2]))
+                        m = self.index.get(_key(-key[0], key[1], key[2]))
                         if m is not None:
                             self.ipa[k - 1, i] = self.ipa[j - 1, m]
                             self.pnp[k - 1, i] = self.pnp[j - 1, m]
