@@ -72,6 +72,7 @@ import json
 import logging
 import math
 import sys
+import threading
 import time
 from dataclasses import replace
 from datetime import datetime
@@ -133,6 +134,21 @@ DEFAULT_PLAN = {
              "outer_step_mm": 5.0},
 }
 GRID_ORDER = ("axial_xz", "axial_yz", "zpeak", "plane11", "post")
+
+# ---------------------------------------------------------------- stop request
+#: Set (from another thread, e.g. the VER-14 GUI's Stop button) to stop the run at the next point. The step
+#: then leaves the same way as on Ctrl+C: the transmitter stops, HV goes off and SONIQ is put back as it was.
+ABORT = threading.Event()
+
+
+class RunAborted(Exception):
+    """The operator asked the run to stop (``ABORT`` set). Running the same command again resumes."""
+
+
+def check_abort() -> None:
+    if ABORT.is_set():
+        logger.warning("stop requested: stopping here; run the same command again to resume")
+        raise RunAborted("stopped by the operator")
 
 
 # ---------------------------------------------------------------- session folder
@@ -492,21 +508,31 @@ class FakePresetWorld(sd.FakeWorld):
 
 
 class FakePresetTransmitter(sd.FakeTransmitter):
+    """The fake transmitter. ``world.state["hv_on"]`` follows HV as the real one does: on with each load,
+    off when the transmitter is closed (VerificationTank.__exit__ turns HV off)."""
+
+    def __exit__(self, *exc):
+        self.world.state["hv_on"] = False
+
+    def stop(self):
+        self.world.state["triggering"] = False
+
     def load_sequence(self, preset, *, voltage):
         check_voltage(preset, voltage)
+        self.world.state["hv_on"] = True
         n, _ = whole_cycles(preset.pulse_length_us, preset.frequency_khz)
         self.world.state.update(row=None, train=True, preset=None, voltage=voltage,
                                 interval_ms=preset.pulse_interval_ms, duration=n * 1000.0 / preset.frequency_khz)
 
     def configure(self, **kw):
-        self.world.state.update(row=None, train=False)
+        self.world.state.update(row=None, train=False, hv_on=True)
         return super().configure(**kw)
 
     def load_focus(self, preset, k, *, voltage, duration_us, interval_ms=MIN_INTERVAL_MS, shots=1):
         check_focus_drive(preset, voltage, duration_us, interval_ms)
         n, _ = whole_cycles(duration_us, preset.frequency_khz)
         self.world.state.update(row=k, train=False, voltage=voltage, duration=n * 1000.0 / preset.frequency_khz,
-                                preset=preset)
+                                preset=preset, hv_on=True)
         return {"mode": "focus", "focus": k, "cycles": n, "voltage": voltage, "shots": shots}
 
     def run_free_focus(self, preset, k, *, voltage, duration_us, interval_ms):
@@ -538,7 +564,7 @@ class FakePresetTransmitter(sd.FakeTransmitter):
         check_train_drive(preset, voltage, duration_us, interval_ms, repeat_ms)
         n, _ = whole_cycles(duration_us, preset.frequency_khz)
         self.world.state.update(row=None, train=True, preset=None, voltage=voltage, interval_ms=interval_ms,
-                                duration=n * 1000.0 / preset.frequency_khz)
+                                duration=n * 1000.0 / preset.frequency_khz, hv_on=True)
         return {"mode": "train", "cycles": n, "voltage": voltage, "interval_ms": interval_ms}
 
 
@@ -838,6 +864,7 @@ def scan_line(ctx: Ctx, k: int, axis: str, centre: dict, half: float, step: floa
     offs = np.arange(-half, half + 1e-9, step)
     vals = []
     for o in offs:
+        check_abort()
         tgt = dict(centre)
         tgt[axis] = centre[axis] + o
         if tgt["z"] < MIN_Z_MM:
@@ -1660,9 +1687,12 @@ def step_peaks(parts, args, step: Step):
     out = step.path / "peaks.json"
     table = json.loads(out.read_text()) if out.exists() and not args.redo else []
     done = {r["focus"] for r in table}
+    n_foci = len(args.foci_list)
     for f in fit_foci(preset):
         if f.index not in args.foci_list or f.index in done:
             continue
+        check_abort()
+        logger.info("peaks: focus %d/%d (preset focus %d)", args.foci_list.index(f.index) + 1, n_foci, f.index)
         ctx.set_averages(args.search_averages)
         pk = find_peak(ctx, f.index, {"x": f.x_mm, "y": f.y_mm, "z": f.z_mm}, lateral_half=3.0, lateral_step=0.25,
                        z_half=15.0, z_step=1.0, label=f"peak_f{f.index:02d}", duration_us=d)
@@ -2144,7 +2174,7 @@ def step_maps(parts, args, step: Step):
             done = {int(r["point"]) for r in read_csv(csv_path)} if csv_path.exists() else set()
             todo = [(i, p) for i, p in enumerate(pts) if i not in done and p["z"] >= MIN_Z_MM]
             if not todo:
-                logger.info("maps: %s already complete", stem)
+                logger.info("maps: %s already complete (%d points)", stem, len(pts))
                 continue
             logger.info("maps: %s: %d of %d points to take", stem, len(todo), len(pts))
             ctx.vdiv = args.vdiv
@@ -2153,6 +2183,10 @@ def step_maps(parts, args, step: Step):
             t_move = t_rec = 0.0
             step.records, step.meta = [], []
             for i, p in todo:
+                if ABORT.is_set():
+                    write_csv(csv_path, buf, append=True)  # keep the points taken; a rerun resumes after them
+                    buf = []
+                    check_abort()
                 tm = time.perf_counter()
                 soniq.move_abs(**p)
                 t_move += time.perf_counter() - tm
@@ -2252,6 +2286,7 @@ def run_all(argv: list[str], args) -> None:
         else:
             rest.append(a)
     for name in RUN_STEPS:
+        check_abort()
         st = session_state(session)
         passed = {"session": True, "depth": st.get("depth_ok"), "align": st.get("tilt_ok")}.get(name)
         if name in ("session", "depth", "align") and name in st.get("steps_ok", []) and passed:
