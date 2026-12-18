@@ -1929,6 +1929,15 @@ def compare_d(ctx: Ctx, args, step: Step, pts: list[dict], centre: dict, n_side:
         if abs(trains - round(trains)) > 1e-6:
             logger.warning("D: the record does not hold a whole number of trains; SONIQ's PII is biased. "
                            "Pick --cmp-d-interval-ms so that whole trains fill it")
+        # SONIQ's time-averaged results (its scan Power is the sum of PII x cell area x PRF; bench files,
+        # 15 Dec) use the transducer PRF. The clinical sequence sends each focus a pulse_length_us pulse
+        # once per n_foci x pulse_interval; this record holds `trains` d-us pulses per focus. At this PRF
+        # SONIQ's Power is the clinical time-averaged power through the scanned area (before the ring-up
+        # correction and derating).
+        prf = (preset.pulse_length_us / d) / (trains * n * preset.pulse_interval_ms * 1e-3)
+        soniq.call("SetXdcrPRFHz", prf)
+        logger.info("D: SONIQ transducer PRF set to %.2f Hz, so its Power reads as the clinical time-averaged power",
+                    prf)
         for pts_n in args.cmp_d_points or [None]:
             if pts_n:
                 soniq.call("SetScopePoints", int(pts_n))
@@ -1944,20 +1953,25 @@ def compare_d(ctx: Ctx, args, step: Step, pts: list[dict], centre: dict, n_side:
                 dt = time.perf_counter() - t0
                 times[tag] = dt
                 path = (step.path / f"{tag}.snq").resolve()
-                flags = {}
+                flags, power_mw = {}, float("nan")
                 try:
                     soniq.save_as(str(path))
-                    flags = soniq_scan_flags(read_soniq_file(path))
+                    sections = read_soniq_file(path)
+                    flags = soniq_scan_flags(sections)
+                    power_mw = next((float(r[1]) for r in sections.get("Calculations", [])
+                                     if len(r) > 1 and r[0] == "Power"), float("nan"))
                 except SoniqError as e:
                     logger.error("SONIQ could not save scan %s (%s)", tag, e)
-                logger.info("%s: %d points in %.1f s (%.2f s per point), record %d points, HV %.2f V, file flags %s",
-                            tag, n_side ** 2, dt, dt / n_side ** 2, got, hv, flags)
+                logger.info("%s: %d points in %.1f s (%.2f s per point), record %d points, HV %.2f V; SONIQ Power "
+                            "%.1f mW (clinical-equivalent, scanned area only); file flags %s",
+                            tag, n_side ** 2, dt, dt / n_side ** 2, got, hv, power_mw, flags)
                 g = scan["grids"]
                 for a, xa in enumerate(scan["first_mm"]):
                     for b, yb in enumerate(scan["second_mm"]):
                         rows.append({"label": "cmp_D", "mode": "free_train", "method": "D", "focus": 0,
                                      "scan": tag, "record_points": got, "record_waveforms": bool(rec),
-                                     "interval_ms": iv, "trains_in_record": trains,
+                                     "interval_ms": iv, "trains_in_record": trains, "soniq_prf_hz": prf,
+                                     "soniq_power_mw": power_mw,
                                      "x_mm": float(xa), "y_mm": float(yb), "z_mm": centre["z"], "vdiv": ctx.vdiv,
                                      "soniq_pnp_mpa": float(g[PARAM_PNP][a, b]),
                                      "soniq_ppp_mpa": float(g[PARAM_PPP][a, b]),

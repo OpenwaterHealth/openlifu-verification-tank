@@ -382,6 +382,7 @@ def test_compare_d_scans_whole_trains_with_soniq(tmp_path):
     assert len(d) == 2 * 9 and {r["record_waveforms"] for r in d} == {"False", "True"}
     assert all(float(r["trains_in_record"]) == 2.0 for r in d)       # 34 slots in the 50 ms record
     assert all(float(r["soniq_pii"]) > 0 for r in d)
+    assert all(abs(float(r["soniq_prf_hz"]) - 156.25) < 1e-6 for r in d)  # 500 x the energy, once per 2 x 1.6 s
     assert len([r for r in rows if r["method"] == "D_range"]) == 16   # the ranging record, cut per focus
     summ = json.loads((sess / "compare" / "compare.json").read_text())["summary"]["D"]
     assert set(summ) == {r["scan"] for r in d}
