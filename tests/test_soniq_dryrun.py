@@ -438,3 +438,32 @@ def test_low_scope_resolution_stops_the_step_when_asked():
     fine = 2 * wf.full_scale_v() / 2 ** 14
     wf.volts = np.round(wf.volts / fine) * fine
     assert sd._check_resolution(wf) > 12               # a 14-bit record passes
+
+
+def test_set_record_keeps_read_back_records_small():
+    """Records SONIQ hands back through the DLL stay at or under MAX_FETCH_POINTS (about 200,000
+    crashed SONIQ): a long record takes fewer points if still fine enough, else it is refused."""
+    from openlifu_verification.soniq_client import MAX_FETCH_POINTS, SoniqError
+    sd = _load_script()
+
+    class Scope:
+        def __init__(self):
+            self.v = {}
+
+        def call(self, name, *a):
+            if name == "GetScopeMaxPoints":
+                return 1_000_000
+            if name.startswith("Set"):
+                self.v[name[3:]] = a[0]
+                return None
+            return self.v[name[3:]]
+
+    s = Scope()  # 20 ms at 10 a cycle (80,000): untouched
+    sd.set_record(s, start_em_us=-20, stop_em_us=19000, transmit_delay_us=114.3, freq_kHz=400, samples_per_cycle=10)
+    assert s.v["ScopePoints"] == 80000
+    s = Scope()  # 20 ms at 40 a cycle (320,000): capped to 100,000, still 12.5 a cycle
+    sd.set_record(s, start_em_us=-20, stop_em_us=19000, transmit_delay_us=114.3, freq_kHz=400, samples_per_cycle=40)
+    assert s.v["ScopePoints"] == MAX_FETCH_POINTS
+    with pytest.raises(SoniqError, match="Use a shorter record"):  # 50 ms at 10 a cycle: 5 a cycle once capped
+        sd.set_record(Scope(), start_em_us=-20, stop_em_us=24000, transmit_delay_us=114.3, freq_kHz=400,
+                      samples_per_cycle=10)

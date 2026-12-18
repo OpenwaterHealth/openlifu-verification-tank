@@ -2546,7 +2546,8 @@ def _maps_soniq(ctx: Ctx, args, step: Step, plan: dict, st: dict) -> None:
                                      "maps/free_check.csv and the HV in the log. Rerun maps to resume.")
             ctx.vdiv = max(vd) if vd else ctx.vdiv
             ctx.set_vdiv(ctx.vdiv)
-            if args.d_points:
+            fetch_points = int(soniq.call("GetScopePoints"))
+            if args.d_points:  # SONIQ's own scans read larger records safely; the spot checks below may not
                 soniq.call("SetScopePoints", int(args.d_points[0]))
             logger.info("maps: %s: scope held at %.3g V/div (the strongest record above), %d points per record; "
                         "SONIQ PRF %.2f Hz", g, ctx.vdiv, int(soniq.call("GetScopePoints")), prf)
@@ -2580,6 +2581,7 @@ def _maps_soniq(ctx: Ctx, args, step: Step, plan: dict, st: dict) -> None:
                                      "interval_ms": iv, "hv_v": hv, "soniq_file": path.name})
                 logger.info("maps: %s %s: %d x %d points in %.1f s (%.2f s per point)", g, sc["tag"], sc["n1"],
                             sc["n2"], dt, dt / (sc["n1"] * sc["n2"]))
+            soniq.call("SetScopePoints", fetch_points)
             # Spot checks: the scan's peak and points spread down to a quarter of it, each read as one
             # record and split per focus (compare B), summed over the foci against the scan.
             strong = sorted((r for r in rows if np.isfinite(r["ipa_sum_w_cm2"])), key=lambda r: -r["ipa_sum_w_cm2"])

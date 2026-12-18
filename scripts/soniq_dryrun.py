@@ -59,7 +59,8 @@ _ensure_picosdk_importable()
 from openlifu_verification.arrival_time import find_first_arrival_us  # noqa: E402
 from openlifu_verification.pulse_align import align_pulse_traces  # noqa: E402
 from openlifu_verification.soniq_client import (  # noqa: E402
-    PARAM_PNP, PARAM_PPP, FakeSoniq, ScopeConfig, SoniqClient, SoniqError, Waveform, capture_shot)
+    MAX_FETCH_POINTS, PARAM_PNP, PARAM_PPP, FakeSoniq, ScopeConfig, SoniqClient, SoniqError, Waveform,
+    capture_shot)
 from openlifu_verification.soniq_shot import (  # noqa: E402
     ShotTiming, analyze_shot, plot_shot, effective_bits, pickup_onset_us)
 
@@ -100,6 +101,16 @@ def set_record(soniq: SoniqClient, *, start_em_us: float, stop_em_us: float,
     points = int(math.ceil(10 * tb * freq_kHz / 1000.0 * samples_per_cycle))
     max_pts = soniq.call("GetScopeMaxPoints")
     points = int(min(max(points, 1000), max_pts))
+    if points > MAX_FETCH_POINTS:
+        # Larger records have crashed SONIQ when read back: take fewer, if still fine enough to measure.
+        per_cycle = MAX_FETCH_POINTS / (10 * tb * freq_kHz / 1000.0)
+        if per_cycle < min(8.0, samples_per_cycle):
+            raise SoniqError(f"a {10 * tb / 1000:g} ms record needs {points} points for {samples_per_cycle} samples a "
+                             f"cycle; at most {MAX_FETCH_POINTS} can be read back safely ({per_cycle:.1f} a cycle). "
+                             "Use a shorter record")
+        logger.info("record: %d points capped to %d (%.1f samples a cycle): larger records have crashed SONIQ",
+                    points, MAX_FETCH_POINTS, per_cycle)
+        points = MAX_FETCH_POINTS
     soniq.call("SetScopeTimebase", tb)
     soniq.call("SetScopeDelay", delay)
     soniq.call("SetScopePoints", points)

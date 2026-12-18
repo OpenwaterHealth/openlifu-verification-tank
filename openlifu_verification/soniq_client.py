@@ -57,6 +57,9 @@ PARAM_PNP = "Peak Negative Pressure"
 PARAM_PPP = "Peak Positive Pressure"
 PARAM_PULSE_AVERAGE = "Pulse Average"
 PARAM_PII = "Pulse Intensity Integral"
+# SONIQ 5.3.7 closed itself three times when about 200,000 points were read back through the DLL
+# (11 Dec, and twice on 18 Dec); 80,000 never troubled it, and its own scans of 208,333 were fine.
+MAX_FETCH_POINTS = 100_000
 
 _STR_BUF = 1024
 
@@ -629,6 +632,9 @@ class SoniqClient:
             n = self.dll.GetWaveformPoints()
             if n <= 0:
                 raise SoniqError("SONIQ holds no waveform (0 points): the scope did not trigger")
+            if n > MAX_FETCH_POINTS:
+                raise SoniqError(f"SONIQ holds a {n}-point record; reading back more than {MAX_FETCH_POINTS} "
+                                 "points has crashed SONIQ, so it is not read. Set fewer points per record")
             buf = (ctypes.c_double * n)()
             self.dll.GetWaveformData(buf, n)
             params = {}
