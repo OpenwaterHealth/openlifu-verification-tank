@@ -141,6 +141,11 @@ DEFAULT_PLAN = {
              "outer_step_mm": 5.0},
 }
 GRID_ORDER = ("axial_xz", "axial_yz", "zpeak", "plane11", "post")
+# How far the hydrophone can go from the beam axis (SONIQ labels after `align`), each side, mm. Bench,
+# 18 Dec: the +x limit switch trips at x +49.1; -x reaches -99 (SONIQ's soft limit); y reaches +/-75
+# (tested no further). A 2 mm margin on the switch. maps --mode soniq stops a coarse plane at the last
+# step inside these and refuses any scan that would go past them.
+STAGE_REACH_MM = {"x": (-95.0, 47.0), "y": (-75.0, 75.0)}
 
 
 # ---------------------------------------------------------------- session folder
@@ -2432,11 +2437,19 @@ def step_maps(parts, args, step: Step):
                 logger.info("maps: %s: HV %.2f V after the train stopped", g, tx.hv_reading())
 
 
-def soniq_scans(name: str, plan: dict, z_peak: float | None) -> list[dict]:
+def soniq_scans(name: str, plan: dict, z_peak: float | None, reach: dict | None = None) -> list[dict]:
     """SONIQ 2D scans covering one grid of the plan: axial grids are one z by lateral scan; planes a
-    coarse scan of the whole square (its points inside the fine square dropped) and a fine one."""
+    coarse scan of the whole square (its points inside the fine square dropped) and a fine one. The
+    coarse scan stops at the last step inside the stage's reach on each side (``reach``)."""
+    reach = reach or STAGE_REACH_MM
+
     def n(lo, hi, step):
         return int(round((hi - lo) / step)) + 1
+
+    def side(ax, half, step):  # -half..half on the step grid, cut back to the stage's reach
+        lo = -half + step * math.ceil((max(-half, reach[ax][0]) + half) / step - 1e-9)
+        hi = half - step * math.ceil((half - min(half, reach[ax][1])) / step - 1e-9)
+        return (round(lo, 4), round(hi, 4))
 
     if name in ("axial_xz", "axial_yz"):
         g = plan["axial"]
@@ -2453,9 +2466,10 @@ def soniq_scans(name: str, plan: dict, z_peak: float | None) -> list[dict]:
         g, z = plan[name], plan[name]["z_mm"]
     else:
         raise ValueError(name)
-    o, i = g["outer_half_mm"], g["inner_half_mm"]
-    return [{"tag": "coarse", "a1": "x", "r1": (-o, o), "n1": n(-o, o, g["outer_step_mm"]), "a2": "y",
-             "r2": (-o, o), "n2": n(-o, o, g["outer_step_mm"]), "fixed": {"z": float(z)}, "keep": i + 1e-6},
+    o, i, st = g["outer_half_mm"], g["inner_half_mm"], g["outer_step_mm"]
+    rx, ry = side("x", o, st), side("y", o, st)
+    return [{"tag": "coarse", "a1": "x", "r1": rx, "n1": n(*rx, st), "a2": "y",
+             "r2": ry, "n2": n(*ry, st), "fixed": {"z": float(z)}, "keep": i + 1e-6},
             {"tag": "fine", "a1": "x", "r1": (-i, i), "n1": n(-i, i, g["inner_step_mm"]), "a2": "y",
              "r2": (-i, i), "n2": n(-i, i, g["inner_step_mm"]), "fixed": {"z": float(z)}, "keep": None}]
 
@@ -2498,6 +2512,15 @@ def _maps_soniq(ctx: Ctx, args, step: Step, plan: dict, st: dict) -> None:
             update_session(Path(args.session), z_peak_mm=zp)
             logger.info("maps: z_peak plane at z = %.1f mm", zp)
         scans = soniq_scans(g, plan, zp)
+        for sc in scans:
+            for ax, r in ((sc["a1"], sc["r1"]), (sc["a2"], sc["r2"])):
+                if ax in STAGE_REACH_MM and (min(r) < STAGE_REACH_MM[ax][0] - 1e-6 or max(r) > STAGE_REACH_MM[ax][1] + 1e-6):
+                    raise SystemExit(f"maps: {g} {sc['tag']} scan would take {ax} to {min(r):g}..{max(r):g} mm, past the "
+                                     f"stage's reach {STAGE_REACH_MM[ax]}; shrink the plan (--plan)")
+            if sc["tag"] == "coarse":
+                logger.info("maps: %s: coarse plane covers x %g..%g, y %g..%g mm (the plan asks +/-%g; the stage "
+                            "reaches x %g..%g, y %g..%g)", g, *sc["r1"], *sc["r2"], plan[g]["outer_half_mm"],
+                            *STAGE_REACH_MM["x"], *STAGE_REACH_MM["y"])
         zs = [z for sc in scans for z in ((sc["r1"] if sc["a1"] == "z" else ()) + (sc["fixed"].get("z"),)) if z]
         centre = {"x": 0.0, "y": 0.0, "z": float(np.mean(zs))}
         prepare_record(ctx, duration_us=d, z_max_mm=max(zs + [r["z_mm"] for r in peaks]), slots=n + 1, interval_ms=iv)

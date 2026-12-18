@@ -419,3 +419,17 @@ def test_depth_roughs_in_before_moving(tmp_path):
             run(name, *extra)
         moves = [l for l in (tmp_path / name / "depth" / "log.txt").read_text().splitlines() if "depth: moved z" in l]
         assert moves == []
+
+
+def test_soniq_scans_stay_inside_the_stage_reach():
+    """The +x limit switch (bench, 18 Dec) cuts the +/-75 mm coarse planes back to +45 mm on that side only."""
+    s = _script()
+    plan = s.DEFAULT_PLAN
+    coarse, fine = s.soniq_scans("post", plan, None)
+    assert coarse["r1"] == (-75.0, 45.0) and coarse["n1"] == 25
+    assert coarse["r2"] == (-75.0, 75.0) and coarse["n2"] == 31
+    assert fine["r1"] == (-15.0, 15.0) and fine["n1"] == 31
+    coarse, _ = s.soniq_scans("plane11", plan, None)   # +/-40 fits on every side
+    assert coarse["r1"] == (-40.0, 40.0) and coarse["r2"] == (-40.0, 40.0)
+    (ax,) = s.soniq_scans("axial_xz", plan, None)
+    assert ax["r1"] == (10.0, 65.0) and ax["r2"] == (-12.0, 12.0)
