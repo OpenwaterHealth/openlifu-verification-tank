@@ -1760,10 +1760,11 @@ def take_free_point(ctx: Ctx, p: dict, d: float, foci: list[int], *, interval_ms
 
 
 def step_compare(parts, args, step: Step):
-    """Three ways to take the same small x-y grid, for the map method:
+    """Ways to take the same small x-y grid, for the map method:
     A, the current maps: at each point, each focus armed, fired and recorded in turn;
     B, the train free-running (16 pulses and an empty slot): one record per point;
     C, each focus free-running in turn while SONIQ runs its own 2D scan, waveforms recorded.
+    D, the train free-running while SONIQ runs its own 2D scan over a record one train long.
     Writes compare.csv (one row per method, focus and point) and the time each took."""
     soniq, tx, preset, v_per_mpa, info = parts
     ctx = Ctx(soniq, tx, args, preset, v_per_mpa, step)
@@ -1879,6 +1880,9 @@ def step_compare(parts, args, step: Step):
         logger.info("C: %d foci x %d points in %.0f s (%.2f s per point and focus)", len(foci), n_side ** 2,
                     times["C"], times["C"] / (len(foci) * n_side ** 2))
 
+    if "D" in args.cmp_methods:
+        compare_d(ctx, args, step, pts, centre, n_side, d, rows, times)
+
     soniq.move_abs(**centre)
     write_csv(step.path / "compare.csv", rows)
     summary = compare_summary(rows)
@@ -1887,8 +1891,81 @@ def step_compare(parts, args, step: Step):
                                "foci": [f.index for f in foci], "times_s": times, "summary": summary})
     for line in summary["lines"]:
         logger.info("compare: %s", line)
-    logger.info("C's waveforms are in the C_fNN.snq files; they are read once the SONIQ file layout for recorded "
-                "waveforms is known (needs a sample file)")
+    if "C" in args.cmp_methods:
+        logger.info("C's waveforms are in the C_fNN.snq files; they are read once the SONIQ file layout for recorded "
+                    "waveforms is known (needs a sample file)")
+
+
+def compare_d(ctx: Ctx, args, step: Step, pts: list[dict], centre: dict, n_side: int, d: float,
+              rows: list[dict], times: dict) -> None:
+    """D: the whole train free-running (16 pulses and an empty slot) while SONIQ runs its own 2D
+    scan, with a record one train cycle long. SONIQ's pulse intensity integral over that record
+    is the sum over the 16 foci, which is what the time-averaged map needs, so nothing has to come
+    back through the DLL per point. One scan per (points, record-waveforms) setting asked for."""
+    soniq, tx, preset = ctx.soniq, ctx.tx, ctx.preset
+    n = preset.n_foci
+    iv = args.cmp_d_interval_ms
+    ctx.set_averages(1, gated=False)
+    prepare_record(ctx, duration_us=d, z_max_mm=centre["z"] + 5.0, slots=n + 1, interval_ms=iv)
+    tx.run_free_train(preset, voltage=ctx.voltage, duration_us=d, interval_ms=iv, duty_ok=args.free_train_duty_ok)
+    ctx.free_running = True
+    half = args.cmp_half_mm
+    try:
+        # Range the scope (and check its resolution) on one record at the centre, the strongest point.
+        soniq.move_abs(**centre)
+        ref, _ = take_free_point(ctx, centre, d, list(range(1, n + 1)), interval_ms=iv,
+                                 base={"label": "cmp_D_range", "method": "D_range"}, keep=True)
+        rows += ref
+        # SONIQ's timebases step 1-2-5, so a record of one train (17 slots) comes out longer than the
+        # train and cuts it part way. Two whole trains instead: at 1.472 ms, 34 slots fill the 50 ms
+        # record and the 35th starts after it ends. The scope range found above is kept.
+        prepare_record(ctx, duration_us=d, z_max_mm=centre["z"] + 5.0, slots=2 * (n + 1), interval_ms=iv)
+        tb = float(soniq.call("GetScopeTimebase"))
+        end_us = float(soniq.call("GetScopeDelay")) + 9 * tb - args.transmit_delay_us
+        slots_in = sum(1 for k in range(4 * (n + 1)) if k * iv * 1e3 + d <= end_us)
+        trains = slots_in / (n + 1)
+        logger.info("D: record %.1f ms holds %d slots at %.3f ms (%.2f trains)", 10 * tb / 1e3, slots_in, iv, trains)
+        if abs(trains - round(trains)) > 1e-6:
+            logger.warning("D: the record does not hold a whole number of trains; SONIQ's PII is biased. "
+                           "Pick --cmp-d-interval-ms so that whole trains fill it")
+        for pts_n in args.cmp_d_points or [None]:
+            if pts_n:
+                soniq.call("SetScopePoints", int(pts_n))
+            got = int(soniq.call("GetScopePoints"))
+            for rec in args.cmp_d_record:
+                hv = tx.hv_reading()
+                tag = f"D_{got}pts_wf{int(rec)}"
+                t0 = time.perf_counter()
+                scan = soniq.scan_2d(first_axis="x", first_mm=(centre["x"] - half, centre["x"] + half),
+                                     first_points=n_side, second_axis="y",
+                                     second_mm=(centre["y"] - half, centre["y"] + half), second_points=n_side,
+                                     params=(PARAM_PNP, PARAM_PPP, PARAM_PII), record_waveforms=bool(rec))
+                dt = time.perf_counter() - t0
+                times[tag] = dt
+                path = (step.path / f"{tag}.snq").resolve()
+                flags = {}
+                try:
+                    soniq.save_as(str(path))
+                    flags = soniq_scan_flags(read_soniq_file(path))
+                except SoniqError as e:
+                    logger.error("SONIQ could not save scan %s (%s)", tag, e)
+                logger.info("%s: %d points in %.1f s (%.2f s per point), record %d points, HV %.2f V, file flags %s",
+                            tag, n_side ** 2, dt, dt / n_side ** 2, got, hv, flags)
+                g = scan["grids"]
+                for a, xa in enumerate(scan["first_mm"]):
+                    for b, yb in enumerate(scan["second_mm"]):
+                        rows.append({"label": "cmp_D", "mode": "free_train", "method": "D", "focus": 0,
+                                     "scan": tag, "record_points": got, "record_waveforms": bool(rec),
+                                     "interval_ms": iv, "trains_in_record": trains,
+                                     "x_mm": float(xa), "y_mm": float(yb), "z_mm": centre["z"], "vdiv": ctx.vdiv,
+                                     "soniq_pnp_mpa": float(g[PARAM_PNP][a, b]),
+                                     "soniq_ppp_mpa": float(g[PARAM_PPP][a, b]),
+                                     "soniq_pii": float(g[PARAM_PII][a, b]), "soniq_file": path.name,
+                                     "scan_s_per_point": dt / n_side ** 2, "hv_v": hv})
+    finally:
+        tx.stop()
+        ctx.free_running = False
+        ctx.loaded = None
 
 
 def compare_summary(rows: list[dict]) -> dict:
@@ -1915,7 +1992,54 @@ def compare_summary(rows: list[dict]) -> dict:
                   "median_pct": float(np.median(pct)), "worst_pct": float(pct[np.argmax(np.abs(pct))])}
         lines.append(f"{m} vs A ({field}): median {out[m]['median_pct']:+.2f} %, worst {out[m]['worst_pct']:+.2f} % "
                      f"over {len(strong)} points above a quarter of the peak")
-    return {**out, "lines": lines}
+    out["D"], more = compare_d_summary(rows)
+    return {**out, "lines": lines + more}
+
+
+def compare_d_summary(rows: list[dict]) -> tuple[dict, list[str]]:
+    """Each D scan against B at the same points (or, without B, the one D_range record at the
+    centre): SONIQ's PII over a train cycle against the sum over the foci of B's pulse-average
+    intensity times the pulse length; and the two maps' shapes, each scaled to its own peak."""
+    def xy(r):
+        return (round(r["x_mm"], 2), round(r["y_mm"], 2))
+    ref_rows = [r for r in rows if r.get("method") == "B"] or [r for r in rows if r.get("method") == "D_range"]
+    ref: dict = {}
+    for r in ref_rows:
+        v = r.get("ipa_w_cm2")
+        if isinstance(v, float) and np.isfinite(v):
+            ref[xy(r)] = ref.get(xy(r), 0.0) + v * DEFAULT_PLAN["pulse_us"] * 1e-3  # W/cm2 x us -> mJ/cm2
+    out, lines = {}, []
+    for tag in sorted({r["scan"] for r in rows if r.get("method") == "D"}):
+        dr = {xy(r): r for r in rows if r.get("scan") == tag}
+        common = [k for k in dr if k in ref and np.isfinite(dr[k]["soniq_pii"]) and ref[k] > 0]
+        s_pt = float(np.median([r["scan_s_per_point"] for r in dr.values()]))
+        if not common:
+            out[tag] = {"s_per_point": s_pt}
+            lines.append(f"{tag}: {s_pt:.2f} s per point; no reference points to compare with")
+            continue
+        top = max(ref[k] for k in common)
+        strong = [k for k in common if ref[k] >= 0.25 * top]
+        ratio = np.array([dr[k]["soniq_pii"] / dr[k]["trains_in_record"] / ref[k] for k in strong])
+        dmax = max(dr[k]["soniq_pii"] for k in common)
+        shape = np.array([100.0 * (dr[k]["soniq_pii"] / dmax - ref[k] / top) for k in common])
+        # SONIQ integrates the whole record, so noise and the array's switching pickup add a floor that
+        # B's analysis removes: fit D per train = slope x B + offset over all the points.
+        xb = np.array([ref[k] for k in common])
+        yd = np.array([dr[k]["soniq_pii"] / dr[k]["trains_in_record"] for k in common])
+        slope, offset = (np.polyfit(xb, yd, 1) if len(common) >= 3 and np.ptp(xb) > 0 else (float("nan"),) * 2)
+        out[tag] = {"s_per_point": s_pt, "points": len(common), "strong_points": len(strong),
+                    "pii_ratio_median": float(np.median(ratio)), "pii_ratio_min": float(ratio.min()),
+                    "pii_ratio_max": float(ratio.max()),
+                    "shape_worst_pct_of_peak": float(shape[np.argmax(np.abs(shape))]),
+                    "fit_slope": float(slope), "fit_offset_mj_cm2": float(offset),
+                    "fit_offset_pct_of_peak": float(100.0 * offset / top)}
+        o = out[tag]
+        lines.append(f"{tag}: {s_pt:.2f} s per point; SONIQ PII per train / sum of the foci {o['pii_ratio_median']:.3f} "
+                     f"({o['pii_ratio_min']:.3f}-{o['pii_ratio_max']:.3f}) over {len(strong)} strong points; "
+                     f"fit D = {o['fit_slope']:.3f} x B {o['fit_offset_mj_cm2']:+.4f} mJ/cm2 (offset "
+                     f"{o['fit_offset_pct_of_peak']:+.1f} % of peak); map shape worst "
+                     f"{o['shape_worst_pct_of_peak']:+.1f} % of peak over {len(common)} points")
+    return out, lines
 
 
 def burst_edges(t_us: np.ndarray, x: np.ndarray, bin_us: float) -> list[tuple[float, float]]:
@@ -2479,7 +2603,13 @@ def build_parser():
     g.add_argument("--timing-spc-train", type=float, default=0.0377,
                    help="samples per carrier cycle over the whole-train record (about 15 kS/s, 30k points)")
     g = p.add_argument_group("compare (map methods A, B, C on a small x-y grid)")
-    g.add_argument("--cmp-methods", nargs="+", default=["A", "B", "C"], choices=["A", "B", "C"])
+    g.add_argument("--cmp-methods", nargs="+", default=["A", "B", "C"], choices=["A", "B", "C", "D"])
+    g.add_argument("--cmp-d-points", type=int, nargs="+", default=None,
+                   help="D: scope points per record, one scan each (default: the record B uses)")
+    g.add_argument("--cmp-d-interval-ms", type=float, default=1.472,
+                   help="D: slot interval; 34 slots must fill SONIQ's record (1.472 ms for its 50 ms timebase)")
+    g.add_argument("--cmp-d-record", type=int, nargs="+", default=[0, 1], choices=[0, 1],
+                   help="D: SONIQ's Record Waveforms off (0) and/or on (1), one scan each")
     g.add_argument("--cmp-half-mm", type=float, default=4.0)
     g.add_argument("--cmp-step-mm", type=float, default=2.0)
     g.add_argument("--cmp-z", type=float, default=None, help="grid depth, mm (default: focus 1's preset depth)")

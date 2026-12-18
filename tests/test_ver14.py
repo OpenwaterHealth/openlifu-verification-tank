@@ -364,3 +364,26 @@ def test_free_train_duty_is_accepted_at_the_agreed_interval_only():
     with pytest.raises(SystemExit, match="--free-train-duty-ok"):
         s.check_free_train(preset, v, 100.0, 1.15, duty_ok=False)
     assert s.check_free_train(preset, v, 100.0, 1.15, duty_ok=True) == pytest.approx(17 * 1.15)
+
+
+@pytest.mark.slow
+def test_compare_d_scans_whole_trains_with_soniq(tmp_path):
+    """Method D: SONIQ's own 2D scan of the free-running train, its record two whole trains long."""
+    s = _script()
+    sess = tmp_path / "sess"
+    common = ["--fake", "--session", str(sess), "--arm-delay-s", "0", "--refire-after-s", "0.01"]
+    s.main(["session", *common, "--water-temp-c", "22", "--water-do-mg-l", "3"])
+    s.main(["depth", *common, "--repeats", "4"])
+    s.main(["align", *common])
+    s.main(["compare", *common, "--cmp-methods", "D", "--cmp-half-mm", "2", "--cmp-step-mm", "2",
+            "--cmp-d-record", "0", "1"])
+    rows = list(csv.DictReader((sess / "compare" / "compare.csv").open()))
+    d = [r for r in rows if r["method"] == "D"]
+    assert len(d) == 2 * 9 and {r["record_waveforms"] for r in d} == {"False", "True"}
+    assert all(float(r["trains_in_record"]) == 2.0 for r in d)       # 34 slots in the 50 ms record
+    assert all(float(r["soniq_pii"]) > 0 for r in d)
+    assert len([r for r in rows if r["method"] == "D_range"]) == 16   # the ranging record, cut per focus
+    summ = json.loads((sess / "compare" / "compare.json").read_text())["summary"]["D"]
+    assert set(summ) == {r["scan"] for r in d}
+    assert all(v["points"] == 1 for v in summ.values())  # without B, the ranging record at the centre is the reference
+    assert len(list((sess / "compare").glob("D_*.snq"))) == 2
