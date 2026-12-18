@@ -344,6 +344,14 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
             res.setdefault("short_window_points", {})[g] = int(d.short.any(axis=0).sum())
         if not d.empty and d.emission.any():
             res.setdefault("emission_window_points", {})[g] = int(d.emission.any(axis=0).sum())
+    for g in ("zpeak", "post"):  # how far out grating lobes were looked for (the stage limits +x, 18 Dec)
+        d = grids.get(g)
+        if d is not None and not d.empty:
+            cov = [float(d.pts[:, 0].min()), float(d.pts[:, 0].max()), float(d.pts[:, 1].min()), float(d.pts[:, 1].max())]
+            res.setdefault("plane_coverage_mm", {})[g] = cov
+            if len({abs(v) for v in cov}) > 1:
+                res["notes"].append(f"{g}: plane covers x {cov[0]:g}..{cov[1]:g}, y {cov[2]:g}..{cov[3]:g} mm (not "
+                                    "symmetric: the stage's reach)")
     ispta_candidates = []
     ax = [grids[g] for g in ("axial_xz", "axial_yz") if g in grids and not grids[g].empty and grids[g].complete]
     if ax:
