@@ -1094,6 +1094,9 @@ class FakeSoniq:
             return float(v.max()) / self.v_per_mpa
         if p == PARAM_PII:  # over the whole record, mJ/cm2 (water, 1.48 MRayl)
             dt_s = 10 * self.scope["tb"] * 1e-6 / v.size
+            # Levelled first: the tank's record carries a DC offset that SONIQ's PII does not show
+            # (bench, 18 Dec: the scan's PII matched the per-focus sum with no offset floor).
+            v = v - np.median(v)
             return float(np.sum((v / self.v_per_mpa * 1e6) ** 2) / 1.48e6 * dt_s * 0.1)
         raise SoniqError(p)
 

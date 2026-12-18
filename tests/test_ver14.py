@@ -117,11 +117,18 @@ def test_fake_session_end_to_end(tmp_path):
         "zpeak": {"inner_half_mm": 4, "inner_step_mm": 2, "outer_half_mm": 12, "outer_step_mm": 6},
         "plane11": {"inner_half_mm": 6, "inner_step_mm": 3, "outer_half_mm": 12, "outer_step_mm": 6},
         "post": {"inner_half_mm": 4, "inner_step_mm": 4, "outer_half_mm": 12, "outer_step_mm": 12}}))
-    s.main(["maps", *common, "--plan", str(plan)])  # --mode free, the default, at its agreed duty
+    s.main(["maps", *common, "--plan", str(plan), "--d-spot-points", "3"])  # --mode soniq, the default
     chk = list(csv.DictReader((sess / "maps" / "free_check.csv").open()))
     assert {r["grid"] for r in chk} == {"axial_xz", "axial_yz", "zpeak", "plane11", "post"}
     assert [r["focus"] for r in chk[:2]] == ["1", "2"]          # the foci `peaks` measured, before each grid
     assert all(abs(float(r["ratio"]) - 1) < 0.1 for r in chk)
+    grids = ("axial_xz", "axial_yz", "zpeak", "plane11", "post")
+    assert all((sess / "maps" / f"{g}_soniq.csv").exists() for g in grids)
+    pts = list(csv.DictReader((sess / "maps" / "plane11_soniq.csv").open()))
+    assert len(pts) == 5 * 5 + (5 * 5 - 9)  # the fine 5 x 5, and the coarse 5 x 5 without its 9 inside the fine
+    spot = list(csv.DictReader((sess / "maps" / "spot_check.csv").open()))
+    assert {r["grid"] for r in spot} == set(grids)
+    assert all(0.8 < float(r["ratio"]) < 1.25 for r in spot), [r["ratio"] for r in spot]  # scan = summed records
     st = json.loads((sess / "session.json").read_text())
     assert st["depth_ok"] and st["tilt_ok"] and st["pulse_check_ok"] and st["train_check_ok"]
     assert st["acq_ok"] and st["rfcheck_ok"] and st["noise_random"] and st["emission_ok"]
@@ -131,7 +138,8 @@ def test_fake_session_end_to_end(tmp_path):
     assert 0.0 < st["pulse_fit"]["shortfall_us"] < 3.0 and st["shortfall_us"] == st["pulse_fit"]["shortfall_us"]
     assert st["frequency"]["frequency_khz"] == pytest.approx(400.0, abs=1.0)
     res = s.main(["analyze", "--session", str(sess)])
-    assert res["map_sources"]["plane11"] == {k: "measured" for k in range(1, 17)}
+    assert res["map_sources"]["plane11"] == {k: "summed (SONIQ scan)" for k in range(1, 17)}
+    assert set(res["soniq_spot_check"]) == set(grids)
     for k in ("ispta_w_cm2", "z_peak_mm", "width_6db_x_mm", "sidelobe_ratio", "post_target_ratio", "era_cm2",
               "bnr", "i_e_w_cm2", "tis", "ispta_sf_w_cm2"):
         assert np.isfinite(res[k]), k

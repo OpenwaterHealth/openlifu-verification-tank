@@ -92,7 +92,9 @@ class GridData:
             rows += _read_csv(f)
         for f in sorted(maps_dir.glob(f"{grid}_f[0-9][0-9].csv")):
             rows += _read_csv(f)  # single-focus files after train: they win where both exist
-        keys = sorted({_key(r["x_mm"], r["y_mm"], r["z_mm"]) for r in rows})
+        f = maps_dir / f"{grid}_soniq.csv"  # SONIQ's own scan: the sum over the foci per point
+        summed = _read_csv(f) if f.exists() else []
+        keys = sorted({_key(r["x_mm"], r["y_mm"], r["z_mm"]) for r in rows + summed})
         self.index = {k: i for i, k in enumerate(keys)}
         self.pts = np.array(keys, float).reshape(-1, 3)
         n = len(keys)
@@ -100,13 +102,17 @@ class GridData:
         self.pnp = np.full((n_foci, n), np.nan)
         self.short = np.zeros((n_foci, n), bool)  # 1-3 cycle clean window
         self.emission = np.zeros((n_foci, n), bool)  # under one clean cycle: emission-window reading
+        self.ipa_sum = np.full(n, np.nan)  # summed over the foci (maps --mode soniq)
+        for r in summed:
+            self.ipa_sum[self.index[_key(r["x_mm"], r["y_mm"], r["z_mm"])]] = r["ipa_sum_w_cm2"]
         for r in rows:
             k, i = int(r["focus"]) - 1, self.index[_key(r["x_mm"], r["y_mm"], r["z_mm"])]
             self.ipa[k, i] = r["ipa_w_cm2"]
             self.pnp[k, i] = r["pnp_mpa"]
             self.short[k, i] = r.get("ipa_method") == "clean_short"
             self.emission[k, i] = r.get("ipa_method") == "emission"
-        self.source = {k + 1: ("measured" if np.isfinite(self.ipa[k]).any() else "missing") for k in range(n_foci)}
+        self.source = {k + 1: ("measured" if np.isfinite(self.ipa[k]).any() else
+                               "summed (SONIQ scan)" if summed else "missing") for k in range(n_foci)}
         if partners:
             for k, j in partners.items():
                 if self.source[k] == "missing" and self.source.get(j) == "measured":
@@ -126,8 +132,9 @@ class GridData:
         return all(s != "missing" for s in self.source.values())
 
     def ita(self, duty: float, energy_fraction: float = 1.0) -> np.ndarray:
-        """I_TA (W/cm2) at each point; nan where any focus is missing there."""
-        return duty * energy_fraction * np.mean(self.ipa, axis=0)
+        """I_TA (W/cm2) at each point; nan where any focus is missing there and no summed value."""
+        per = np.mean(self.ipa, axis=0)
+        return duty * energy_fraction * np.where(np.isfinite(per), per, self.ipa_sum / self.ipa.shape[0])
 
 
 # ---------------------------------------------------------------- geometry helpers
@@ -323,6 +330,12 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
     grids = {g: GridData(maps, g, preset.n_foci, partners) for g in
              ("axial_xz", "axial_yz", "zpeak", "plane11", "post")} if maps.exists() else {}
     res["map_sources"] = {g: d.source for g, d in grids.items() if not d.empty}
+    spot = maps / "spot_check.csv"
+    if spot.exists():  # maps --mode soniq: the scans against single records, per grid
+        sp = _read_csv(spot)
+        res["soniq_spot_check"] = {g: {"median_ratio": float(np.nanmedian([r["ratio"] for r in sp if r["grid"] == g])),
+                                       "points": sum(r["grid"] == g for r in sp)}
+                                   for g in dict.fromkeys(r["grid"] for r in sp)}
     for g, d in grids.items():
         if not d.empty and not d.complete:
             res["notes"].append(f"{g}: foci missing ({[k for k, s in d.source.items() if s == 'missing']}); "
