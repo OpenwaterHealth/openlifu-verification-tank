@@ -882,15 +882,13 @@ def _scan_line_soniq(ctx: Ctx, k: int, axis: str, centre: dict, offs: np.ndarray
     bigger = [v for v in VDIV_STEPS if v > ctx.vdiv + 1e-12]
     if bigger:
         ctx.set_vdiv(bigger[0])
-    a2 = "y" if axis != "y" else "x"
-    scan = ctx.soniq.scan_2d(first_axis=axis, first_mm=(centre[axis] + use[0], centre[axis] + use[-1]),
-                             first_points=use.size, second_axis=a2, second_mm=(centre[a2], centre[a2]),
-                             second_points=1, params=(PARAM_PII,), record_waveforms=False)
-    got = np.asarray(scan["grids"][PARAM_PII][:, 0], float)
+    scan = ctx.soniq.scan_1d(axis=axis, start_mm=centre[axis] + use[0], end_mm=centre[axis] + use[-1],
+                             points=use.size, params=(PARAM_PII,), record_waveforms=False)
+    got = np.asarray(scan["columns"][PARAM_PII], float)
     if got.size != use.size:
         raise SoniqError(f"{label}: SONIQ's {axis} scan returned {got.size} points for {use.size}")
     vals[ok] = got
-    logger.debug("%s: SONIQ %s scan of %d points at %.3g V/div", label, axis, use.size, ctx.vdiv)
+    logger.debug("%s: SONIQ %s line scan of %d points at %.3g V/div", label, axis, use.size, ctx.vdiv)
     return vals
 
 

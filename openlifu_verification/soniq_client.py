@@ -652,8 +652,9 @@ class SoniqClient:
 
     def scan_1d(self, *, axis: str, start_mm: float, end_mm: float, points: int,
                 params=(PARAM_PNP, PARAM_PPP), record_waveforms: bool = True,
-                pause_ms: int = 0) -> dict:
-        """Run SONIQ's own 1D scan and return its parameter columns."""
+                pause_ms: int = 0, real_time_plotting: bool = False) -> dict:
+        """Run SONIQ's own 1D scan and return its parameter columns (positions are SONIQ's labels).
+        A line is a 1D scan: a 2D scan with one point on its second axis is refused (InvalidIncrement)."""
         def work():
             d = self.dll
             d.Set1DScanAxis(self.axes.index(axis))
@@ -663,7 +664,7 @@ class SoniqClient:
             d.Set1DScanPause(int(pause_ms))
             d.Set1DScanAfterScan("GoBack")
             d.Set1DScanAutoScale(False)
-            d.Set1DScanRealTimePlotting(True)
+            d.Set1DScanRealTimePlotting(bool(real_time_plotting))
             d.Set1DScanRecordWaveforms(bool(record_waveforms))
             d.Clear1DScanParameters()
             for p in params:
@@ -1130,7 +1131,7 @@ class FakeSoniq:
         c["pos"] = np.linspace(c["start"], c["end"], c["points"])
         c["data"] = []
         for x in c["pos"]:
-            self.pos[axis] = x
+            self.pos[axis] = x - self.label_off.get(axis, 0.0)  # positions are labels, as in the 2D scan
             self._record = self._record_now()
             c["data"].append([self.WaveformCalculate(q) for q in c["params"]])
         self.pos[axis] = back
@@ -1166,6 +1167,8 @@ class FakeSoniq:
         if not self.free_running:
             return 36  # ScopeTimedOut: nothing triggers the scope
         a1, a2 = c["a1"], c["a2"]
+        if c["n1"] < 2 or c["n2"] < 2:
+            return 40  # InvalidIncrement: SONIQ refuses a one-point axis (bench, 18 Dec)
         back = dict(self.pos)
         c["p1"] = np.linspace(c["s1"], c["e1"], c["n1"])
         c["p2"] = np.linspace(c["s2"], c["e2"], c["n2"])
