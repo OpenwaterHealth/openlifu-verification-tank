@@ -237,6 +237,17 @@ def test_pulse_step_flags_drift_on_the_fake_tank(tmp_path):
     assert not st["pulse_check_ok"]
 
 
+def test_timing_step_runs_on_the_fake_tank_with_the_default_arm_delay(tmp_path):
+    """The real tank's 8 s timing arm delay outlasts the fake scope's 5 s wait: --fake caps it."""
+    s = _script()
+    sess = tmp_path / "sess"
+    common = ["--fake", "--session", str(sess), "--arm-delay-s", "0", "--refire-after-s", "0.01"]
+    s.main(["session", *common, "--water-temp-c", "22", "--water-do-mg-l", "3"])
+    s.main(["timing", *common])
+    st = json.loads((sess / "session.json").read_text())
+    assert "timing" in st["steps_ok"]
+
+
 def test_axis_preset_foci_sit_on_the_array_axis():
     """The tilt check's steered rows: focus 1's elements, focused on (0, 0, z), firing from focus 1's start."""
     from openlifu_verification.preset_foci import axis_preset

@@ -109,6 +109,7 @@ MIN_Z_MM = 9.0               # never bring the hydrophone closer to the array fa
 MAX_PULSE_US = 500.0         # 7 Dec: 500 us pulses at clinical drive are agreed for the hydrophone
 TILT_LEVEL_DEG = 1.0         # the fixture holds the array square; more (at 2 standard errors) is a bad mount
 MIN_INTERVAL_MS = 20.0       # single-focus repeat interval agreed for the hydrophone
+FAKE_TIMING_ARM_DELAY_S = 0.5  # --fake: the fake scope arms in 0.05 s and waits 5 s for a fire
 TRAIN_INTERVAL_MS = 1.25     # train mode: pulse + the firmware's 1 ms profile switch, with margin
 MAX_TRAIN_ON_US = 2000.0     # train mode: sound per record (16 x 100 us = 1.6 ms)
 TRAIN_SAMPLES_PER_CYCLE = 10  # SONIQ crashed on 25 (200k points), bench 11 Dec
@@ -2645,6 +2646,12 @@ def main(argv=None):
     sd.STOP_BELOW_BITS = None if args.allow_low_bits else 12
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
+    if args.fake and args.timing_arm_delay_s > FAKE_TIMING_ARM_DELAY_S:
+        # The real scope takes seconds to arm a long record; the fake one arms at once and,
+        # like SONIQ, gives up about 5 s after arming, so the real-tank delay would time it out.
+        logger.info("--fake: timing arm delay %.1f s -> %.1f s (the fake scope arms at once)",
+                    args.timing_arm_delay_s, FAKE_TIMING_ARM_DELAY_S)
+        args.timing_arm_delay_s = FAKE_TIMING_ARM_DELAY_S
     session = Path(args.session)
     session.mkdir(parents=True, exist_ok=True)
     if args.step == "run":
