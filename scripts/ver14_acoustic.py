@@ -122,6 +122,7 @@ FREE_CHECK_TOL = 0.10  # maps --mode free: the train's reading at each focus's p
 FREE_TRAIN_INTERVAL_MS = 1.2  # free-running train: 17 slots must fit a 20 ms record (SONIQ's next timebase is 50 ms)
 TRAIN_MODE_DUTY = MAX_TRAIN_ON_US / (2 * 16 * TRAIN_INTERVAL_MS * 1e3)  # the repeated-train limit: 1.6 ms per 40 ms
 # Peter, 16 Dec: the free-running train's 7.8 % (16 x 100 us every 17 x 1.2 ms) is accepted without a flag.
+D_MAX_TIMEBASE_US = 2000.0  # SONIQ 5.3.7 closed itself on 5 ms/div records twice (18 Dec)
 FREE_TRAIN_DUTY = 16 * 100.0 / (17 * FREE_TRAIN_INTERVAL_MS * 1e3)
 
 # The default scan plan (Q14-9, Q14-10). Every grid is in SONIQ positions in the
@@ -1900,14 +1901,23 @@ def step_compare(parts, args, step: Step):
 def compare_d(ctx: Ctx, args, step: Step, pts: list[dict], centre: dict, n_side: int, d: float,
               rows: list[dict], times: dict) -> None:
     """D: the whole train free-running (16 pulses and an empty slot) while SONIQ runs its own 2D
-    scan, with a record one train cycle long. SONIQ's pulse intensity integral over that record
+    scan, with a record exactly one train cycle long. SONIQ's pulse intensity integral over that record
     is the sum over the 16 foci, which is what the time-averaged map needs, so nothing has to come
     back through the DLL per point. One scan per (points, record-waveforms) setting asked for."""
     soniq, tx, preset = ctx.soniq, ctx.tx, ctx.preset
     n = preset.n_foci
     iv = args.cmp_d_interval_ms
+    # SONIQ closed itself twice (18 Dec) on the first 5 ms/div record (200,000 points); B's 2 ms/div
+    # records never trouble it. So one train must fit SONIQ's 20 ms record: 17 slots at 20/17 ms, and
+    # 39 cycles instead of 40 to stay inside the agreed 7.8 % duty.
+    d = args.cmp_d_cycles * 1000.0 / preset.frequency_khz
     ctx.set_averages(1, gated=False)
     prepare_record(ctx, duration_us=d, z_max_mm=centre["z"] + 5.0, slots=n + 1, interval_ms=iv)
+    tb = float(soniq.call("GetScopeTimebase"))
+    if tb > D_MAX_TIMEBASE_US:
+        raise SystemExit(f"D: one train at {iv:g} ms needs SONIQ's {tb:g} us/div record, and SONIQ crashes on "
+                         f"records past {D_MAX_TIMEBASE_US:g} us/div. Use a shorter --cmp-d-interval-ms "
+                         f"(17 x interval at most 20 ms)")
     tx.run_free_train(preset, voltage=ctx.voltage, duration_us=d, interval_ms=iv, duty_ok=args.free_train_duty_ok)
     ctx.free_running = True
     half = args.cmp_half_mm
@@ -1917,13 +1927,10 @@ def compare_d(ctx: Ctx, args, step: Step, pts: list[dict], centre: dict, n_side:
         ref, _ = take_free_point(ctx, centre, d, list(range(1, n + 1)), interval_ms=iv,
                                  base={"label": "cmp_D_range", "method": "D_range"}, keep=True)
         rows += ref
-        # SONIQ's timebases step 1-2-5, so a record of one train (17 slots) comes out longer than the
-        # train and cuts it part way. Two whole trains instead: at 1.472 ms, 34 slots fill the 50 ms
-        # record and the 35th starts after it ends. The scope range found above is kept.
-        prepare_record(ctx, duration_us=d, z_max_mm=centre["z"] + 5.0, slots=2 * (n + 1), interval_ms=iv)
-        tb = float(soniq.call("GetScopeTimebase"))
+        # The record must hold whole trains, whichever pulse it triggers on: at 20/17 ms, 17 slots
+        # fill the 20 ms record and the 18th starts after it ends. The scope range found above is kept.
         end_us = float(soniq.call("GetScopeDelay")) + 9 * tb - args.transmit_delay_us
-        slots_in = sum(1 for k in range(4 * (n + 1)) if k * iv * 1e3 + d <= end_us)
+        slots_in = sum(1 for k in range(2 * (n + 1)) if k * iv * 1e3 + d <= end_us)
         trains = slots_in / (n + 1)
         logger.info("D: record %.1f ms holds %d slots at %.3f ms (%.2f trains)", 10 * tb / 1e3, slots_in, iv, trains)
         if abs(trains - round(trains)) > 1e-6:
@@ -1971,7 +1978,7 @@ def compare_d(ctx: Ctx, args, step: Step, pts: list[dict], centre: dict, n_side:
                         rows.append({"label": "cmp_D", "mode": "free_train", "method": "D", "focus": 0,
                                      "scan": tag, "record_points": got, "record_waveforms": bool(rec),
                                      "interval_ms": iv, "trains_in_record": trains, "soniq_prf_hz": prf,
-                                     "soniq_power_mw": power_mw,
+                                     "soniq_power_mw": power_mw, "pulse_us": d,
                                      "x_mm": float(xa), "y_mm": float(yb), "z_mm": centre["z"], "vdiv": ctx.vdiv,
                                      "soniq_pnp_mpa": float(g[PARAM_PNP][a, b]),
                                      "soniq_ppp_mpa": float(g[PARAM_PPP][a, b]),
@@ -2022,10 +2029,13 @@ def compare_d_summary(rows: list[dict]) -> tuple[dict, list[str]]:
     for r in ref_rows:
         v = r.get("ipa_w_cm2")
         if isinstance(v, float) and np.isfinite(v):
-            ref[xy(r)] = ref.get(xy(r), 0.0) + v * DEFAULT_PLAN["pulse_us"] * 1e-3  # W/cm2 x us -> mJ/cm2
+            ref[xy(r)] = ref.get(xy(r), 0.0) + v  # summed over the foci, W/cm2
+    ipa_sum = dict(ref)
     out, lines = {}, []
     for tag in sorted({r["scan"] for r in rows if r.get("method") == "D"}):
         dr = {xy(r): r for r in rows if r.get("scan") == tag}
+        d_us = float(next(iter(dr.values())).get("pulse_us", DEFAULT_PLAN["pulse_us"]))
+        ref = {k: v * d_us * 1e-3 for k, v in ipa_sum.items()}  # x D's pulse length: mJ/cm2
         common = [k for k in dr if k in ref and np.isfinite(dr[k]["soniq_pii"]) and ref[k] > 0]
         s_pt = float(np.median([r["scan_s_per_point"] for r in dr.values()]))
         if not common:
@@ -2626,8 +2636,10 @@ def build_parser():
     g.add_argument("--cmp-methods", nargs="+", default=["A", "B", "C"], choices=["A", "B", "C", "D"])
     g.add_argument("--cmp-d-points", type=int, nargs="+", default=None,
                    help="D: scope points per record, one scan each (default: the record B uses)")
-    g.add_argument("--cmp-d-interval-ms", type=float, default=1.472,
-                   help="D: slot interval; 34 slots must fill SONIQ's record (1.472 ms for its 50 ms timebase)")
+    g.add_argument("--cmp-d-interval-ms", type=float, default=20.0 / 17,
+                   help="D: slot interval; 17 slots must fill SONIQ's 20 ms record exactly (20/17 ms)")
+    g.add_argument("--cmp-d-cycles", type=int, default=39,
+                   help="D: cycles per pulse; 39 keeps 16 pulses in 20 ms inside the agreed 7.8 %% duty")
     g.add_argument("--cmp-d-record", type=int, nargs="+", default=[0, 1], choices=[0, 1],
                    help="D: SONIQ's Record Waveforms off (0) and/or on (1), one scan each")
     g.add_argument("--cmp-half-mm", type=float, default=4.0)
