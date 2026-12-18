@@ -426,8 +426,8 @@ class FakePresetWorld(sd.FakeWorld):
         self.P = element_positions_mm()
         self.state.update(row=None, train=False)
         # The stage starts registered a little off the array frame; depth/align fix it.
-        self.soniq.pos = {0: 0.0, 1: 0.0, 2: 45.0}
-        self.soniq.label_off = {0: 0.7, 1: -0.5, 2: 0.4}
+        self.soniq.pos = {0: 0.0, 1: 0.0, 2: float(getattr(args, "fake_start_z_mm", None) or 45.0)}
+        self.soniq.label_off = {0: 0.7, 1: -0.5, 2: float(getattr(args, "fake_z_label_off_mm", None) or 0.4)}
         self.k_mpa_mm_per_v = 0.4 * 35.0 / (34 * 30.0)  # about 0.4 MPa at the focus at 30 V
         self.c_mm_us = SOS_WATER_DEFAULT * 1e-3
         self.spike_v = 3e-4  # rms of one switching spike, per element at 30 V
@@ -957,6 +957,7 @@ def step_depth(parts, args, step: Step):
     soniq, tx, preset, v_per_mpa, info = parts
     a = argparse.Namespace(**vars(args))
     a.apply = True
+    a.depth_rough_in = True  # find where the hydrophone is before moving: --depths are from the face
     a.voltage = args.depth_voltage
     step.args = a
     sd.step_depth(soniq, tx, a, step, v_per_mpa)  # plane waves; relabels SONIQ z
@@ -2520,7 +2521,8 @@ def build_parser():
     g.add_argument("--water-temp-c", type=float, default=None)
     g.add_argument("--water-do-mg-l", type=float, default=None)
     g = p.add_argument_group("depth")
-    g.add_argument("--depths", type=float, nargs="+", default=[30.0, 40.0, 50.0])
+    g.add_argument("--depths", type=float, nargs="+", default=[30.0, 40.0, 50.0],
+                   help="distances from the face, mm; reached after a rough-in where the hydrophone is")
     g.add_argument("--depth-voltage", type=float, default=30.0)
     g.add_argument("--depth-duration-us", type=float, default=8.0)
     g.add_argument("--depth-vdiv", type=float, default=0.005)
@@ -2561,6 +2563,10 @@ def build_parser():
                    help="band-passes to try, MHz; the first is the reporting band")
     g.add_argument("--pk-max-groups", type=int, default=8, help="disjoint groups per number averaged")
     g.add_argument("--pk-tolerance-pct", type=float, default=2.0)
+    g.add_argument("--fake-start-z-mm", type=float, default=None,
+                   help="--fake only: where the hydrophone starts, true mm from the face (default 45)")
+    g.add_argument("--fake-z-label-off-mm", type=float, default=None,
+                   help="--fake only: how far SONIQ's z label is from the true distance (default 0.4)")
     g.add_argument("--fake-droop-pct-per-ms", type=float, default=0.0,
                    help="--fake only: I_PA falls this much per ms through each pulse")
     g = p.add_argument_group("align, pulse, train, peaks")

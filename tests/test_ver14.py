@@ -387,3 +387,25 @@ def test_compare_d_scans_whole_trains_with_soniq(tmp_path):
     assert set(summ) == {r["scan"] for r in d}
     assert all(v["points"] == 1 for v in summ.values())  # without B, the ranging record at the centre is the reference
     assert len(list((sess / "compare").glob("D_*.snq"))) == 2
+
+
+def test_depth_roughs_in_before_moving(tmp_path):
+    """depth finds where the hydrophone is first: a wrong SONIQ z is corrected before any move, and a
+    hydrophone too near the face or a z label far from the reading stops the step with the stage still."""
+    s = _script()
+
+    def run(name, *extra):
+        sess = tmp_path / name
+        common = ["--fake", "--session", str(sess), "--arm-delay-s", "0", "--refire-after-s", "0.01", *extra]
+        s.main(["session", *common, "--water-temp-c", "22", "--water-do-mg-l", "3"])
+        s.main(["depth", *common, "--repeats", "4"])
+        return json.loads((sess / "session.json").read_text())
+
+    st = run("label10", "--fake-z-label-off-mm", "10")      # SONIQ reads 10 mm deeper than the truth
+    assert st["depth_ok"] and abs(st["depth_fit"]["offset_fit_mm"] + 10.0) < 1.5
+    for name, extra, why in (("near", ("--fake-start-z-mm", "18"), "no plane-wave arrival"),
+                             ("label20", ("--fake-z-label-off-mm", "-20"), "SONIQ says z")):
+        with pytest.raises(SystemExit, match=f"STOPPED \\(stage not moved\\).*{why}"):
+            run(name, *extra)
+        moves = [l for l in (tmp_path / name / "depth" / "log.txt").read_text().splitlines() if "depth: moved z" in l]
+        assert moves == []
