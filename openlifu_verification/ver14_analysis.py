@@ -260,8 +260,8 @@ def analyze(session: Path, *, balance_power_w=None, spec2_path=None, budget_path
                 w = csv.DictWriter(f, fieldnames=list(acc[0]))
                 w.writeheader()
                 w.writerows(acc)
-        figures(session, res, preset, out_dir)
-        (out_dir / "report.md").write_text(report(res, st, spec2, budget), encoding="utf-8")
+        figs = figures(session, res, preset, out_dir)
+        (out_dir / "report.md").write_text(report(res, st, spec2, budget, figs), encoding="utf-8")
         logger.info("analysis written to %s", out_dir)
         return res
     finally:
@@ -508,12 +508,29 @@ def acceptance(res: dict, spec2: dict, budget: dict | None) -> list[dict]:
 
 
 # ---------------------------------------------------------------- outputs
-def figures(session: Path, res: dict, preset, out_dir: Path) -> None:
+DB_FLOOR = -30.0  # dB plots: relative to each plot's own peak, down to this
+
+
+def _db(v: np.ndarray) -> np.ndarray:
+    return np.clip(10 * np.log10(np.maximum(v, 1e-30) / np.nanmax(v)), DB_FLOOR, 0.0)
+
+
+def _square(ax, half: float, **kw) -> None:
+    ax.plot([-half, half, half, -half, -half], [-half, -half, half, half, -half], **kw)
+
+
+def figures(session: Path, res: dict, preset, out_dir: Path) -> list[tuple[str, str]]:
+    """Beam plots of the summed time-averaged intensity; returns (file, caption) for the report.
+    Axial grids: linear and dB. Planes: the whole plane in dB (where grating or side lobes would
+    show) and the fine region on a linear scale with the -6 dB contour and the 10 x 10 mm square."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     maps = session / "maps"
     ef, duty = res["energy_fraction"], preset.duty
+    plan = json.loads((maps / "plan.json").read_text()) if (maps / "plan.json").exists() else {}
+    out: list[tuple[str, str]] = []
+    db_levels = np.linspace(DB_FLOOR, 0, 31)
     for g in ("axial_xz", "axial_yz", "zpeak", "plane11", "post"):
         if not maps.exists():
             break
@@ -526,22 +543,55 @@ def figures(session: Path, res: dict, preset, out_dir: Path) -> None:
         if ok.sum() < 3:
             continue
         ita, pts = ita[ok], d.pts[ok]
-        fig, axx = plt.subplots(figsize=(6, 5), constrained_layout=True)
+        peak = float(np.nanmax(ita))
         if g.startswith("axial"):
             lat = pts[:, 0] if g == "axial_xz" else pts[:, 1]
-            sc = axx.tricontourf(lat, pts[:, 2], ita, levels=30)
-            axx.set_xlabel(("x" if g == "axial_xz" else "y") + " (mm)")
-            axx.set_ylabel("z (mm)")
-            axx.invert_yaxis()
+            ax_name = "x" if g == "axial_xz" else "y"
+            fig, axs = plt.subplots(1, 2, figsize=(11, 5), constrained_layout=True)
+            for axx, vals, levels, label in ((axs[0], ita, 30, "I_TA (W/cm2)"),
+                                             (axs[1], _db(ita), db_levels, "I_TA (dB re its peak)")):
+                sc = axx.tricontourf(lat, pts[:, 2], vals, levels=levels)
+                fig.colorbar(sc, ax=axx, label=label)
+                axx.set_xlabel(f"{ax_name} (mm)")
+                axx.set_ylabel("z from array face (mm)")
+                axx.invert_yaxis()
+            axs[0].tricontour(lat, pts[:, 2], ita, levels=[0.5 * peak], colors="w", linewidths=0.8)
+            if "z_peak_mm" in res:
+                axs[0].axhline(res["z_peak_mm"], color="w", ls=":", lw=0.8)
+            axs[0].set_title(f"{g}: linear; white: -3 dB, dotted: z_peak")
+            axs[1].set_title(f"{g}: dB")
+            cap = (f"{g}: summed time-averaged intensity in the {ax_name}-z plane through the axis, peak "
+                   f"{peak:.3g} W/cm2. Left linear (-3 dB contour; z_peak dotted), right dB.")
         else:
-            sc = axx.tricontourf(pts[:, 0], pts[:, 1], ita, levels=30)
-            axx.set_xlabel("x (mm)")
-            axx.set_ylabel("y (mm)")
-            axx.set_aspect("equal")
-        fig.colorbar(sc, label="I_TA (W/cm2)")
-        axx.set_title(f"{g}: time-averaged intensity, clinical sequence")
+            z = float(pts[0, 2])
+            inner = float((plan.get(g) or {}).get("inner_half_mm") or 15.0)
+            fig, axs = plt.subplots(1, 2, figsize=(12, 5.2), constrained_layout=True)
+            sc = axs[0].tricontourf(pts[:, 0], pts[:, 1], _db(ita), levels=db_levels)
+            fig.colorbar(sc, ax=axs[0], label="I_TA (dB re its peak)")
+            _square(axs[0], inner, color="w", lw=0.6, ls="--")
+            axs[0].plot(pts[:, 0], pts[:, 1], ",", color="k", alpha=0.3)
+            cov = (res.get("plane_coverage_mm") or {}).get(g)
+            axs[0].set_title(f"{g} (z {z:g} mm): whole plane, dB" +
+                             (f"; scanned x {cov[0]:g}..{cov[1]:g}, y {cov[2]:g}..{cov[3]:g}" if cov else ""))
+            fine = (np.abs(pts[:, 0]) <= inner + 1e-6) & (np.abs(pts[:, 1]) <= inner + 1e-6)
+            sc = axs[1].tricontourf(pts[fine, 0], pts[fine, 1], ita[fine], levels=30)
+            fig.colorbar(sc, ax=axs[1], label="I_TA (W/cm2)")
+            axs[1].tricontour(pts[fine, 0], pts[fine, 1], ita[fine], levels=[0.25 * peak], colors="w", linewidths=0.9)
+            _square(axs[1], SQUARE_HALF_MM, color="r", lw=0.8)
+            if g == "zpeak" and res.get("sidelobe_at_mm"):
+                axs[1].plot(*res["sidelobe_at_mm"], "r+", ms=10)
+            axs[1].set_title(f"{g}: fine region, linear; white: -6 dB, red: 10 x 10 mm square")
+            for axx in axs:
+                axx.set_xlabel("x (mm)")
+                axx.set_ylabel("y (mm)")
+                axx.set_aspect("equal")
+            cap = (f"{g}: summed time-averaged intensity at z = {z:g} mm, peak {peak:.3g} W/cm2. Left: the whole "
+                   f"scanned plane in dB re its peak (floor {DB_FLOOR:g} dB; dots are measured points, dashed the "
+                   f"fine region). Right: the fine region, linear, with the -6 dB contour and the 10 x 10 mm square"
+                   + ("; + marks the largest value outside the square." if g == "zpeak" else "."))
         fig.savefig(out_dir / f"{g}.png", dpi=120)
         plt.close(fig)
+        out.append((f"{g}.png", cap))
     if "axial_profile" in res:
         fig, axx = plt.subplots(figsize=(6, 4), constrained_layout=True)
         axx.plot(res["axial_profile"]["z_mm"], res["axial_profile"]["ita_w_cm2"], "o-")
@@ -550,6 +600,8 @@ def figures(session: Path, res: dict, preset, out_dir: Path) -> None:
         axx.set_ylabel("largest I_TA at this z (W/cm2)")
         fig.savefig(out_dir / "axial_profile.png", dpi=120)
         plt.close(fig)
+        out.insert(0, ("axial_profile.png", "Largest summed I_TA at each depth across the axial grids; the line "
+                                            "marks z_peak."))
     if "peaks" in res:
         pk = res["peaks"]
         fig, axs = plt.subplots(1, 2, figsize=(10, 4), constrained_layout=True)
@@ -566,6 +618,9 @@ def figures(session: Path, res: dict, preset, out_dir: Path) -> None:
         axs[1].set_ylabel("y (mm)")
         fig.savefig(out_dir / "peaks.png", dpi=120)
         plt.close(fig)
+        out.append(("peaks.png", "Per-focus PNP at each focus's peak, and the measured peak positions against "
+                                 "the preset's."))
+    return out
 
 
 def _fmt(v, nd=4):
@@ -576,7 +631,8 @@ def _fmt(v, nd=4):
     return str(v)
 
 
-def report(res: dict, st: dict, spec2: dict | None, budget: dict | None) -> str:
+def report(res: dict, st: dict, spec2: dict | None, budget: dict | None,
+           figs: list[tuple[str, str]] | None = None) -> str:
     acc = res.get("acceptance", [])
     n_pass = sum(a["result"] == "pass" for a in acc)
     verdict = "PASS" if acc and n_pass == len(acc) else "NOT PASSED"
@@ -637,11 +693,17 @@ def report(res: dict, st: dict, spec2: dict | None, budget: dict | None) -> str:
             L.append(f"| {r['focus']} | {r['x_mm']:.2f} | {r['y_mm']:.2f} | {r['z_mm']:.2f} | "
                      f"{r['preset_x_mm']:.2f}, {r['preset_y_mm']:.2f}, {r['preset_z_mm']:.2f} | {r['pnp_mpa']:.4g} | "
                      f"{_fmt(r['pnp_sd_pct'], 2)} | {r['isppa_w_cm2']:.4g} | {r['mi_derated']:.3f} |")
+    if figs:
+        L += ["", "## Beam plots", ""]
+        for f, cap in figs:
+            L += [f"![{f}]({f})", "", f"*{cap}*", ""]
     if res.get("map_sources"):
         L += ["", "## Map sources", ""]
         for g, s in res["map_sources"].items():
-            mirrored = {k: v for k, v in s.items() if v != "measured"}
-            L.append(f"- {g}: " + ("all foci measured" if not mirrored else str(mirrored)))
+            other = {k: v for k, v in s.items() if v != "measured"}
+            kinds = set(other.values())
+            L.append(f"- {g}: " + ("all foci measured" if not other else
+                                   f"all foci {kinds.pop()}" if len(other) == len(s) and len(kinds) == 1 else str(other)))
     if res.get("notes"):
         L += ["", "## Notes", ""] + [f"- {n}" for n in res["notes"]]
     return "\n".join(L) + "\n"
