@@ -569,6 +569,7 @@ class Ctx:
         self.rho_c = rho_c_water(water_temp(st))
         self.voltage = float(st.get("drive_voltage") or preset.voltage)
         self.vdiv = args.vdiv
+        self.range_down = None  # (V/div before, V/div after, peak volts before) of the last step down, until checked
         self.loaded = None
         self.last_wf = None
         self.positions = element_positions_mm()
@@ -693,6 +694,16 @@ def shot_timing(ctx: Ctx, k: int, h, duration_us: float) -> ShotTiming:
                       a["d_max_us"], emission_start_us=a["d_min_us"])
 
 
+def range_scaling_ok(v_before: float, v_after: float, vdiv_before: float, vdiv_after: float) -> bool:
+    """After the scope range steps down, the next record should read about the same volts (the
+    signal did not change); if it reads them scaled by the range ratio instead, the scope kept its
+    old range while the volts were scaled at the new one (14 Dec: 20 mV/div held, read at 10 and
+    4 mV/div, 5x low). The limit is the geometric middle of 1 and the range ratio."""
+    if v_before <= 0 or v_after <= 0 or vdiv_after >= vdiv_before:
+        return True
+    return v_after / v_before >= math.sqrt(vdiv_after / vdiv_before)
+
+
 def capture_ranged(ctx: Ctx, windows: list[tuple[float, float]]):
     """One record; the scope range steps up and the record is retaken if the
     acoustic part (``windows``, emission frame) clips, and steps down for the
@@ -713,6 +724,15 @@ def capture_ranged(ctx: Ctx, windows: list[tuple[float, float]]):
         for lo, hi in windows:
             acoustic |= (t >= lo) & (t <= hi)
         vmax = float(np.max(np.abs(wf.volts[acoustic]))) if acoustic.any() else 0.0
+        if ctx.range_down is not None:
+            before, after, v_before = ctx.range_down
+            ctx.range_down = None
+            if abs(ctx.vdiv - after) < 1e-12 and not range_scaling_ok(v_before, vmax, before, after):
+                raise SystemExit(f"STOPPED: after the scope range stepped down from {before:g} to {after:g} V/div the "
+                                 f"signal reads {vmax / v_before:.2f} x the record before, about the range ratio "
+                                 f"({after / before:.2f}): the scope likely kept its old range while SONIQ scaled the "
+                                 "volts at the new one (14 Dec). Check the scope's range in SONIQ, restart SONIQ if "
+                                 "it is stuck, and rerun the step.")
         fs = wf.full_scale_v()
         bigger = [v for v in VDIV_STEPS if v > ctx.vdiv + 1e-12]
         if vmax >= 0.98 * fs and bigger:
@@ -721,6 +741,7 @@ def capture_ranged(ctx: Ctx, windows: list[tuple[float, float]]):
             continue
         smaller = [v for v in VDIV_STEPS if v < ctx.vdiv - 1e-12]
         if vmax < 0.15 * fs and smaller and ctx.args.autorange_down:
+            ctx.range_down = (ctx.vdiv, smaller[-1], vmax)
             ctx.set_vdiv(smaller[-1])  # for the next record; this one is kept
         return wf, cap
     return wf, cap

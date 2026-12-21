@@ -462,3 +462,14 @@ def test_level_steps_catch_a_level_change_during_an_axial_map(tmp_path):
     acc = va.acceptance({"z_peak_below_pad_mm": 20.0, "frequency_khz": 400.0, "level_steps": {"axial_xz": steps}},
                         spec, None)
     assert [a["result"] for a in acc] == ["invalid (map level step)", "pass"]
+
+
+def test_range_scaling_check_catches_a_scope_that_kept_its_range():
+    """14 Dec: the scope held 20 mV/div while the volts were scaled at 10 and then 4 mV/div, so
+    the signal read the range ratio low. A real neighbouring point changes by well under that."""
+    s = _script()
+    assert s.range_scaling_ok(0.060, 0.058, 0.02, 0.01)          # same signal, range applied
+    assert s.range_scaling_ok(0.060, 0.050, 0.02, 0.005)         # the beam fading 1.6 dB to the next point
+    assert not s.range_scaling_ok(0.060, 0.030, 0.02, 0.01)      # read at 10 mV/div, scope still at 20
+    assert not s.range_scaling_ok(0.060, 0.012, 0.02, 0.004)     # read at 4 mV/div, scope still at 20
+    assert s.range_scaling_ok(0.060, 0.120, 0.01, 0.02)          # stepping up is not judged here
