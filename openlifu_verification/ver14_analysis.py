@@ -183,6 +183,27 @@ def axial_profile(grids: list[GridData], duty: float, ef: float) -> tuple[np.nda
     return z, np.array([best[k] for k in z])
 
 
+LEVEL_STEP_DB = 3.0  # axial grids: the largest I_TA may not change by more than this between neighbouring z rows
+
+
+def level_steps(g: GridData, duty: float, ef: float, limit_db: float = LEVEL_STEP_DB) -> list[dict]:
+    """Steps in an axial grid's level between neighbouring z rows (each row's largest I_TA) larger than
+    limit_db. The beam changes by under about 1.5 dB per 2.5 mm row; a larger step means the measuring
+    chain changed during the map (14 Dec: the level fell 13.8 dB from one row to the next and stayed low)."""
+    ita = g.ita(duty, ef)
+    rows: dict[float, float] = {}
+    for (_, _, z), v in zip(g.pts, ita):
+        if np.isfinite(v) and v > 0:
+            rows[float(z)] = max(rows.get(float(z), 0.0), float(v))
+    zs = sorted(rows)
+    out = []
+    for a, b in zip(zs, zs[1:]):
+        db = 10 * np.log10(rows[b] / rows[a])
+        if abs(db) > limit_db:
+            out.append({"from_z_mm": a, "to_z_mm": b, "step_db": round(float(db), 2)})
+    return out
+
+
 def z_peak_from_axial(maps_dir: Path, preset, st: dict | None = None) -> float:
     """z of the time-averaged maximum from the axial grids (used by `maps` before the z_peak plane)."""
     n = preset.n_foci
@@ -354,6 +375,14 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
                                     "symmetric: the stage's reach)")
     ispta_candidates = []
     ax = [grids[g] for g in ("axial_xz", "axial_yz") if g in grids and not grids[g].empty and grids[g].complete]
+    for g in ("axial_xz", "axial_yz"):
+        if g in grids and not grids[g].empty and grids[g].complete:
+            steps = level_steps(grids[g], duty, ef)
+            res.setdefault("level_steps", {})[g] = steps
+            for st_ in steps:
+                res["notes"].append(f"INVALID: {g}: the level steps {st_['step_db']:+.1f} dB from z {st_['from_z_mm']:g} "
+                                    f"to {st_['to_z_mm']:g} mm (limit +/-{LEVEL_STEP_DB:g} dB): the measuring chain "
+                                    "changed during the map; retake it")
     if ax:
         z, prof = axial_profile(ax, duty, ef)
         zp, ip = _parabolic_peak(z, prof)
@@ -477,6 +506,7 @@ def acceptance(res: dict, spec2: dict, budget: dict | None) -> list[dict]:
     the limits. Guarded: the value plus its expanded uncertainty (k = 2) within."""
     rows = []
     u_table = (budget or {}).get("expanded_uncertainty_k2", {})
+    bad_maps = any(res.get("level_steps", {}).values())
     for it in spec2["items"]:
         if it.get("ver") == "balance" and res.get("i_e_balance_w_cm2") is None:
             continue  # judged in the radiation-force balance VER, from this report's ERA-equivalent
@@ -494,6 +524,8 @@ def acceptance(res: dict, spec2: dict, budget: dict | None) -> list[dict]:
                "min": lo, "max": hi, "U_k2": u, "rule": it.get("rule", "simple"), "source": it.get("source", "")}
         if v is None or not np.isfinite(v):
             row["result"] = "not measured"
+        elif bad_maps and any(w in row["source"] for w in ("map", "axial", "plane")):
+            row["result"] = "invalid (map level step)"
         elif it.get("rule") == "guarded":
             if not np.isfinite(u):
                 row["result"] = "no uncertainty"
@@ -641,7 +673,8 @@ def report(res: dict, st: dict, spec2: dict | None, budget: dict | None,
          "The operator checks each row of the acceptance table below.", ""]
     ms = st.get("method_session") or {}
     L += [f"- Set-up checks: depth calibration {'OK' if st.get('depth_ok') else 'FAILED'}, "
-          f"array tilt {'OK' if st.get('tilt_ok') else 'FAILED'}",
+          f"array tilt {'OK' if st.get('tilt_ok') else 'FAILED'}, map level continuity "
+          f"{('FAILED' if any(res['level_steps'].values()) else 'OK') if res.get('level_steps') else 'not checked'}",
           f"- Method validation used: `{ms.get('path', 'none')}` (last step {ms.get('last_step_at', '-')}): "
           f"one-cycle check {ms.get('rfcheck_ok')}, emission window {ms.get('pickup_ok')}, pulse length "
           f"{ms.get('pulse_check_ok')}, train vs focus {ms.get('train_check_ok')}"]

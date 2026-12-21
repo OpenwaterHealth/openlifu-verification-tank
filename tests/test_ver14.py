@@ -128,6 +128,10 @@ def test_fake_session_end_to_end(tmp_path):
     assert len(pts) == 5 * 5 + (5 * 5 - 9)  # the fine 5 x 5, and the coarse 5 x 5 without its 9 inside the fine
     spot = list(csv.DictReader((sess / "maps" / "spot_check.csv").open()))
     assert {r["grid"] for r in spot} == set(grids)
+    ref = list(csv.DictReader((sess / "maps" / "ref_check.csv").open()))
+    assert {r["grid"] for r in ref} == set(grids)                 # the centre read again after each grid's scans
+    for g in grids:  # the median over the foci is what is judged; a weak focus at the centre can move more
+        assert abs(np.median([float(r["change_db"]) for r in ref if r["grid"] == g])) < 0.3, g
     assert all(0.8 < float(r["ratio"]) < 1.25 for r in spot), [r["ratio"] for r in spot]  # scan = summed records
     st = json.loads((sess / "session.json").read_text())
     assert st["depth_ok"] and st["tilt_ok"] and st["pulse_check_ok"] and st["train_check_ok"]
@@ -433,3 +437,28 @@ def test_soniq_scans_stay_inside_the_stage_reach():
     assert coarse["r1"] == (-40.0, 40.0) and coarse["r2"] == (-40.0, 40.0)
     (ax,) = s.soniq_scans("axial_xz", plan, None)
     assert ax["r1"] == (10.0, 65.0) and ax["r2"] == (-12.0, 12.0)
+
+
+def test_level_steps_catch_a_level_change_during_an_axial_map(tmp_path):
+    """14 Dec: the level fell 13.8 dB from z 30 to 32.5 mm and stayed low. A step over 3 dB between
+    neighbouring z rows marks the map, and every map-based acceptance row, invalid."""
+    rows = []
+    for z in np.arange(10.0, 65.1, 2.5):
+        for x in (-2.0, 0.0, 2.0):
+            v = math.exp(-((z - 40) / 25) ** 2) * math.exp(-(x / 4) ** 2) * (0.042 if z > 31 else 1.0)
+            rows.append({"grid": "axial_xz", "x_mm": x, "y_mm": 0.0, "z_mm": z, "ipa_sum_w_cm2": v})
+    with (tmp_path / "axial_xz_soniq.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    g = va.GridData(tmp_path, "axial_xz", 16)
+    steps = va.level_steps(g, 0.078, 1.0)
+    assert [(x["from_z_mm"], x["to_z_mm"]) for x in steps] == [(30.0, 32.5)]
+    assert steps[0]["step_db"] == pytest.approx(10 * math.log10(0.042), abs=0.5)
+    spec = {"items": [{"id": "A", "label": "depth", "key": "z_peak_below_pad_mm", "min": 15, "max": 35,
+                       "source": "axial maps"},
+                      {"id": "B", "label": "frequency", "key": "frequency_khz", "min": 360, "max": 440,
+                       "source": "pulse step"}]}
+    acc = va.acceptance({"z_peak_below_pad_mm": 20.0, "frequency_khz": 400.0, "level_steps": {"axial_xz": steps}},
+                        spec, None)
+    assert [a["result"] for a in acc] == ["invalid (map level step)", "pass"]

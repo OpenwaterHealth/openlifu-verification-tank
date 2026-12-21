@@ -125,6 +125,7 @@ TRAIN_MODE_DUTY = MAX_TRAIN_ON_US / (2 * 16 * TRAIN_INTERVAL_MS * 1e3)  # the re
 # Peter, 16 Dec: the free-running train's 7.8 % (16 x 100 us every 17 x 1.2 ms) is accepted without a flag.
 D_MAX_TIMEBASE_US = 2000.0  # SONIQ 5.3.7 closed itself on 5 ms/div records twice (18 Dec)
 SONIQ_POINT_S = 0.45  # maps --mode soniq: SONIQ's 2D scan per point (bench, 18 Dec: 0.40-0.48 s)
+REF_TOL_DB = 1.0  # maps --mode soniq: the grid's centre read after the scans against before them (per-focus PNP, median)
 D_SPOT_TOL = 0.05  # maps --mode soniq: the spot checks' median against the scan, before it is flagged
 FREE_TRAIN_DUTY = 16 * 100.0 / (17 * FREE_TRAIN_INTERVAL_MS * 1e3)
 
@@ -2497,7 +2498,7 @@ def _maps_soniq(ctx: Ctx, args, step: Step, plan: dict, st: dict) -> None:
     n_pts = sum(sc["n1"] * sc["n2"] for g in grids for sc in soniq_scans(g, plan, zp if zp is not None else 35.0))
     logger.info("maps (soniq mode: the train free-running at %.3f ms, %d cycles; SONIQ's own 2D scans): %s; about "
                 "%d points, about %.1f h", iv, args.d_cycles, ", ".join(grids), n_pts,
-                (n_pts * SONIQ_POINT_S + len(grids) * (len(peaks) or 1) * FREE_POINT_S) / 3600)
+                (n_pts * SONIQ_POINT_S + len(grids) * (len(peaks) + 2) * FREE_POINT_S) / 3600)
     if args.estimate_only:
         return
     step.json("plan.json", plan)
@@ -2544,13 +2545,15 @@ def _maps_soniq(ctx: Ctx, args, step: Step, plan: dict, st: dict) -> None:
             # held through the scans (SONIQ's own autoscale stays off). The same records check the level.
             ctx.vdiv = args.vdiv
             ctx.set_vdiv(ctx.vdiv)
-            vd, chk = [], []
+            vd, chk, ref_before = [], [], {}
             for r in peaks + [None]:
                 pos = centre if r is None else {"x": r["x_mm"], "y": r["y_mm"], "z": r["z_mm"]}
                 soniq.move_abs(**pos)
                 got, _ = take_free_point(ctx, pos, d, list(range(1, n + 1)), interval_ms=iv,
                                          base={"label": f"{g}_range", "grid": g}, keep=True)
                 vd += [x["vdiv"] for x in got]
+                if r is None:  # the grid's centre: the reference point, read again after the scans
+                    ref_before = {x["focus"]: x["pnp_mpa"] for x in got}
                 if r is not None:
                     x = next((x for x in got if x["focus"] == r["focus"]), None)
                     ratio = x["pnp_mpa"] / r["pnp_mpa"] if x else float("nan")
@@ -2605,6 +2608,28 @@ def _maps_soniq(ctx: Ctx, args, step: Step, plan: dict, st: dict) -> None:
                 logger.info("maps: %s %s: %d x %d points in %.1f s (%.2f s per point)", g, sc["tag"], sc["n1"],
                             sc["n2"], dt, dt / (sc["n1"] * sc["n2"]))
             soniq.call("SetScopePoints", fetch_points)
+            # Reference point: the grid's centre again, against its reading before the scans. A level
+            # change between the two (a bubble on the hydrophone, a drive or scaling change: 14 Dec lost
+            # 13.8 dB partway through a map) stops the grid before its results are saved.
+            soniq.move_abs(**centre)
+            got, _ = take_free_point(ctx, centre, d, list(range(1, n + 1)), interval_ms=iv,
+                                     base={"label": f"{g}_ref", "grid": g}, keep=True)
+            ref = [{"grid": g, "focus": x["focus"], "before_pnp_mpa": ref_before.get(x["focus"], float("nan")),
+                    "after_pnp_mpa": x["pnp_mpa"], "hv_v": x["hv_v"]} for x in got]
+            for x in ref:
+                x["change_db"] = 20 * np.log10(x["after_pnp_mpa"] / x["before_pnp_mpa"]) \
+                    if x["before_pnp_mpa"] > 0 and x["after_pnp_mpa"] > 0 else float("nan")
+            write_csv(step.path / "ref_check.csv", ref, append=True)
+            ch = np.array([x["change_db"] for x in ref], float)
+            ref_db = float(np.nanmedian(ch)) if np.isfinite(ch).any() else float("nan")
+            logger.info("maps: %s: reference point (grid centre) after the scans against before: median %+.2f dB "
+                        "(range %+.2f to %+.2f)", g, ref_db, np.nanmin(ch), np.nanmax(ch))
+            if not abs(ref_db) <= REF_TOL_DB:
+                write_csv(step.path / f"{g}_soniq_rejected.csv", rows)
+                raise SystemExit(f"STOPPED: maps: {g}: the reference point reads {ref_db:+.2f} dB after the scans against "
+                                 f"before them (limit +/-{REF_TOL_DB:g} dB): the measuring chain changed during the "
+                                 f"map. Check the hydrophone for bubbles and the drive, then rerun maps to retake "
+                                 f"{g} (its points are in {g}_soniq_rejected.csv).")
             # Spot checks: the scan's peak and points spread down to a quarter of it, each read as one
             # record and split per focus (compare B), summed over the foci against the scan.
             strong = sorted((r for r in rows if np.isfinite(r["ipa_sum_w_cm2"])), key=lambda r: -r["ipa_sum_w_cm2"])
