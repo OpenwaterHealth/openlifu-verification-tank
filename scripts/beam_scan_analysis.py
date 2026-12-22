@@ -11,7 +11,7 @@ The pass marks apply to the registered score; the blind one is always reported b
   level_pct    pressure near the peak (top 3 dB), measured against predicted
   focus_mm     sideways distance between measured and predicted spot (x-y plane nearest the focus)
   lobe_db      strongest lobe outside the main spot in that plane, re the peak: predicted minus measured
-Pass marks (agree them before scanning): shape 1.5 dB per aperture, focus 1 mm, level 10 %, lobe 2 dB, and the
+Pass marks (agreed 22 Dec 2026, before any scan): shape 1.5 dB per aperture, focus 1 mm, level 10 %, lobe 2 dB, and the
 primary model beats the others on the block and ring beams. Writes beams.csv, summary.json and figures.
 """
 from __future__ import annotations
