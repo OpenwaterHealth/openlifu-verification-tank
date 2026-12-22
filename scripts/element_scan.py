@@ -249,6 +249,8 @@ def scan(parts, args, step):
     ctx.set_averages(args.averages)
     el_pos = element_positions_mm()
     elements = parse_elements(args.elements, el_pos)
+    if args.order_seed is not None:   # so an element's place in the train is not tied to its place on the face
+        elements = [int(e) for e in np.random.default_rng(args.order_seed).permutation(elements)]
     passes = element_passes(preset, elements)
     d = args.pulse_us
     pts_all = {z: plane_points(z, args.half, args.step_mm) for z in args.z}
@@ -267,7 +269,11 @@ def scan(parts, args, step):
                            "consider a deeper plane", z)
         for n, pp in enumerate(passes, 1):
             els = pp.data["elements"]
-            step.json(f"elements_z{z:g}_p{n}.json", pp.data)
+            ef = step.path / f"elements_z{z:g}_p{n}.json"
+            if ef.exists() and json.loads(ef.read_text())["elements"] != els:
+                raise SystemExit(f"{ef.name} in this session was taken with other elements or another order; give the same "
+                                 "--elements and --order-seed to resume it, or use a new session")
+            step.json(ef.name, pp.data)
             ctx.preset = pp
             ctx.loaded = None
             ctx.vdiv = args.vdiv
@@ -318,6 +324,7 @@ def build_parser():
     p.add_argument("--step-mm", "--grid-step", dest="step_mm", type=float, default=1.5,
                    help="grid step, mm (keep <= 1.8, half a wavelength)")
     p.add_argument("--elements", default="quadrant", help="'quadrant' (16, one pass), 'all' (64, four passes) or a list")
+    p.add_argument("--order-seed", type=int, default=None, help="shuffle the firing order (default: channel order)")
     p.add_argument("--pulse-us", type=float, default=100.0, help="drive per element, us (39-40 cycles)")
     p.add_argument("--vdiv", type=float, default=0.01, help="fixed scope range, V/div (steps up only on a clip)")
     p.add_argument("--averages", type=int, default=1, help="SONIQ averages per record (> 1 needs a passed `acq`)")

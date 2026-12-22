@@ -113,3 +113,21 @@ def test_element_scan_on_the_fake_tank(tmp_path):
     assert len(list(csv.DictReader((sess / "element_scan" / "plane_z12_p1.csv").open()))) == 81 * 16
     esa.main([str(sess)])
     assert (sess / "element_scan" / "analysis_z12" / "metrics.csv").exists()
+
+
+def test_averaged_face_survives_timing_scatter():
+    """Random phase per reading (30 deg) fakes neighbour coupling per element; the averaged face does not show it."""
+    pos = element_positions_mm()[:, :2]
+    z, k = 12.0, 2 * np.pi * 400e3 / 1482.0
+    ax = np.arange(-25.0, 25.01, 1.5)
+    els = [i + 1 for i in range(64) if np.abs(pos[i]).max() < 17]
+    rng = np.random.default_rng(0)
+    jit = lambda s: np.exp(1j * np.radians(30) * rng.standard_normal(s))
+    cen = [pos[e - 1] for e in els]
+    clean = [esa.piston_plane(ax, ax, z, p, k) for p in cen]
+    _, _, m = esa.averaged_face([P * jit(P.shape) for P in clean], cen, ax, ax, z, k)
+    assert m["neighbour_x"] < 0.05 and m["neighbour_y"] < 0.05
+    xt = [P + sum(0.12 * esa.piston_plane(ax, ax, z, q, k) for q in pos if 4.9 < np.hypot(*(q - p)) < 5.1) for P, p in zip(clean, cen)]
+    _, _, m = esa.averaged_face([P * jit(P.shape) for P in xt], cen, ax, ax, z, k)
+    assert 0.08 < m["neighbour_x"] < 0.17 and 0.08 < m["neighbour_y"] < 0.17
+    assert 20 < esa.timing_scatter_deg(clean[0] * jit(clean[0].shape), ax, ax, cen[0], z, k) < 40
