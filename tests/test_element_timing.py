@@ -69,6 +69,22 @@ def test_pair_loudness_recovers_a_bowl_under_random_trigger_phase():
     assert abs(eta.shape(np.degrees(flat["lead"]), POS)[0][3]) < 1.0
 
 
+def test_neighbour_loading_is_recovered_from_groups():
+    k = 2 * np.pi * 400e3 / 1482.0 * 1e-3
+    names = et.groups(POS)
+    D = np.linalg.norm(POS[:, None, :2] - POS[None, :, :2], axis=2); N = (D > 4) & (D < 6)
+    for true in (0j, -0.11 - 0.09j):
+        fields, G = {}, []
+        for q, h in enumerate([(0, 0, 55), (12, 0, 55), (-12, 0, 55), (0, 12, 55), (0, -12, 55)]):
+            R = np.linalg.norm(np.array(h, float) - POS, axis=1); E = 500 / R * np.exp(-1j * k * R)
+            fields.update({(q, i + 1): E[i] for i in range(64)})
+            for n, els in names.items():
+                ix = np.array(els) - 1
+                G.append(dict(group=n, point=q, measured_kpa=abs((E[ix] * (1 + true * N[np.ix_(ix, ix)].sum(1))).sum())))
+        b, before, after = eta.neighbour_loading(G, fields, names, POS)
+        assert abs(b - true) < 0.005 and after < 0.05
+
+
 @pytest.mark.slow
 def test_element_timing_on_the_fake_tank(tmp_path):
     import json
@@ -82,4 +98,6 @@ def test_element_timing_on_the_fake_tank(tmp_path):
     eta.main([str(sess)])
     s = json.loads((sess / "element_timing" / "analysis" / "summary.json").read_text())
     assert s["bowl_deg_at_17p5mm"] == pytest.approx(0.3 / 3.7 * 360, abs=6)
+    b = s["neighbour_loading"]
+    assert abs(complex(b["real"], b["imag"])) < 0.03           # the fake tank has none
     assert all(abs(v) < 0.6 for v in s["groups_median_difference_db"].values())

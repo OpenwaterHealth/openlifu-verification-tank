@@ -80,7 +80,8 @@ def solve(rows, pos, ref, k_mm):
             v[i - 1] = np.angle(np.exp(1j * d[m]).mean()) if m.any() else np.nan
         by_order[int(o)] = wrap(v - np.angle(np.nanmean(np.exp(1j * v))))
     sd = np.array([res[e == i].std() if (e == i).any() else 0.0 for i in range(1, len(pos) + 1)])
-    return dict(lead=L, level=lev, sd=sd, by_order=by_order, offset=s.x, quality=quality)
+    point_phase = {(int(i), int(j)): float(np.angle(np.exp(1j * ph[(q == i) & (e == j)]).mean())) for i in np.unique(q) for j in els}
+    return dict(point_phase=point_phase, lead=L, level=lev, sd=sd, by_order=by_order, offset=s.x, quality=quality)
 
 
 def shape(lead, pos):
@@ -116,15 +117,16 @@ def main(argv=None):
         elif x["kind"] == "ref":
             P.setdefault((q, ref), []).append(float(x["amp_kpa"]))
     G = []
-    p0 = pos + np.array([*r["offset"], 0.0])
+    # each element's field at each point, relative to the reference, exactly as measured there (no geometry model)
+    fields = {(q, e): np.mean(v) * np.exp(1j * (0.0 if e == ref else r["point_phase"][(q, e)])) for (q, e), v in P.items()
+              if e == ref or (q, e) in r["point_phase"]}
     names = {p["name"]: p["elements"] for t in plan["trains"] for p in t["pulses"] if p["kind"] == "group"}
     for name, els in names.items():
         for q in sorted({int(x["point"]) for x in rows}):
             m = [float(x["amp_kpa"]) for x in rows if x["kind"] == "group" and x["name"] == name and int(x["point"]) == q]
-            if not m or any((q, e) not in P for e in els):
+            if not m or any((q, e) not in fields for e in els):
                 continue
-            h = next(np.array([float(x["x_mm"]), float(x["y_mm"]), float(x["z_mm"])]) for x in rows if int(x["point"]) == q)
-            s = sum(np.mean(P[(q, e)]) * np.exp(1j * (r["lead"][e - 1] - k * np.linalg.norm(h - p0[e - 1]))) for e in els)
+            s = sum(fields[(q, e)] for e in els)
             total = sum(np.mean(P[(q, e)]) for e in els)
             G.append(dict(group=name, point=q, measured_kpa=float(np.mean(m)), sum_of_elements_kpa=float(abs(s)),
                           difference_db=float(20 * np.log10(np.mean(m) / abs(s))), coherence=float(abs(s) / total)))
@@ -134,18 +136,35 @@ def main(argv=None):
             w.writerow([i + 1, pos[i, 0], pos[i, 1], round(r["level"][i], 4), round(lead[i], 2), round(ns[i], 1),
                         round(float(np.degrees(r["sd"][i])), 2)])
     od = list(r["by_order"].values())
+    b, rms0, rms1 = neighbour_loading(G, fields, names, pos) if G else (complex(np.nan), np.nan, np.nan)
     use = [g for g in G if g["coherence"] > 0.3]      # where elements cancel, small errors swamp the comparison
     summ = dict(reference=ref, tilt_deg_per_17p5mm=[float(c[1]), float(c[2])], bowl_deg_at_17p5mm=float(c[3]), bowl_se=float(se[3]),
                 rest_sd_deg=float(rest.std()), median_spread_deg=float(np.degrees(np.median(r["sd"]))),
                 order_to_order_sd_deg=float(np.degrees(np.std(wrap(od[0] - od[1])) / np.sqrt(2))) if len(od) > 1 else None,
                 level_sd_pct=float(100 * r["level"].std()), pair_quality_median=float(np.median(r["quality"])),
                 offset_mm=[float(v) for v in r["offset"]],
+                neighbour_loading=dict(real=b.real, imag=b.imag, group_misfit_without=rms0, group_misfit_with=rms1),
                 groups_median_difference_db={n: float(np.median([g["difference_db"] for g in use if g["group"] == n]))
                                              for n in names if any(g["group"] == n for g in use)}, groups=G)
     (out / "summary.json").write_text(json.dumps(summ, indent=2))
     _plots(pos, lead, r, c, G, ref, out)
     print(json.dumps({k_: v for k_, v in summ.items() if k_ != "groups"}, indent=2))
     return summ
+
+
+def neighbour_loading(G, fields, names, pos):
+    """Complex change b per driven edge neighbour: element i gives E_i * (1 + b * driven neighbours). Fitted to the
+    group readings, using each element's own measured level and phase at each point. Returns b, rms misfit without and with it."""
+    D = np.linalg.norm(pos[:, None, :2] - pos[None, :, :2], axis=2); N = (D > 4) & (D < 6)
+    A, C, m = [], [], []
+    for g in G:
+        ix = np.array(names[g["group"]]) - 1
+        E = np.array([fields[(g["point"], i + 1)] for i in ix])
+        A.append(E.sum()); C.append((E * N[np.ix_(ix, ix)].sum(1)).sum()); m.append(g["measured_kpa"])
+    A, C, m = np.array(A), np.array(C), np.array(m); s = np.maximum(2.5, 0.04 * m)
+    f = lambda x: (np.abs(A + (x[0] + 1j * x[1]) * C) - m) / s
+    x = min((least_squares(f, x0) for x0 in ([0, 0], [-0.1, -0.1], [-0.1, 0.1])), key=lambda r: r.cost).x
+    return complex(*x), float(np.sqrt(np.mean(f([0, 0]) ** 2))), float(np.sqrt(np.mean(f(x) ** 2)))
 
 
 def _plots(pos, lead, r, c, G, ref, out):
