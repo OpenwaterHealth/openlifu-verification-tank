@@ -44,6 +44,11 @@
       "value": 0.5,
       "unit": "mm"
     },
+    "disc_depth": {
+      "value": 4.0,
+      "unit": "mm",
+      "note": "depth of the largest 5 mm radius average: the curve is within 3 % of its maximum over 3-10 mm of depth, so about 2 % of row-to-row ripple (seen on two arrays, 18 and 23 Dec) moves the maximum by about 4 mm (simulated, k=2)"
+    },
     "width": {
       "value": 0.5,
       "unit": "mm"

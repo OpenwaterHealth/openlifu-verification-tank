@@ -92,7 +92,7 @@ sys.modules["soniq_dryrun"] = sd
 _spec.loader.exec_module(sd)
 
 from openlifu_verification.preset_foci import (  # noqa: E402
-    BUNDLED_PRESET, BUNDLED_PRESET_SOURCE, arrival_timing_us, axis_preset, element_positions_mm, fit_foci,
+    BUNDLED_PRESET, arrival_timing_us, axis_preset, element_positions_mm, fit_foci,
     load_preset)
 from openlifu_verification.pulse_align import estimate_lag_samples, shift_trace  # noqa: E402
 from openlifu_verification.soniq_client import (  # noqa: E402
@@ -1054,9 +1054,6 @@ def step_session(parts, args, step: Step):
     if args.water_temp_c is None:
         logger.warning("CHECK: no water temperature entered; using 22 C until `depth` estimates it from the speed "
                        "of sound. A session for a report needs --water-temp-c (and --water-do-mg-l) measured.")
-    if st["preset_is_bundled_copy"]:
-        logger.warning("CHECK: using the preset copy bundled with this script (%s). For the record, pass "
-                       "--preset with the file from the installed release package.", BUNDLED_PRESET_SOURCE)
     ring = [math.hypot(f.x_mm, f.y_mm) for f in foci[1:]]
     logger.info("preset %s (sha256 %s...): %d foci; centre at z %.2f mm; ring %.3f mm at z %.2f mm; "
                 "%d-%d elements on; %g V nominal, range %s", Path(preset.path).name, preset.sha256[:12], len(foci),
@@ -2262,35 +2259,41 @@ def step_timing(parts, args, step: Step):
            "nominal_pulse_length_ms": D / 1e3, "nominal_interval_ms": T / 1e3,
            "nominal_train_length_ms": train_us / 1e3, "nominal_pulses": tp.n_foci}
     recs = {}
-    # The console's trigger output marks every pulse (bench, 14 Dec: a train record armed late
-    # started at pulse 5 and held 12). A record that starts at the first pulse holds the whole
-    # train, so the whole-train record runs one interval past the train's end (a 17th pulse
-    # would show) and is taken again until it holds the full count. A record that starts one
-    # interval before the trigger came back as NaN from SONIQ (14 Dec), so none is used. Long
-    # records arm slowly (6.5 s seen), so the arm delay is long, and a retake waits for the
-    # train in progress to end.
-    for name, start_us, stop_us, spc, bin_us in (
-            ("pulses", -5000.0, 4 * T + D + 5000.0, args.timing_spc_pulses, 250.0),
-            ("train", -5000.0, train_us + T + 20000.0, args.timing_spc_train, 2000.0)):
+    # The console's trigger output marks every pulse, so a record armed in mid-train starts at a
+    # later pulse (bench, 14 Dec: at pulse 5, holding 12). The whole-train record runs one
+    # interval past the train's end (a 17th pulse would show) and is taken again until it holds
+    # the full count. A record that starts before the trigger came back as NaN (14 Dec): not used.
+    # SONIQ arms late only after its settings change (6.5 s seen), and gives up about 5 s after
+    # arming, record included; its scope then stays stopped and it answers with the old record
+    # blanked to NaN (14 and 23 Dec, after an 8 s wait before firing). So the first capture after
+    # a change fires early and again until SONIQ takes a record. The scope is then settled, and
+    # the retakes wait a little longer each time, never near 5 s, so the first pulse is caught.
+    first, step_s = args.arm_delay_s, args.timing_arm_delay_s
+    for name, start_us, stop_us, spc, bin_us, want in (
+            ("pulses", -5000.0, 4 * T + D + 5000.0, args.timing_spc_pulses, 250.0, min(5, tp.n_foci)),
+            ("train", -5000.0, train_us + T + 20000.0, args.timing_spc_train, 2000.0, tp.n_foci)):
         sd.set_record(soniq, start_em_us=start_us, stop_em_us=stop_us, transmit_delay_us=args.transmit_delay_us,
                       freq_kHz=tp.frequency_khz, samples_per_cycle=spc)
-        for attempt in range(1, 4):
+        for attempt, delay_s in enumerate((first, step_s, 1.5 * step_s, 2 * step_s, 2.5 * step_s), 1):
             if attempt > 1:
-                time.sleep(train_us / 1e6 + 1.0)
-            wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=args.timing_arm_delay_s,
-                                   refire_after_s=train_us / 1e6 + 2.0, max_fires=3,
-                                   timeout_s=args.timing_arm_delay_s + 3 * (train_us / 1e6 + 2.0) + 5.0)
+                time.sleep(train_us / 1e6 + 1.0)  # let the train in progress end
+            wf, cap = capture_shot(soniq, tx.fire, arm_delay_s=delay_s, refire_after_s=train_us / 1e6 + 1.2,
+                                   max_fires=4, timeout_s=delay_s + 4 * (train_us / 1e6 + 1.2) + 5.0)
             t = wf.time_from_trigger_us() - args.transmit_delay_us
             finite = bool(np.isfinite(wf.volts).all())
             bursts = burst_edges(t, wf.volts, bin_us) if finite else []
             step.add_shot(wf, {"label": f"timing_{name}", "dt_us": wf.dt_us, "capture": cap,
                                "t_first_us": float(t[0]), "bursts": bursts, "attempt": attempt})
-            whole = finite and (name == "pulses" or len(bursts) >= tp.n_foci)
-            if whole:
+            if not finite:
+                raise SystemExit(f"timing: SONIQ gave up waiting on the {name} record and its scope has stopped. "
+                                 "Close any 'oscilloscope timed out' message, close and reopen SONIQ, set 14 bits in "
+                                 "its oscilloscope dialog, check the position still reads right, then run timing again")
+            if len(bursts) >= want:
                 break
-            logger.warning("timing %s record %d: %s; taking it again", name, attempt,
-                           "SONIQ returned no numbers" if not finite else
-                           f"{len(bursts)} pulses, so the trigger was a later pulse of the train")
+            logger.info("timing %s record %d: %d of %d pulses, so it started at a later pulse; taking it again",
+                        name, attempt, len(bursts), want)
+        else:
+            logger.warning("timing %s: no record out of %d held all %d pulses", name, attempt, want)
         recs[name] = bursts
         logger.info("timing %s record: %d whole bursts, %.1f us per sample", name, len(recs[name]), wf.dt_us)
     soniq.idle()
@@ -3053,8 +3056,9 @@ def build_parser():
     g = p.add_argument_group("timing")
     g.add_argument("--timing-preset", default=None,
                    help="the research lowv preset (default: beside the clinical one in the release package)")
-    g.add_argument("--timing-arm-delay-s", type=float, default=8.0,
-                   help="wait after arming before firing, for the long timing records (bench: 6.5 s needed)")
+    g.add_argument("--timing-arm-delay-s", type=float, default=1.0,
+                   help="wait after arming before firing when a timing record is retaken; grows to 2.5 times this "
+                        "(keep it to 1 s or so: SONIQ gives up about 5 s after arming)")
     g.add_argument("--timing-spc-pulses", type=float, default=0.3,
                    help="samples per carrier cycle over the few-pulse record (about 120 kS/s, 60k points)")
     g.add_argument("--timing-spc-train", type=float, default=0.0377,
@@ -3098,6 +3102,20 @@ def build_parser():
     return p
 
 
+def require_released_preset(args, st: dict) -> None:
+    """A real session measures the released preset file itself. The copy kept with this code is
+    for the simulator and the tests."""
+    if args.fake:
+        return
+    path = args.preset or st.get("preset_path")
+    if not path or Path(path).resolve() == BUNDLED_PRESET.resolve():
+        raise SystemExit("pass --preset <file>: the clinical preset from the installed release "
+                         "(preset_settings\\clinical\\diathermy_soft_tissue\\diathermy_soft_tissue_settings.json). "
+                         "The copy kept with this code is for the simulator and the tests only")
+    if not Path(path).is_file():
+        raise SystemExit(f"--preset: there is no file {path}")
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     args.allow_full_drive = True  # VER-14 drives at the preset's own voltage; check_* guard it
@@ -3109,6 +3127,8 @@ def main(argv=None):
     session.mkdir(parents=True, exist_ok=True)
     global _stop_file
     _stop_file = session / STOP_FILE_NAME
+    if args.step in ("run", "session"):
+        require_released_preset(args, session_state(session))
     if args.step == "run":
         return run_all(list(sys.argv[1:] if argv is None else argv), args, own_process=argv is None)
     if args.step == "analyze":
@@ -3116,6 +3136,8 @@ def main(argv=None):
         return va.analyze(session, balance_power_w=args.balance_power_w, spec2_path=args.spec2,
                           budget_path=args.uncertainty, mirror=args.mirror)
     st = session_state(session)
+    if not args.fake and not (args.preset or st.get("preset_path")):
+        raise SystemExit(f"{args.session} has no preset yet: run the session step first, with --preset <file>")
     preset = load_preset(args.preset or st.get("preset_path"))
     if st.get("preset_sha256") not in (None, preset.sha256):
         raise SystemExit("this session was started with a different preset file (sha256 differs)")

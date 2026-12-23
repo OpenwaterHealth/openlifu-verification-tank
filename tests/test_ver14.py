@@ -113,7 +113,7 @@ def test_fake_session_end_to_end(tmp_path):
     s.main(["peaks", *common, "--foci", "1-2", "--peak-repeats", "3", "--averages", "2"])
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({
-        "axial": {"lateral_half_mm": 4, "lateral_step_mm": 2, "z_from_mm": 20, "z_to_mm": 50, "z_step_mm": 10},
+        "axial": {"lateral_half_mm": 6, "lateral_step_mm": 2, "z_from_mm": 20, "z_to_mm": 50, "z_step_mm": 10},
         "zpeak": {"inner_half_mm": 4, "inner_step_mm": 2, "outer_half_mm": 12, "outer_step_mm": 6},
         "plane11": {"inner_half_mm": 6, "inner_step_mm": 3, "outer_half_mm": 12, "outer_step_mm": 6},
         "post": {"inner_half_mm": 4, "inner_step_mm": 4, "outer_half_mm": 12, "outer_step_mm": 12}}))
@@ -144,7 +144,8 @@ def test_fake_session_end_to_end(tmp_path):
     res = s.main(["analyze", "--session", str(sess)])
     assert res["map_sources"]["plane11"] == {k: "summed (SONIQ scan)" for k in range(1, 17)}
     assert set(res["soniq_spot_check"]) == set(grids)
-    for k in ("ispta_w_cm2", "z_peak_mm", "width_6db_x_mm", "sidelobe_ratio", "post_target_ratio", "era_cm2",
+    for k in ("ispta_w_cm2", "z_peak_mm", "width_6db_x_mm", "disc_depth_below_pad_mm", "offaxis_ratio", "post_target_ratio",
+              "era_cm2",
               "bnr", "i_e_w_cm2", "tis", "ispta_sf_w_cm2"):
         assert np.isfinite(res[k]), k
     assert res["ispta_sf_w_cm2"] == pytest.approx(res["ispta_w_cm2"] * (35 / 30) ** 2)
@@ -543,3 +544,109 @@ def test_run_repeats_a_step_that_lost_the_connection(monkeypatch):
     monkeypatch.setattr(v14, "main", lost_once)
     v14._run_step("align", ["--session", "x"], False)
     assert calls == [["align", "--session", "x"]] * 2
+
+
+def _grid(points_and_ita):
+    """A GridData-like grid at duty 1 from {(x, y, z): I_TA}."""
+    from openlifu_verification import ver14_analysis as va
+    g = va.GridData.__new__(va.GridData)
+    g.pts = np.array(list(points_and_ita), float)
+    g.ipa_sum = np.array(list(points_and_ita.values()), float)
+    g.ipa = np.full((1, len(g.pts)), np.nan)
+    return g
+
+
+def test_disc_average_of_a_known_beam():
+    from openlifu_verification import ver14_analysis as va
+    s = 4.0
+
+    def beam(x, y, z):
+        return np.exp(-(x * x + y * y) / (2 * s * s)) * (1 - ((z - 35) / 60) ** 2)
+    lat, zs = np.arange(-12, 13), np.arange(10, 66, 2.5)
+    cuts = {"axial_xz": _grid({(x, 0, z): beam(x, 0, z) for x in lat for z in zs}),
+            "axial_yz": _grid({(0, y, z): beam(0, y, z) for y in lat for z in zs})}
+    z, disc = va.disc_profile(cuts, 1.0, 1.0)
+    exact = 2 * s * s / 25 * (1 - np.exp(-25 / (2 * s * s)))
+    assert z[np.argmax(disc)] == 35.0 and disc.max() == pytest.approx(exact, rel=0.01)
+    plane = _grid({(x, y, 35): beam(x, y, 35) for x in lat for y in lat})
+    assert va.disc_mean_plane(plane, plane.ita(1.0)) == pytest.approx(exact, rel=0.01)
+    # A spike narrower than the disc moves the highest point but not the depth.
+    cuts["axial_xz"].ipa_sum[(cuts["axial_xz"].pts[:, 0] == 0) & (cuts["axial_xz"].pts[:, 2] == 50)] = 1.05
+    z, disc = va.disc_profile(cuts, 1.0, 1.0)
+    assert z[np.argmax(disc)] == 35.0
+    # A grid that stops short of the radius gives no value.
+    short = {g: _grid({k: v for k, v in zip(map(tuple, d.pts), d.ipa_sum) if abs(k[0]) + abs(k[1]) <= 4})
+             for g, d in cuts.items()}
+    assert not va.disc_profile(short, 1.0, 1.0)[0].size
+
+
+class _SlowScope:
+    """SONIQ's arming as the bench logs show it, on a clock of its own: slow after a settings change
+    (up to 6.9 s seen; it varies), quicker otherwise; it gives up 5 s after arming, record included, and stays stopped, answering
+    with NaN. A record starts at the first pulse to come after arming."""
+    def __init__(self, changed_s, settled_s, n=16, interval=0.1, pulse=0.05):
+        self.changed_s, self.settled_s = changed_s, settled_s
+        self.now, self.changed, self.stopped = 0.0, True, False
+        self.n, self.interval, self.pulse = n, interval, pulse
+
+    def set_record(self, soniq, *, start_em_us, stop_em_us, **kw):
+        self.changed = True
+        self.tb, self.start_us = (stop_em_us - start_em_us) / 10.0, start_em_us
+
+    def capture(self, soniq, fire, *, arm_delay_s, refire_after_s, max_fires, timeout_s):
+        armed = self.now + (self.changed_s if self.changed else self.settled_s)
+        self.changed = False
+        fires = [self.now + arm_delay_s + i * refire_after_s for i in range(max_fires)]
+        pulses = [f + k * self.interval for f in fires for k in range(self.n)]
+        trig = next((p for p in pulses if p >= armed), math.inf)
+        n = 30000
+        wf = Waveform(volts=np.full(n, np.nan), timebase_us=self.tb,
+                      delay_us=self.start_us + self.tb + 114.3, volts_per_div=0.02)
+        self.stopped |= trig + 10 * self.tb / 1e6 > armed + 5.0
+        if not self.stopped:
+            t = wf.time_from_trigger_us() / 1e6 - 114.3e-6 + trig
+            fire_t = max(f for f in fires if f <= trig + 1e-9)
+            on = [(t >= fire_t + k * self.interval) & (t < fire_t + k * self.interval + self.pulse) for k in range(self.n)]
+            wf.volts[:] = 0.04 * np.any(on, axis=0) * np.where(np.arange(n) % 2, 1, -1)
+        self.now = trig + 10 * self.tb / 1e6 if math.isfinite(trig) else self.now + timeout_s
+        return wf, {"fires": 1}
+
+
+def _timing(monkeypatch, tmp_path, changed_s, settled_s, arm_delay_s="0.2"):
+    mod = _script()
+    sess = tmp_path / "s"
+    mod.main(["session", "--fake", "--session", str(sess), "--arm-delay-s", "0", "--refire-after-s", "0.01"])
+    scope = _SlowScope(changed_s, settled_s)
+    monkeypatch.setattr(mod.sd, "set_record", scope.set_record)
+    monkeypatch.setattr(mod, "capture_shot", scope.capture)
+    monkeypatch.setattr(mod.time, "sleep", lambda s: setattr(scope, "now", scope.now + s))
+    mod.main(["timing", "--fake", "--session", str(sess), "--arm-delay-s", arm_delay_s])
+    return json.loads((sess / "timing" / "timing.json").read_text())
+
+
+@pytest.mark.parametrize("changed_s, settled_s", [(0.1, 0.1), (0.6, 0.6), (3.0, 0.6), (4.5, 0.6), (6.9, 0.6), (6.9, 1.8),
+                                                  (4.5, 3.0), (6.9, 4.5)])
+def test_timing_counts_the_whole_train_however_slowly_the_scope_arms(monkeypatch, tmp_path, changed_s, settled_s):
+    out = _timing(monkeypatch, tmp_path, changed_s, settled_s)
+    assert out["ok"] and out["pulses_per_train"] == 16
+    assert out["train_length_ms"] == pytest.approx(1550.0, abs=2.0)
+    assert out["pulse_length_ms"] == pytest.approx(50.0, abs=0.3)
+    assert out["pulse_interval_ms"] == pytest.approx(100.0, abs=0.1)
+
+
+def test_timing_stops_with_instructions_when_soniq_gives_up(monkeypatch, tmp_path):
+    with pytest.raises(SystemExit, match="reopen SONIQ"):
+        _timing(monkeypatch, tmp_path, 6.9, 0.6, "20")
+
+
+def test_a_real_session_needs_the_released_preset_file(tmp_path):
+    from openlifu_verification.preset_foci import BUNDLED_PRESET
+    mod = _script()
+    for step in ("run", "session"):
+        for extra in ([], ["--preset", str(BUNDLED_PRESET)]):
+            with pytest.raises(SystemExit, match="pass --preset"):
+                mod.main([step, "--session", str(tmp_path / "s"), *extra])
+        with pytest.raises(SystemExit, match="there is no file"):
+            mod.main([step, "--session", str(tmp_path / "s"), "--preset", str(tmp_path / "none.json")])
+    with pytest.raises(SystemExit, match="run the session step first"):
+        mod.main(["peaks", "--session", str(tmp_path / "s")])
