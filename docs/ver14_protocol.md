@@ -195,6 +195,11 @@ Start the run (replace the initials and the two water readings):
 If it stops, read the last message, do what it says, and type the same line
 again. Ctrl+C stops it safely.
 
+If the connection to SONIQ is lost, the script reconnects and repeats the
+step by itself, up to twice. If SONIQ closed or was restarted, its position
+zero may be lost: reopen it, set 14 bits in its oscilloscope dialog, check the
+position it shows, and start again with a new `$s` name.
+
 The pulse-timing stage uses the release's research `lowv` preset
 (`preset_settings\research\diathermy_soft_tissue_lowv\...`), found next to the
 clinical one; the script checks its timing is identical to the clinical

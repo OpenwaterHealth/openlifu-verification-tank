@@ -92,7 +92,9 @@ class GridData:
             rows += _read_csv(f)
         for f in sorted(maps_dir.glob(f"{grid}_f[0-9][0-9].csv")):
             rows += _read_csv(f)  # single-focus files after train: they win where both exist
-        keys = sorted({_key(r["x_mm"], r["y_mm"], r["z_mm"]) for r in rows})
+        f = maps_dir / f"{grid}_soniq.csv"  # SONIQ's own scan: the sum over the foci per point
+        summed = _read_csv(f) if f.exists() else []
+        keys = sorted({_key(r["x_mm"], r["y_mm"], r["z_mm"]) for r in rows + summed})
         self.index = {k: i for i, k in enumerate(keys)}
         self.pts = np.array(keys, float).reshape(-1, 3)
         n = len(keys)
@@ -100,13 +102,17 @@ class GridData:
         self.pnp = np.full((n_foci, n), np.nan)
         self.short = np.zeros((n_foci, n), bool)  # 1-3 cycle clean window
         self.emission = np.zeros((n_foci, n), bool)  # under one clean cycle: emission-window reading
+        self.ipa_sum = np.full(n, np.nan)  # summed over the foci (maps --mode soniq)
+        for r in summed:
+            self.ipa_sum[self.index[_key(r["x_mm"], r["y_mm"], r["z_mm"])]] = r["ipa_sum_w_cm2"]
         for r in rows:
             k, i = int(r["focus"]) - 1, self.index[_key(r["x_mm"], r["y_mm"], r["z_mm"])]
             self.ipa[k, i] = r["ipa_w_cm2"]
             self.pnp[k, i] = r["pnp_mpa"]
             self.short[k, i] = r.get("ipa_method") == "clean_short"
             self.emission[k, i] = r.get("ipa_method") == "emission"
-        self.source = {k + 1: ("measured" if np.isfinite(self.ipa[k]).any() else "missing") for k in range(n_foci)}
+        self.source = {k + 1: ("measured" if np.isfinite(self.ipa[k]).any() else
+                               "summed (SONIQ scan)" if summed else "missing") for k in range(n_foci)}
         if partners:
             for k, j in partners.items():
                 if self.source[k] == "missing" and self.source.get(j) == "measured":
@@ -126,8 +132,9 @@ class GridData:
         return all(s != "missing" for s in self.source.values())
 
     def ita(self, duty: float, energy_fraction: float = 1.0) -> np.ndarray:
-        """I_TA (W/cm2) at each point; nan where any focus is missing there."""
-        return duty * energy_fraction * np.mean(self.ipa, axis=0)
+        """I_TA (W/cm2) at each point; nan where any focus is missing there and no summed value."""
+        per = np.mean(self.ipa, axis=0)
+        return duty * energy_fraction * np.where(np.isfinite(per), per, self.ipa_sum / self.ipa.shape[0])
 
 
 # ---------------------------------------------------------------- geometry helpers
@@ -174,6 +181,27 @@ def axial_profile(grids: list[GridData], duty: float, ef: float) -> tuple[np.nda
                 best[z] = v
     z = np.array(sorted(best))
     return z, np.array([best[k] for k in z])
+
+
+LEVEL_STEP_DB = 3.0  # axial grids: the largest I_TA may not change by more than this between neighbouring z rows
+
+
+def level_steps(g: GridData, duty: float, ef: float, limit_db: float = LEVEL_STEP_DB) -> list[dict]:
+    """Steps in an axial grid's level between neighbouring z rows (each row's largest I_TA) larger than
+    limit_db. The beam changes by under about 1.5 dB per 2.5 mm row; a larger step means the measuring
+    chain changed during the map (14 Dec: the level fell 13.8 dB from one row to the next and stayed low)."""
+    ita = g.ita(duty, ef)
+    rows: dict[float, float] = {}
+    for (_, _, z), v in zip(g.pts, ita):
+        if np.isfinite(v) and v > 0:
+            rows[float(z)] = max(rows.get(float(z), 0.0), float(v))
+    zs = sorted(rows)
+    out = []
+    for a, b in zip(zs, zs[1:]):
+        db = 10 * np.log10(rows[b] / rows[a])
+        if abs(db) > limit_db:
+            out.append({"from_z_mm": a, "to_z_mm": b, "step_db": round(float(db), 2)})
+    return out
 
 
 def z_peak_from_axial(maps_dir: Path, preset, st: dict | None = None) -> float:
@@ -253,8 +281,8 @@ def analyze(session: Path, *, balance_power_w=None, spec2_path=None, budget_path
                 w = csv.DictWriter(f, fieldnames=list(acc[0]))
                 w.writeheader()
                 w.writerows(acc)
-        figures(session, res, preset, out_dir)
-        (out_dir / "report.md").write_text(report(res, st, spec2, budget), encoding="utf-8")
+        figs = figures(session, res, preset, out_dir)
+        (out_dir / "report.md").write_text(report(res, st, spec2, budget, figs), encoding="utf-8")
         logger.info("analysis written to %s", out_dir)
         return res
     finally:
@@ -323,6 +351,12 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
     grids = {g: GridData(maps, g, preset.n_foci, partners) for g in
              ("axial_xz", "axial_yz", "zpeak", "plane11", "post")} if maps.exists() else {}
     res["map_sources"] = {g: d.source for g, d in grids.items() if not d.empty}
+    spot = maps / "spot_check.csv"
+    if spot.exists():  # maps --mode soniq: the scans against single records, per grid
+        sp = _read_csv(spot)
+        res["soniq_spot_check"] = {g: {"median_ratio": float(np.nanmedian([r["ratio"] for r in sp if r["grid"] == g])),
+                                       "points": sum(r["grid"] == g for r in sp)}
+                                   for g in dict.fromkeys(r["grid"] for r in sp)}
     for g, d in grids.items():
         if not d.empty and not d.complete:
             res["notes"].append(f"{g}: foci missing ({[k for k, s in d.source.items() if s == 'missing']}); "
@@ -331,8 +365,24 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
             res.setdefault("short_window_points", {})[g] = int(d.short.any(axis=0).sum())
         if not d.empty and d.emission.any():
             res.setdefault("emission_window_points", {})[g] = int(d.emission.any(axis=0).sum())
+    for g in ("zpeak", "post"):  # how far out grating lobes were looked for (the stage limits +x, 18 Dec)
+        d = grids.get(g)
+        if d is not None and not d.empty:
+            cov = [float(d.pts[:, 0].min()), float(d.pts[:, 0].max()), float(d.pts[:, 1].min()), float(d.pts[:, 1].max())]
+            res.setdefault("plane_coverage_mm", {})[g] = cov
+            if len({abs(v) for v in cov}) > 1:
+                res["notes"].append(f"{g}: plane covers x {cov[0]:g}..{cov[1]:g}, y {cov[2]:g}..{cov[3]:g} mm (not "
+                                    "symmetric: the stage's reach)")
     ispta_candidates = []
     ax = [grids[g] for g in ("axial_xz", "axial_yz") if g in grids and not grids[g].empty and grids[g].complete]
+    for g in ("axial_xz", "axial_yz"):
+        if g in grids and not grids[g].empty and grids[g].complete:
+            steps = level_steps(grids[g], duty, ef)
+            res.setdefault("level_steps", {})[g] = steps
+            for st_ in steps:
+                res["notes"].append(f"INVALID: {g}: the level steps {st_['step_db']:+.1f} dB from z {st_['from_z_mm']:g} "
+                                    f"to {st_['to_z_mm']:g} mm (limit +/-{LEVEL_STEP_DB:g} dB): the measuring chain "
+                                    "changed during the map; retake it")
     if ax:
         z, prof = axial_profile(ax, duty, ef)
         zp, ip = _parabolic_peak(z, prof)
@@ -456,6 +506,7 @@ def acceptance(res: dict, spec2: dict, budget: dict | None) -> list[dict]:
     the limits. Guarded: the value plus its expanded uncertainty (k = 2) within."""
     rows = []
     u_table = (budget or {}).get("expanded_uncertainty_k2", {})
+    bad_maps = any(res.get("level_steps", {}).values())
     for it in spec2["items"]:
         if it.get("ver") == "balance" and res.get("i_e_balance_w_cm2") is None:
             continue  # judged in the radiation-force balance VER, from this report's ERA-equivalent
@@ -473,6 +524,8 @@ def acceptance(res: dict, spec2: dict, budget: dict | None) -> list[dict]:
                "min": lo, "max": hi, "U_k2": u, "rule": it.get("rule", "simple"), "source": it.get("source", "")}
         if v is None or not np.isfinite(v):
             row["result"] = "not measured"
+        elif bad_maps and any(w in row["source"] for w in ("map", "axial", "plane")):
+            row["result"] = "invalid (map level step)"
         elif it.get("rule") == "guarded":
             if not np.isfinite(u):
                 row["result"] = "no uncertainty"
@@ -487,12 +540,29 @@ def acceptance(res: dict, spec2: dict, budget: dict | None) -> list[dict]:
 
 
 # ---------------------------------------------------------------- outputs
-def figures(session: Path, res: dict, preset, out_dir: Path) -> None:
+DB_FLOOR = -30.0  # dB plots: relative to each plot's own peak, down to this
+
+
+def _db(v: np.ndarray) -> np.ndarray:
+    return np.clip(10 * np.log10(np.maximum(v, 1e-30) / np.nanmax(v)), DB_FLOOR, 0.0)
+
+
+def _square(ax, half: float, **kw) -> None:
+    ax.plot([-half, half, half, -half, -half], [-half, -half, half, half, -half], **kw)
+
+
+def figures(session: Path, res: dict, preset, out_dir: Path) -> list[tuple[str, str]]:
+    """Beam plots of the summed time-averaged intensity; returns (file, caption) for the report.
+    Axial grids: linear and dB. Planes: the whole plane in dB (where grating or side lobes would
+    show) and the fine region on a linear scale with the -6 dB contour and the 10 x 10 mm square."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     maps = session / "maps"
     ef, duty = res["energy_fraction"], preset.duty
+    plan = json.loads((maps / "plan.json").read_text()) if (maps / "plan.json").exists() else {}
+    out: list[tuple[str, str]] = []
+    db_levels = np.linspace(DB_FLOOR, 0, 31)
     for g in ("axial_xz", "axial_yz", "zpeak", "plane11", "post"):
         if not maps.exists():
             break
@@ -505,22 +575,55 @@ def figures(session: Path, res: dict, preset, out_dir: Path) -> None:
         if ok.sum() < 3:
             continue
         ita, pts = ita[ok], d.pts[ok]
-        fig, axx = plt.subplots(figsize=(6, 5), constrained_layout=True)
+        peak = float(np.nanmax(ita))
         if g.startswith("axial"):
             lat = pts[:, 0] if g == "axial_xz" else pts[:, 1]
-            sc = axx.tricontourf(lat, pts[:, 2], ita, levels=30)
-            axx.set_xlabel(("x" if g == "axial_xz" else "y") + " (mm)")
-            axx.set_ylabel("z (mm)")
-            axx.invert_yaxis()
+            ax_name = "x" if g == "axial_xz" else "y"
+            fig, axs = plt.subplots(1, 2, figsize=(11, 5), constrained_layout=True)
+            for axx, vals, levels, label in ((axs[0], ita, 30, "I_TA (W/cm2)"),
+                                             (axs[1], _db(ita), db_levels, "I_TA (dB re its peak)")):
+                sc = axx.tricontourf(lat, pts[:, 2], vals, levels=levels)
+                fig.colorbar(sc, ax=axx, label=label)
+                axx.set_xlabel(f"{ax_name} (mm)")
+                axx.set_ylabel("z from array face (mm)")
+                axx.invert_yaxis()
+            axs[0].tricontour(lat, pts[:, 2], ita, levels=[0.5 * peak], colors="w", linewidths=0.8)
+            if "z_peak_mm" in res:
+                axs[0].axhline(res["z_peak_mm"], color="w", ls=":", lw=0.8)
+            axs[0].set_title(f"{g}: linear; white: -3 dB, dotted: z_peak")
+            axs[1].set_title(f"{g}: dB")
+            cap = (f"{g}: summed time-averaged intensity in the {ax_name}-z plane through the axis, peak "
+                   f"{peak:.3g} W/cm2. Left linear (-3 dB contour; z_peak dotted), right dB.")
         else:
-            sc = axx.tricontourf(pts[:, 0], pts[:, 1], ita, levels=30)
-            axx.set_xlabel("x (mm)")
-            axx.set_ylabel("y (mm)")
-            axx.set_aspect("equal")
-        fig.colorbar(sc, label="I_TA (W/cm2)")
-        axx.set_title(f"{g}: time-averaged intensity, clinical sequence")
+            z = float(pts[0, 2])
+            inner = float((plan.get(g) or {}).get("inner_half_mm") or 15.0)
+            fig, axs = plt.subplots(1, 2, figsize=(12, 5.2), constrained_layout=True)
+            sc = axs[0].tricontourf(pts[:, 0], pts[:, 1], _db(ita), levels=db_levels)
+            fig.colorbar(sc, ax=axs[0], label="I_TA (dB re its peak)")
+            _square(axs[0], inner, color="w", lw=0.6, ls="--")
+            axs[0].plot(pts[:, 0], pts[:, 1], ",", color="k", alpha=0.3)
+            cov = (res.get("plane_coverage_mm") or {}).get(g)
+            axs[0].set_title(f"{g} (z {z:g} mm): whole plane, dB" +
+                             (f"; scanned x {cov[0]:g}..{cov[1]:g}, y {cov[2]:g}..{cov[3]:g}" if cov else ""))
+            fine = (np.abs(pts[:, 0]) <= inner + 1e-6) & (np.abs(pts[:, 1]) <= inner + 1e-6)
+            sc = axs[1].tricontourf(pts[fine, 0], pts[fine, 1], ita[fine], levels=30)
+            fig.colorbar(sc, ax=axs[1], label="I_TA (W/cm2)")
+            axs[1].tricontour(pts[fine, 0], pts[fine, 1], ita[fine], levels=[0.25 * peak], colors="w", linewidths=0.9)
+            _square(axs[1], SQUARE_HALF_MM, color="r", lw=0.8)
+            if g == "zpeak" and res.get("sidelobe_at_mm"):
+                axs[1].plot(*res["sidelobe_at_mm"], "r+", ms=10)
+            axs[1].set_title(f"{g}: fine region, linear; white: -6 dB, red: 10 x 10 mm square")
+            for axx in axs:
+                axx.set_xlabel("x (mm)")
+                axx.set_ylabel("y (mm)")
+                axx.set_aspect("equal")
+            cap = (f"{g}: summed time-averaged intensity at z = {z:g} mm, peak {peak:.3g} W/cm2. Left: the whole "
+                   f"scanned plane in dB re its peak (floor {DB_FLOOR:g} dB; dots are measured points, dashed the "
+                   f"fine region). Right: the fine region, linear, with the -6 dB contour and the 10 x 10 mm square"
+                   + ("; + marks the largest value outside the square." if g == "zpeak" else "."))
         fig.savefig(out_dir / f"{g}.png", dpi=120)
         plt.close(fig)
+        out.append((f"{g}.png", cap))
     if "axial_profile" in res:
         fig, axx = plt.subplots(figsize=(6, 4), constrained_layout=True)
         axx.plot(res["axial_profile"]["z_mm"], res["axial_profile"]["ita_w_cm2"], "o-")
@@ -529,6 +632,8 @@ def figures(session: Path, res: dict, preset, out_dir: Path) -> None:
         axx.set_ylabel("largest I_TA at this z (W/cm2)")
         fig.savefig(out_dir / "axial_profile.png", dpi=120)
         plt.close(fig)
+        out.insert(0, ("axial_profile.png", "Largest summed I_TA at each depth across the axial grids; the line "
+                                            "marks z_peak."))
     if "peaks" in res:
         pk = res["peaks"]
         fig, axs = plt.subplots(1, 2, figsize=(10, 4), constrained_layout=True)
@@ -545,6 +650,9 @@ def figures(session: Path, res: dict, preset, out_dir: Path) -> None:
         axs[1].set_ylabel("y (mm)")
         fig.savefig(out_dir / "peaks.png", dpi=120)
         plt.close(fig)
+        out.append(("peaks.png", "Per-focus PNP at each focus's peak, and the measured peak positions against "
+                                 "the preset's."))
+    return out
 
 
 def _fmt(v, nd=4):
@@ -555,7 +663,8 @@ def _fmt(v, nd=4):
     return str(v)
 
 
-def report(res: dict, st: dict, spec2: dict | None, budget: dict | None) -> str:
+def report(res: dict, st: dict, spec2: dict | None, budget: dict | None,
+           figs: list[tuple[str, str]] | None = None) -> str:
     acc = res.get("acceptance", [])
     n_pass = sum(a["result"] == "pass" for a in acc)
     verdict = "PASS" if acc and n_pass == len(acc) else "NOT PASSED"
@@ -564,7 +673,8 @@ def report(res: dict, st: dict, spec2: dict | None, budget: dict | None) -> str:
          "The operator checks each row of the acceptance table below.", ""]
     ms = st.get("method_session") or {}
     L += [f"- Set-up checks: depth calibration {'OK' if st.get('depth_ok') else 'FAILED'}, "
-          f"array tilt {'OK' if st.get('tilt_ok') else 'FAILED'}",
+          f"array tilt {'OK' if st.get('tilt_ok') else 'FAILED'}, map level continuity "
+          f"{('FAILED' if any(res['level_steps'].values()) else 'OK') if res.get('level_steps') else 'not checked'}",
           f"- Method validation used: `{ms.get('path', 'none')}` (last step {ms.get('last_step_at', '-')}): "
           f"one-cycle check {ms.get('rfcheck_ok')}, emission window {ms.get('pickup_ok')}, pulse length "
           f"{ms.get('pulse_check_ok')}, train vs focus {ms.get('train_check_ok')}"]
@@ -616,11 +726,17 @@ def report(res: dict, st: dict, spec2: dict | None, budget: dict | None) -> str:
             L.append(f"| {r['focus']} | {r['x_mm']:.2f} | {r['y_mm']:.2f} | {r['z_mm']:.2f} | "
                      f"{r['preset_x_mm']:.2f}, {r['preset_y_mm']:.2f}, {r['preset_z_mm']:.2f} | {r['pnp_mpa']:.4g} | "
                      f"{_fmt(r['pnp_sd_pct'], 2)} | {r['isppa_w_cm2']:.4g} | {r['mi_derated']:.3f} |")
+    if figs:
+        L += ["", "## Beam plots", ""]
+        for f, cap in figs:
+            L += [f"![{f}]({f})", "", f"*{cap}*", ""]
     if res.get("map_sources"):
         L += ["", "## Map sources", ""]
         for g, s in res["map_sources"].items():
-            mirrored = {k: v for k, v in s.items() if v != "measured"}
-            L.append(f"- {g}: " + ("all foci measured" if not mirrored else str(mirrored)))
+            other = {k: v for k, v in s.items() if v != "measured"}
+            kinds = set(other.values())
+            L.append(f"- {g}: " + ("all foci measured" if not other else
+                                   f"all foci {kinds.pop()}" if len(other) == len(s) and len(kinds) == 1 else str(other)))
     if res.get("notes"):
         L += ["", "## Notes", ""] + [f"- {n}" for n in res["notes"]]
     return "\n".join(L) + "\n"

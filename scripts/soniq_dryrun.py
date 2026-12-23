@@ -59,7 +59,8 @@ _ensure_picosdk_importable()
 from openlifu_verification.arrival_time import find_first_arrival_us  # noqa: E402
 from openlifu_verification.pulse_align import align_pulse_traces  # noqa: E402
 from openlifu_verification.soniq_client import (  # noqa: E402
-    PARAM_PNP, PARAM_PPP, FakeSoniq, ScopeConfig, SoniqClient, SoniqError, Waveform, capture_shot)
+    MAX_FETCH_POINTS, PARAM_PNP, PARAM_PPP, FakeSoniq, ScopeConfig, SoniqClient, SoniqError, Waveform,
+    capture_shot)
 from openlifu_verification.soniq_shot import (  # noqa: E402
     ShotTiming, analyze_shot, plot_shot, effective_bits, pickup_onset_us)
 
@@ -100,6 +101,16 @@ def set_record(soniq: SoniqClient, *, start_em_us: float, stop_em_us: float,
     points = int(math.ceil(10 * tb * freq_kHz / 1000.0 * samples_per_cycle))
     max_pts = soniq.call("GetScopeMaxPoints")
     points = int(min(max(points, 1000), max_pts))
+    if points > MAX_FETCH_POINTS:
+        # Larger records have crashed SONIQ when read back: take fewer, if still fine enough to measure.
+        per_cycle = MAX_FETCH_POINTS / (10 * tb * freq_kHz / 1000.0)
+        if per_cycle < min(8.0, samples_per_cycle):
+            raise SoniqError(f"a {10 * tb / 1000:g} ms record needs {points} points for {samples_per_cycle} samples a "
+                             f"cycle; at most {MAX_FETCH_POINTS} can be read back safely ({per_cycle:.1f} a cycle). "
+                             "Use a shorter record")
+        logger.info("record: %d points capped to %d (%.1f samples a cycle): larger records have crashed SONIQ",
+                    points, MAX_FETCH_POINTS, per_cycle)
+        points = MAX_FETCH_POINTS
     soniq.call("SetScopeTimebase", tb)
     soniq.call("SetScopeDelay", delay)
     soniq.call("SetScopePoints", points)
@@ -516,13 +527,24 @@ def _depth_skip_us(dur_us: float, tof_guess_us: float) -> float:
     return max(dur_us + 1.0, min(dur_us + 6.0, tof_guess_us - 4.0))
 
 
-def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: float, c_guess: float):
-    """Plane-wave shots at the current position; returns (arrival result, t, mean trace, skip)."""
-    tof_guess = z_label * 1e-3 / c_guess * 1e6
-    set_record(soniq, start_em_us=-20.0, stop_em_us=tof_guess + 40.0 + dur,
-               transmit_delay_us=args.transmit_delay_us, freq_kHz=args.frequency_khz)
-    skip = _depth_skip_us(dur, tof_guess)
-    if tof_guess - 2.0 < dur + 1.0:
+def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: float, c_guess: float,
+                     rough_max_mm: float | None = None):
+    """Plane-wave shots at the current position; returns (arrival result, t, mean trace, skip).
+
+    rough_max_mm: SONIQ's z is not trusted. The record runs to that distance, the search starts
+    just clear of the pickup, and the trace is not levelled on a quiet stretch (which needs to know
+    where the arrival is). Good to about a period: enough to know where the hydrophone is."""
+    if rough_max_mm is not None:
+        tof_guess = rough_max_mm * 1e-3 / c_guess * 1e6
+        set_record(soniq, start_em_us=-20.0, stop_em_us=tof_guess + 10.0 + dur,
+                   transmit_delay_us=args.transmit_delay_us, freq_kHz=args.frequency_khz)
+        skip = dur + 6.0
+    else:
+        tof_guess = z_label * 1e-3 / c_guess * 1e6
+        set_record(soniq, start_em_us=-20.0, stop_em_us=tof_guess + 40.0 + dur,
+                   transmit_delay_us=args.transmit_delay_us, freq_kHz=args.frequency_khz)
+        skip = _depth_skip_us(dur, tof_guess)
+    if rough_max_mm is None and tof_guess - 2.0 < dur + 1.0:
         logger.warning("depth %.1f mm: arrival (%.1f us) overlaps the %.1f us pulse's pickup; "
                        "use a shorter --depth-duration-us", z_label, tof_guess, dur)
     traces, t, onsets = [], None, []
@@ -537,8 +559,16 @@ def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: floa
     _check_pickup(onsets, f"depth {z_label:g} mm")
     _check_identical(traces, f"depth {z_label:g} mm")
     traces = np.array(traces)
-    aligned, lags = align_pulse_traces(traces, dt_s=(t[1] - t[0]) * 1e-6,
-                                       max_shift_samples=int(0.5 / (t[1] - t[0])))
+    # Records jitter against the trigger (bench, 16 Dec: up to 0.35 us between the 16 records),
+    # so lining them up on the first record makes each depth inherit that record's delay, and
+    # the fitted speed of sound comes out tens of m/s off. Line them up on the median record.
+    max_shift = int(0.5 / (t[1] - t[0]))
+    _, lags = align_pulse_traces(traces, dt_s=(t[1] - t[0]) * 1e-6, max_shift_samples=max_shift)
+    ref = int(np.argsort(lags)[len(lags) // 2])
+    aligned, lags = align_pulse_traces(traces, dt_s=(t[1] - t[0]) * 1e-6, max_shift_samples=max_shift,
+                                       reference=ref)
+    logger.info("depth %g mm: records spread %.0f ns in time; lined up on the median one (record %d)",
+                z_label, float(np.ptp(lags) * 1e9), ref)
     mean = aligned.mean(axis=0)
     # The plane-wave firing step leaves a slowly decaying offset under the trace
     # after the pickup (verificationtank.calibrate_hydrophone_depth). Levelled
@@ -549,7 +579,7 @@ def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: floa
     # subtract it, and search after that stretch.
     search = skip
     base = (t >= skip) & (t < min(skip + ZERO_WINDOW_US, tof_guess - 2.0))
-    if base.sum() >= 8:
+    if rough_max_mm is None and base.sum() >= 8:
         mean = mean - float(np.median(mean[base]))
         search = float(t[base][-1])
     # A coarse digitizer (8 bits: 0.8 mV steps on 20 mV/div) leaves single-step
@@ -580,6 +610,8 @@ def _measure_arrival(soniq, tx, args, out: StepDir, *, z_label: float, dur: floa
 
 
 _RES_WARNED = False
+# Set by a caller (ver14_acoustic) to stop at the first record below this many bits, instead of warning.
+STOP_BELOW_BITS = None
 
 
 def _check_identical(records, what: str) -> None:
@@ -598,12 +630,53 @@ def _check_resolution(wf) -> float:
     logger.info("scope resolution seen in the record: %.1f bits (%.3g mV step on %.3g V full scale)",
                 bits, 2 * wf.full_scale_v() / 2 ** bits * 1e3 if np.isfinite(bits) else float("nan"),
                 wf.full_scale_v())
+    if STOP_BELOW_BITS is not None and np.isfinite(bits) and bits < STOP_BELOW_BITS:
+        raise SystemExit(f"STOPPED: the scope is digitizing at about {bits:.0f} bits. Set 14 bits in SONIQ's "
+                         "oscilloscope dialog (the SONIQ API cannot set it), then rerun this step. "
+                         "Add --allow-low-bits to run anyway.")
     if np.isfinite(bits) and bits < 11 and not _RES_WARNED:
         _RES_WARNED = True
         logger.warning("CHECK: the scope is digitizing at about %.0f bits. Set 14 bits (or more) in "
                        "SONIQ's oscilloscope dialog; the SONIQ API cannot set it. With channel B as the "
                        "trigger, two channels are on, so 14 bits is the PicoScope 5000's maximum.", bits)
     return bits
+
+
+ROUGH_MAX_MM = 80.0    # the rough-in record reaches this far from the face
+ROUGH_MIN_MM = 25.0    # nearer than this (or inside the pickup) and the stage is not moved
+ROUGH_MAX_OFF_MM = 15.0  # a rough distance this far from SONIQ's z is a mispick or a wrong label: stop
+
+
+def _rough_in(soniq, tx, args, out: StepDir, c: float, z_label: float, dur: float) -> list[float]:
+    """Before any move: one set of plane waves where the hydrophone already is, read in a
+    window that does not trust SONIQ's z, gives the rough distance from the face. --depths
+    are then distances from the face, and this returns the SONIQ z positions that reach them.
+    Stops without moving when the hydrophone is too near, the arrival is not found, or SONIQ's
+    z is far from the reading. A pick of the pickup ringing comes early, reads the hydrophone
+    nearer than it is, and so moves the stage away from the face, never towards it."""
+    tx.configure(voltage=args.voltage, duration_us=dur, focus=(0.0, 0.0, 1e6))
+    res, t, mean, skip, _ = _measure_arrival(soniq, tx, args, out, z_label=z_label, dur=dur, c_guess=c,
+                                            rough_max_mm=ROUGH_MAX_MM)
+    if res is None:
+        raise SystemExit(f"STOPPED (stage not moved): no plane-wave arrival between {skip * c * 1e-3:.0f} and "
+                         f"{ROUGH_MAX_MM:g} mm from the face. Check the hydrophone is under the face, about 35 mm "
+                         "from it, and the scope settings, then rerun depth.")
+    rough = res.arrival_us * c * 1e-3
+    off = rough - z_label
+    _plot_depth(t, mean, res, out.path / "depth_rough_in.png")
+    logger.info("depth rough-in: arrival %.2f us = %.1f mm from the face where SONIQ reads z %.2f (offset %+.1f mm)",
+                res.arrival_us, rough, z_label, off)
+    if rough < ROUGH_MIN_MM:
+        raise SystemExit(f"STOPPED (stage not moved): the hydrophone reads {rough:.1f} mm from the face, nearer "
+                         f"than {ROUGH_MIN_MM:g} mm. Jog it back to about 35 mm and rerun depth.")
+    if abs(off) > ROUGH_MAX_OFF_MM:
+        raise SystemExit(f"STOPPED (stage not moved): the hydrophone reads {rough:.1f} mm from the face but SONIQ "
+                         f"says z {z_label:.1f} mm. Check its distance with the ruler (see depth_rough_in.png), "
+                         "Assign SONIQ z to it, and rerun depth.")
+    targets = [float(z) - off for z in args.depths]
+    logger.info("depth: the depths %s mm from the face are SONIQ z %s", [f"{z:g}" for z in args.depths],
+                [f"{z:.2f}" for z in targets])
+    return targets
 
 
 def step_depth(soniq, tx, args, out: StepDir, v_per_mpa):
@@ -626,6 +699,8 @@ def step_depth(soniq, tx, args, out: StepDir, v_per_mpa):
     rows = []
     period = 1000.0 / args.frequency_khz
     configured = None
+    if args.depths and getattr(args, "depth_rough_in", False):
+        depths = _rough_in(soniq, tx, args, out, c, start["z"], dur)
     try:
         for z in depths:
             if args.depths:

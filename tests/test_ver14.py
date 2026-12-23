@@ -1,5 +1,6 @@
 """VER-14 scripted acquisition: preset geometry, train segmentation, analysis
 helpers, and a fake end-to-end session (no hardware)."""
+import csv
 import importlib.util
 import json
 import math
@@ -107,7 +108,7 @@ def test_fake_session_end_to_end(tmp_path):
     s.main(["rfcheck", *common, "--rf-depths", "11", "25", "30", "35", "--rf-foci", "1", "--rf-records", "4",
             "--averages", "2"])
     s.main(["pickup", *common, "--pk-depths", "50", "--pk-records", "4"])
-    s.main(["pulse", *common, "--pulse-lengths-us", "20", "50", "100", "--pulse-repeats", "2", "--averages", "2"])
+    s.main(["pulse", *common, "--pulse-lengths-us", "20", "50", "100", "200", "--pulse-repeats", "2", "--averages", "2"])
     s.main(["train", *common, "--train-repeats", "3", "--averages", "2"])
     s.main(["peaks", *common, "--foci", "1-2", "--peak-repeats", "3", "--averages", "2"])
     plan = tmp_path / "plan.json"
@@ -116,7 +117,22 @@ def test_fake_session_end_to_end(tmp_path):
         "zpeak": {"inner_half_mm": 4, "inner_step_mm": 2, "outer_half_mm": 12, "outer_step_mm": 6},
         "plane11": {"inner_half_mm": 6, "inner_step_mm": 3, "outer_half_mm": 12, "outer_step_mm": 6},
         "post": {"inner_half_mm": 4, "inner_step_mm": 4, "outer_half_mm": 12, "outer_step_mm": 12}}))
-    s.main(["maps", *common, "--plan", str(plan)])
+    s.main(["maps", *common, "--plan", str(plan), "--d-spot-points", "3"])  # --mode soniq, the default
+    chk = list(csv.DictReader((sess / "maps" / "free_check.csv").open()))
+    assert {r["grid"] for r in chk} == {"axial_xz", "axial_yz", "zpeak", "plane11", "post"}
+    assert [r["focus"] for r in chk[:2]] == ["1", "2"]          # the foci `peaks` measured, before each grid
+    assert all(abs(float(r["ratio"]) - 1) < 0.1 for r in chk)
+    grids = ("axial_xz", "axial_yz", "zpeak", "plane11", "post")
+    assert all((sess / "maps" / f"{g}_soniq.csv").exists() for g in grids)
+    pts = list(csv.DictReader((sess / "maps" / "plane11_soniq.csv").open()))
+    assert len(pts) == 5 * 5 + (5 * 5 - 9)  # the fine 5 x 5, and the coarse 5 x 5 without its 9 inside the fine
+    spot = list(csv.DictReader((sess / "maps" / "spot_check.csv").open()))
+    assert {r["grid"] for r in spot} == set(grids)
+    ref = list(csv.DictReader((sess / "maps" / "ref_check.csv").open()))
+    assert {r["grid"] for r in ref} == set(grids)                 # the centre read again after each grid's scans
+    for g in grids:  # the median over the foci is what is judged; a weak focus at the centre can move more
+        assert abs(np.median([float(r["change_db"]) for r in ref if r["grid"] == g])) < 0.3, g
+    assert all(0.8 < float(r["ratio"]) < 1.25 for r in spot), [r["ratio"] for r in spot]  # scan = summed records
     st = json.loads((sess / "session.json").read_text())
     assert st["depth_ok"] and st["tilt_ok"] and st["pulse_check_ok"] and st["train_check_ok"]
     assert st["acq_ok"] and st["rfcheck_ok"] and st["noise_random"] and st["emission_ok"]
@@ -126,7 +142,8 @@ def test_fake_session_end_to_end(tmp_path):
     assert 0.0 < st["pulse_fit"]["shortfall_us"] < 3.0 and st["shortfall_us"] == st["pulse_fit"]["shortfall_us"]
     assert st["frequency"]["frequency_khz"] == pytest.approx(400.0, abs=1.0)
     res = s.main(["analyze", "--session", str(sess)])
-    assert res["map_sources"]["plane11"] == {k: "measured" for k in range(1, 17)}
+    assert res["map_sources"]["plane11"] == {k: "summed (SONIQ scan)" for k in range(1, 17)}
+    assert set(res["soniq_spot_check"]) == set(grids)
     for k in ("ispta_w_cm2", "z_peak_mm", "width_6db_x_mm", "sidelobe_ratio", "post_target_ratio", "era_cm2",
               "bnr", "i_e_w_cm2", "tis", "ispta_sf_w_cm2"):
         assert np.isfinite(res[k]), k
@@ -348,3 +365,181 @@ def test_soniq_scan_flags_reads_the_waveform_switches(tmp_path):
                  "Save Waveforms\tFALSE\n", encoding="latin-1")
     assert soniq_scan_flags(read_soniq_file(f)) == {"Record Waveforms": "TRUE", "Record Pressure Waveforms": "FALSE",
                                                      "Save Waveforms": "FALSE"}
+
+
+def test_free_train_duty_is_accepted_at_the_agreed_interval_only():
+    """16 Dec: the free-running train's 7.8 % duty at 1.2 ms needs no flag; anything denser does."""
+    s = _script()
+    preset = load_preset()
+    v = preset.voltage_range[0]
+    assert s.check_free_train(preset, v, 100.0, 1.2, duty_ok=False) == pytest.approx(17 * 1.2)
+    with pytest.raises(SystemExit, match="--free-train-duty-ok"):
+        s.check_free_train(preset, v, 100.0, 1.15, duty_ok=False)
+    assert s.check_free_train(preset, v, 100.0, 1.15, duty_ok=True) == pytest.approx(17 * 1.15)
+
+
+@pytest.mark.slow
+def test_compare_d_scans_whole_trains_with_soniq(tmp_path):
+    """Method D: SONIQ's own 2D scan of the free-running train, its record two whole trains long."""
+    s = _script()
+    sess = tmp_path / "sess"
+    common = ["--fake", "--session", str(sess), "--arm-delay-s", "0", "--refire-after-s", "0.01"]
+    s.main(["session", *common, "--water-temp-c", "22", "--water-do-mg-l", "3"])
+    s.main(["depth", *common, "--repeats", "4"])
+    s.main(["align", *common])
+    s.main(["compare", *common, "--cmp-methods", "D", "--cmp-half-mm", "2", "--cmp-step-mm", "2",
+            "--cmp-d-record", "0", "1"])
+    rows = list(csv.DictReader((sess / "compare" / "compare.csv").open()))
+    d = [r for r in rows if r["method"] == "D"]
+    assert len(d) == 2 * 9 and {r["record_waveforms"] for r in d} == {"False", "True"}
+    assert all(float(r["trains_in_record"]) == 1.0 for r in d)       # 17 slots in the 20 ms record
+    assert all(float(r["soniq_pii"]) > 0 for r in d)
+    assert all(abs(float(r["soniq_prf_hz"]) - 50000 / 97.5 / 1.6) < 1e-6 for r in d)  # 39 cycles, once per 1.6 s
+    assert all(abs(float(r["pulse_us"]) - 97.5) < 1e-9 for r in d)
+    assert len([r for r in rows if r["method"] == "D_range"]) == 16   # the ranging record, cut per focus
+    summ = json.loads((sess / "compare" / "compare.json").read_text())["summary"]["D"]
+    assert set(summ) == {r["scan"] for r in d}
+    assert all(v["points"] == 1 for v in summ.values())  # without B, the ranging record at the centre is the reference
+    assert len(list((sess / "compare").glob("D_*.snq"))) == 2
+
+
+def test_depth_roughs_in_before_moving(tmp_path):
+    """depth finds where the hydrophone is first: a wrong SONIQ z is corrected before any move, and a
+    hydrophone too near the face or a z label far from the reading stops the step with the stage still."""
+    s = _script()
+
+    def run(name, *extra):
+        sess = tmp_path / name
+        common = ["--fake", "--session", str(sess), "--arm-delay-s", "0", "--refire-after-s", "0.01", *extra]
+        s.main(["session", *common, "--water-temp-c", "22", "--water-do-mg-l", "3"])
+        s.main(["depth", *common, "--repeats", "4"])
+        return json.loads((sess / "session.json").read_text())
+
+    st = run("label10", "--fake-z-label-off-mm", "10")      # SONIQ reads 10 mm deeper than the truth
+    assert st["depth_ok"] and abs(st["depth_fit"]["offset_fit_mm"] + 10.0) < 1.5
+    for name, extra, why in (("near", ("--fake-start-z-mm", "18"), "no plane-wave arrival"),
+                             ("label20", ("--fake-z-label-off-mm", "-20"), "SONIQ says z")):
+        with pytest.raises(SystemExit, match=f"STOPPED \\(stage not moved\\).*{why}"):
+            run(name, *extra)
+        moves = [l for l in (tmp_path / name / "depth" / "log.txt").read_text().splitlines() if "depth: moved z" in l]
+        assert moves == []
+
+
+def test_soniq_scans_stay_inside_the_stage_reach():
+    """The +x limit switch (bench, 18 Dec) cuts the +/-75 mm coarse planes back to +45 mm on that side only."""
+    s = _script()
+    plan = s.DEFAULT_PLAN
+    coarse, fine = s.soniq_scans("post", plan, None)
+    assert coarse["r1"] == (-75.0, 45.0) and coarse["n1"] == 25
+    assert coarse["r2"] == (-75.0, 75.0) and coarse["n2"] == 31
+    assert fine["r1"] == (-15.0, 15.0) and fine["n1"] == 31
+    coarse, _ = s.soniq_scans("plane11", plan, None)   # +/-40 fits on every side
+    assert coarse["r1"] == (-40.0, 40.0) and coarse["r2"] == (-40.0, 40.0)
+    (ax,) = s.soniq_scans("axial_xz", plan, None)
+    assert ax["r1"] == (10.0, 65.0) and ax["r2"] == (-12.0, 12.0)
+
+
+def test_level_steps_catch_a_level_change_during_an_axial_map(tmp_path):
+    """14 Dec: the level fell 13.8 dB from z 30 to 32.5 mm and stayed low. A step over 3 dB between
+    neighbouring z rows marks the map, and every map-based acceptance row, invalid."""
+    rows = []
+    for z in np.arange(10.0, 65.1, 2.5):
+        for x in (-2.0, 0.0, 2.0):
+            v = math.exp(-((z - 40) / 25) ** 2) * math.exp(-(x / 4) ** 2) * (0.042 if z > 31 else 1.0)
+            rows.append({"grid": "axial_xz", "x_mm": x, "y_mm": 0.0, "z_mm": z, "ipa_sum_w_cm2": v})
+    with (tmp_path / "axial_xz_soniq.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    g = va.GridData(tmp_path, "axial_xz", 16)
+    steps = va.level_steps(g, 0.078, 1.0)
+    assert [(x["from_z_mm"], x["to_z_mm"]) for x in steps] == [(30.0, 32.5)]
+    assert steps[0]["step_db"] == pytest.approx(10 * math.log10(0.042), abs=0.5)
+    spec = {"items": [{"id": "A", "label": "depth", "key": "z_peak_below_pad_mm", "min": 15, "max": 35,
+                       "source": "axial maps"},
+                      {"id": "B", "label": "frequency", "key": "frequency_khz", "min": 360, "max": 440,
+                       "source": "pulse step"}]}
+    acc = va.acceptance({"z_peak_below_pad_mm": 20.0, "frequency_khz": 400.0, "level_steps": {"axial_xz": steps}},
+                        spec, None)
+    assert [a["result"] for a in acc] == ["invalid (map level step)", "pass"]
+
+
+def test_range_scaling_check_catches_a_scope_that_kept_its_range():
+    """14 Dec: the scope held 20 mV/div while the volts were scaled at 10 and then 4 mV/div, so
+    the signal read the range ratio low. A real neighbouring point changes by well under that."""
+    s = _script()
+    assert s.range_scaling_ok(0.060, 0.058, 0.02, 0.01)          # same signal, range applied
+    assert s.range_scaling_ok(0.060, 0.050, 0.02, 0.005)         # the beam fading 1.6 dB to the next point
+    assert not s.range_scaling_ok(0.060, 0.030, 0.02, 0.01)      # read at 10 mV/div, scope still at 20
+    assert not s.range_scaling_ok(0.060, 0.012, 0.02, 0.004)     # read at 4 mV/div, scope still at 20
+    assert s.range_scaling_ok(0.060, 0.120, 0.01, 0.02)          # stepping up is not judged here
+
+
+class _LostDll:
+    """A FakeSoniq whose first ``bad`` connections answer with SONIQ's "no value" numbers (bench, 22 Dec)."""
+
+    def __init__(self, fake, bad):
+        self.fake, self.bad, self.opens = fake, bad, 0
+        self.lost = False
+
+    def __getattr__(self, name):
+        fn = getattr(self.fake, name)
+        if name == "OpenSoniqConnection":
+            def fn(host):
+                self.opens += 1
+                self.lost = self.opens <= self.bad
+                return True
+        elif self.lost and name == "GetScopeTriggerMode":
+            return lambda *a: ""
+        elif self.lost and name in ("GetWaveformPoints", "GetScopePoints"):
+            return lambda *a: 2147483647
+        elif self.lost and name.startswith("Get"):
+            return lambda *a: 1.7976931348623157e308
+        return fn
+
+
+def test_a_connection_with_no_values_is_opened_again(monkeypatch):
+    from openlifu_verification import soniq_client as sc
+    monkeypatch.setattr(sc, "RECONNECT_WAITS_S", (0.0, 0.0))
+    fake = sc.FakeSoniq(lambda t, pos: 0.0 * t)
+    dll = _LostDll(fake, bad=2)
+    with sc.SoniqClient(dll) as s:
+        assert dll.opens == 3 and s.position() == {"x": 0.0, "y": 0.0, "z": 50.0}
+        dll.lost = True  # lost while a step runs: the next reading says so, whichever it is
+        for read in (s.position, s.waveform_points, s.fetch_waveform):
+            with pytest.raises(sc.SoniqConnectionLost):
+                read()
+    dll = _LostDll(fake, bad=9)
+    with pytest.raises(sc.SoniqConnectionLost, match="2 reconnections"):
+        sc.SoniqClient(dll).__enter__()
+    assert dll.opens == 3 and not fake.connected
+
+
+def test_run_repeats_a_step_that_lost_the_connection(monkeypatch):
+    v14 = _script()
+    monkeypatch.setattr(v14, "RUN_RETRY_WAIT_S", 0.0)
+
+    def codes(*seq):
+        left = list(seq)
+        monkeypatch.setattr(v14, "_step_process", lambda name, rest: left.pop(0))
+        return left
+    left = codes(v14.CONNECTION_LOST_EXIT, 0)
+    v14._run_step("maps", [], True)
+    assert not left
+    left = codes(1, 0)  # any other failure stops the run at once
+    with pytest.raises(SystemExit, match="run stopped in `maps`"):
+        v14._run_step("maps", [], True)
+    assert left == [0]
+    codes(*[v14.CONNECTION_LOST_EXIT] * 3)
+    with pytest.raises(SystemExit, match="lost 3 times"):
+        v14._run_step("maps", [], True)
+
+    calls = []
+
+    def lost_once(argv):  # the GUI's way: the steps in this process
+        calls.append(argv)
+        if len(calls) == 1:
+            raise v14.SoniqConnectionLost("gone")
+    monkeypatch.setattr(v14, "main", lost_once)
+    v14._run_step("align", ["--session", "x"], False)
+    assert calls == [["align", "--session", "x"]] * 2

@@ -42,6 +42,7 @@ Two uses (docs/ver14_protocol.md):
            method results (start margin, pickup spread, train check, pulse
            shortfall) from a method-validation session (--method-session).
            Stops with a message if a set-up check fails; run it again to resume.
+           Each step is its own program, and is repeated if SONIQ's connection is lost.
 
   The single steps below, one at a time. acq, rfcheck, pickup, pulse and
   train validate the measurement method on a tank set-up and hydrophone; they
@@ -66,11 +67,13 @@ Two uses (docs/ver14_protocol.md):
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import csv
 import importlib.util
 import json
 import logging
 import math
+import subprocess
 import sys
 import threading
 import time
@@ -93,7 +96,8 @@ from openlifu_verification.preset_foci import (  # noqa: E402
     load_preset)
 from openlifu_verification.pulse_align import estimate_lag_samples, shift_trace  # noqa: E402
 from openlifu_verification.soniq_client import (  # noqa: E402
-    PARAM_PII, PARAM_PNP, PARAM_PPP, read_soniq_file, soniq_scan_flags, SoniqClient, SoniqError, Waveform, capture_shot)
+    PARAM_PII, PARAM_PNP, PARAM_PPP, read_soniq_file, soniq_scan_flags, SoniqClient, SoniqConnectionLost,
+    SoniqError, Waveform, capture_shot)
 from openlifu_verification.soniq_shot import (  # noqa: E402
     MIN_WINDOW_CYCLES, PRE_EMISSION_GUARD_US, ShotTiming, analyze_shot, averaging_gain, bandpass, drift_fit,
     emission_vs_clean, emission_window_intensity, intensity_envelope, pickup_onset_us, plot_shot, pulse_length_fit,
@@ -118,8 +122,16 @@ TRAIN_REPEAT_MS = 100.0      # SONIQ averaging, train mode: one whole train per 
 CLEAN_END_MARGIN_US = 1.25   # clean window ends half a cycle before the first element's sound falls
 CLEAN_START_MARGIN_US = 2.0  # until `rfcheck` measures how long the pickup takes to die away
 FREE_FOCUS_MIN_INTERVAL_MS = 5.0  # Peter, 15 Dec: one focus free-running, 100 us every 5 ms (2 % duty), is ok
+FREE_POINT_S = 5.5  # maps --mode free: move, record and analysis per point (bench, 15 Dec: 5.5 s; 16 Dec: 3.8 s)
+FREE_CHECK_TOL = 0.10  # maps --mode free: the train's reading at each focus's peak against `peaks`, before each grid
 FREE_TRAIN_INTERVAL_MS = 1.2  # free-running train: 17 slots must fit a 20 ms record (SONIQ's next timebase is 50 ms)
 TRAIN_MODE_DUTY = MAX_TRAIN_ON_US / (2 * 16 * TRAIN_INTERVAL_MS * 1e3)  # the repeated-train limit: 1.6 ms per 40 ms
+# Peter, 16 Dec: the free-running train's 7.8 % (16 x 100 us every 17 x 1.2 ms) is accepted without a flag.
+D_MAX_TIMEBASE_US = 2000.0  # SONIQ 5.3.7 closed itself on 5 ms/div records twice (18 Dec)
+SONIQ_POINT_S = 0.45  # maps --mode soniq: SONIQ's 2D scan per point (bench, 18 Dec: 0.40-0.48 s)
+REF_TOL_DB = 1.0  # maps --mode soniq: the grid's centre read after the scans against before them (per-focus PNP, median)
+D_SPOT_TOL = 0.05  # maps --mode soniq: the spot checks' median against the scan, before it is flagged
+FREE_TRAIN_DUTY = 16 * 100.0 / (17 * FREE_TRAIN_INTERVAL_MS * 1e3)
 
 # The default scan plan (Q14-9, Q14-10). Every grid is in SONIQ positions in the
 # array frame once `depth` and `align` have relabelled SONIQ.
@@ -134,20 +146,31 @@ DEFAULT_PLAN = {
              "outer_step_mm": 5.0},
 }
 GRID_ORDER = ("axial_xz", "axial_yz", "zpeak", "plane11", "post")
+# How far the hydrophone can go from the beam axis (SONIQ labels after `align`), each side, mm. Bench,
+# 18 Dec: the +x limit switch trips at x +49.1; -x reaches -99 (SONIQ's soft limit); y reaches +/-75
+# (tested no further). A 2 mm margin on the switch. maps --mode soniq stops a coarse plane at the last
+# step inside these and refuses any scan that would go past them.
+STAGE_REACH_MM = {"x": (-95.0, 47.0), "y": (-75.0, 75.0)}
 
 # ---------------------------------------------------------------- stop request
-#: Set (from another thread, e.g. the VER-14 GUI's Stop button) to stop the run at the next point. The step
-#: then leaves the same way as on Ctrl+C: the transmitter stops, HV goes off and SONIQ is put back as it was.
+#: Set (from another thread) to stop the run at the next point. The step then leaves the same way as on
+#: Ctrl+C: the transmitter stops, HV goes off and SONIQ is put back as it was.
 ABORT = threading.Event()
+#: The same request from another program (the VER-14 GUI's Stop button): this file in the session folder.
+#: Each step checks for it at the next line scan, map point or SONIQ scan and between grids; `run` between
+#: steps. `run` deletes an old one when it starts.
+STOP_FILE_NAME = "STOP_REQUESTED"
+STOPPED_EXIT = 76  # a step's or run's exit code when it stopped on request
+_stop_file: Path | None = None
 
 
 class RunAborted(Exception):
-    """The operator asked the run to stop (``ABORT`` set). Running the same command again resumes."""
+    """The operator asked the run to stop. Running the same command again resumes."""
 
 
 def check_abort() -> None:
-    if ABORT.is_set():
-        logger.warning("stop requested: stopping here; run the same command again to resume")
+    if ABORT.is_set() or (_stop_file is not None and _stop_file.exists()):
+        logger.warning("STOPPED on request: stopping here; run the same command again to resume")
         raise RunAborted("stopped by the operator")
 
 
@@ -334,17 +357,17 @@ def check_free_focus(preset, voltage: float, duration_us: float, interval_ms: fl
 
 def check_free_train(preset, voltage: float, duration_us: float, interval_ms: float, duty_ok: bool) -> float:
     """The free-running train's period (16 pulses and one empty slot); its duty needs --free-train-duty-ok
-    when it is above the repeated-train limit."""
+    when it is above the agreed 7.8 %."""
     check_voltage(preset, voltage)
     if interval_ms * 1e3 < duration_us + 1000.0:
         raise SystemExit("free-running train: the pulse interval must exceed the pulse by the firmware's 1 ms "
                          "profile switch")
     period_ms = (preset.n_foci + 1) * interval_ms
     duty = preset.n_foci * duration_us / (period_ms * 1e3)
-    if duty > TRAIN_MODE_DUTY + 1e-9 and not duty_ok:
+    if duty > FREE_TRAIN_DUTY + 1e-9 and not duty_ok:
         raise SystemExit(f"free-running train: {preset.n_foci} x {duration_us:g} us every {period_ms:g} ms is "
-                         f"{100 * duty:.1f} % duty at the hydrophone, above the {100 * TRAIN_MODE_DUTY:.1f} % "
-                         "of the repeated trains. Add --free-train-duty-ok to run it")
+                         f"{100 * duty:.1f} % duty at the hydrophone, above the {100 * FREE_TRAIN_DUTY:.1f} % agreed "
+                         "for it. Add --free-train-duty-ok to run it")
     return period_ms
 
 
@@ -438,8 +461,8 @@ class FakePresetWorld(sd.FakeWorld):
         self.P = element_positions_mm()
         self.state.update(row=None, train=False)
         # The stage starts registered a little off the array frame; depth/align fix it.
-        self.soniq.pos = {0: 0.0, 1: 0.0, 2: 45.0}
-        self.soniq.label_off = {0: 0.7, 1: -0.5, 2: 0.4}
+        self.soniq.pos = {0: 0.0, 1: 0.0, 2: float(getattr(args, "fake_start_z_mm", None) or 45.0)}
+        self.soniq.label_off = {0: 0.7, 1: -0.5, 2: float(getattr(args, "fake_z_label_off_mm", None) or 0.4)}
         self.k_mpa_mm_per_v = 0.4 * 35.0 / (34 * 30.0)  # about 0.4 MPa at the focus at 30 V
         self.c_mm_us = SOS_WATER_DEFAULT * 1e-3
         self.spike_v = 3e-4  # rms of one switching spike, per element at 30 V
@@ -514,9 +537,6 @@ class FakePresetTransmitter(sd.FakeTransmitter):
     def __exit__(self, *exc):
         self.world.state["hv_on"] = False
 
-    def stop(self):
-        self.world.state["triggering"] = False
-
     def load_sequence(self, preset, *, voltage):
         check_voltage(preset, voltage)
         self.world.state["hv_on"] = True
@@ -539,7 +559,7 @@ class FakePresetTransmitter(sd.FakeTransmitter):
         check_free_focus(preset, voltage, duration_us, interval_ms)
         n, _ = whole_cycles(duration_us, preset.frequency_khz)
         self.world.state.update(row=k, train=False, free=False, voltage=voltage,
-                                duration=n * 1000.0 / preset.frequency_khz, preset=preset)
+                                duration=n * 1000.0 / preset.frequency_khz, preset=preset, hv_on=True)
         self.world.soniq.free_running = True
         return {"mode": "free_focus", "focus": k, "cycles": n, "voltage": voltage, "interval_ms": interval_ms}
 
@@ -547,7 +567,7 @@ class FakePresetTransmitter(sd.FakeTransmitter):
         period_ms = check_free_train(preset, voltage, duration_us, interval_ms, duty_ok)
         n, _ = whole_cycles(duration_us, preset.frequency_khz)
         self.world.state.update(row=None, train=True, free=True, preset=None, voltage=voltage,
-                                interval_ms=interval_ms, duration=n * 1000.0 / preset.frequency_khz)
+                                interval_ms=interval_ms, duration=n * 1000.0 / preset.frequency_khz, hv_on=True)
         self.world.soniq.free_running = True
         return {"mode": "free_train", "cycles": n, "voltage": voltage, "interval_ms": interval_ms,
                 "period_ms": period_ms}
@@ -555,6 +575,7 @@ class FakePresetTransmitter(sd.FakeTransmitter):
     def stop(self):
         self.world.soniq.free_running = False
         self.world.state["free"] = False
+        self.world.state["triggering"] = False
 
     def hv_reading(self):
         return float(self.world.state.get("voltage") or float("nan"))
@@ -581,6 +602,7 @@ class Ctx:
         self.rho_c = rho_c_water(water_temp(st))
         self.voltage = float(st.get("drive_voltage") or preset.voltage)
         self.vdiv = args.vdiv
+        self.range_down = None  # (V/div before, V/div after, peak volts before) of the last step down, until checked
         self.loaded = None
         self.last_wf = None
         self.positions = element_positions_mm()
@@ -590,6 +612,7 @@ class Ctx:
         self.state = st
         self.averages = 1
         self.free_running = False  # the transmitter repeats by itself: records need no fire
+        self.search_focus = None  # set by searching(): this focus free-runs and SONIQ scans the search lines
 
     def set_averages(self, n: int, *, gated: bool = True) -> None:
         """SONIQ averages ``n`` triggers per record; one fire then sends n pulses (or trains)."""
@@ -704,6 +727,16 @@ def shot_timing(ctx: Ctx, k: int, h, duration_us: float) -> ShotTiming:
                       a["d_max_us"], emission_start_us=a["d_min_us"])
 
 
+def range_scaling_ok(v_before: float, v_after: float, vdiv_before: float, vdiv_after: float) -> bool:
+    """After the scope range steps down, the next record should read about the same volts (the
+    signal did not change); if it reads them scaled by the range ratio instead, the scope kept its
+    old range while the volts were scaled at the new one (14 Dec: 20 mV/div held, read at 10 and
+    4 mV/div, 5x low). The limit is the geometric middle of 1 and the range ratio."""
+    if v_before <= 0 or v_after <= 0 or vdiv_after >= vdiv_before:
+        return True
+    return v_after / v_before >= math.sqrt(vdiv_after / vdiv_before)
+
+
 def capture_ranged(ctx: Ctx, windows: list[tuple[float, float]]):
     """One record; the scope range steps up and the record is retaken if the
     acoustic part (``windows``, emission frame) clips, and steps down for the
@@ -724,6 +757,15 @@ def capture_ranged(ctx: Ctx, windows: list[tuple[float, float]]):
         for lo, hi in windows:
             acoustic |= (t >= lo) & (t <= hi)
         vmax = float(np.max(np.abs(wf.volts[acoustic]))) if acoustic.any() else 0.0
+        if ctx.range_down is not None:
+            before, after, v_before = ctx.range_down
+            ctx.range_down = None
+            if abs(ctx.vdiv - after) < 1e-12 and not range_scaling_ok(v_before, vmax, before, after):
+                raise SystemExit(f"STOPPED: after the scope range stepped down from {before:g} to {after:g} V/div the "
+                                 f"signal reads {vmax / v_before:.2f} x the record before, about the range ratio "
+                                 f"({after / before:.2f}): the scope likely kept its old range while SONIQ scaled the "
+                                 "volts at the new one (14 Dec). Check the scope's range in SONIQ, restart SONIQ if "
+                                 "it is stuck, and rerun the step.")
         fs = wf.full_scale_v()
         bigger = [v for v in VDIV_STEPS if v > ctx.vdiv + 1e-12]
         if vmax >= 0.98 * fs and bigger:
@@ -732,6 +774,7 @@ def capture_ranged(ctx: Ctx, windows: list[tuple[float, float]]):
             continue
         smaller = [v for v in VDIV_STEPS if v < ctx.vdiv - 1e-12]
         if vmax < 0.15 * fs and smaller and ctx.args.autorange_down:
+            ctx.range_down = (ctx.vdiv, smaller[-1], vmax)
             ctx.set_vdiv(smaller[-1])  # for the next record; this one is kept
         return wf, cap
     return wf, cap
@@ -858,10 +901,65 @@ def median_of(rows, key):
 
 
 # ---------------------------------------------------------------- peak search
+@contextmanager
+def searching(ctx: Ctx, k: int, duration_us: float):
+    """Around one focus's line searches. With --search-mode soniq (the default) focus k free-runs
+    (100 us every 5 ms, agreed 15 Dec) and SONIQ's own scan reads each line (0.3-0.4 s a point,
+    compare C/D); otherwise each point is fired and recorded, and the scope range is held (never
+    stepped down) so a weak point does not leave a clipped record and a retake at the next.
+    Only the position comes from the search: values at a peak come from records taken there."""
+    down = ctx.args.autorange_down
+    ctx.args.autorange_down = False
+    soniq_mode = ctx.args.search_mode == "soniq"
+    if soniq_mode:
+        averages = ctx.averages
+        ctx.set_averages(1, gated=False)
+        ctx.tx.run_free_focus(ctx.preset, k, voltage=ctx.voltage, duration_us=duration_us,
+                              interval_ms=ctx.args.free_focus_interval_ms)
+        ctx.free_running, ctx.search_focus, ctx.loaded = True, k, None
+    try:
+        yield
+    finally:
+        ctx.args.autorange_down = down
+        if soniq_mode:
+            ctx.tx.stop()
+            ctx.free_running, ctx.search_focus, ctx.loaded = False, None, None
+            ctx.set_averages(averages)
+
+
+def _scan_line_soniq(ctx: Ctx, k: int, axis: str, centre: dict, offs: np.ndarray, label: str,
+                     duration_us: float) -> np.ndarray:
+    """SONIQ's scan along one line with focus k free-running: the pulse intensity integral at each
+    offset (proportional to I_PA; the pickup it also integrates is under 1 % of it, compare D).
+    The range is set on one record at the line's centre, one step up for the stronger points the
+    line may reach, and held through the scan (SONIQ's own autoscale stays off)."""
+    ok = np.array([(centre["z"] + o if axis == "z" else centre["z"]) >= MIN_Z_MM for o in offs])
+    vals = np.full(offs.size, np.nan)
+    use = offs[ok]
+    ctx.soniq.move_abs(**centre)
+    tm = shot_timing(ctx, k, (centre["x"], centre["y"], centre["z"]), duration_us)
+    capture_ranged(ctx, [(tm.first_arrival_us - 2.0, tm.last_arrival_us + tm.duration_us + 5.0)])
+    bigger = [v for v in VDIV_STEPS if v > ctx.vdiv + 1e-12]
+    if bigger:
+        ctx.set_vdiv(bigger[0])
+    scan = ctx.soniq.scan_1d(axis=axis, start_mm=centre[axis] + use[0], end_mm=centre[axis] + use[-1],
+                             points=use.size, params=(PARAM_PII,), record_waveforms=False)
+    got = np.asarray(scan["columns"][PARAM_PII], float)
+    if got.size != use.size:
+        raise SoniqError(f"{label}: SONIQ's {axis} scan returned {got.size} points for {use.size}")
+    vals[ok] = got
+    logger.debug("%s: SONIQ %s line scan of %d points at %.3g V/div", label, axis, use.size, ctx.vdiv)
+    return vals
+
+
 def scan_line(ctx: Ctx, k: int, axis: str, centre: dict, half: float, step: float, label: str,
               duration_us: float) -> tuple[np.ndarray, np.ndarray]:
-    """I_PA of focus ``k`` at offsets along ``axis`` through ``centre`` (nan where z is too near)."""
+    """Focus ``k``'s level at offsets along ``axis`` through ``centre`` (nan where z is too near):
+    I_PA point by point, or SONIQ's PII per point inside searching() in soniq mode."""
     offs = np.arange(-half, half + 1e-9, step)
+    check_abort()
+    if ctx.search_focus == k:
+        return offs, _scan_line_soniq(ctx, k, axis, centre, offs, label, duration_us)
     vals = []
     for o in offs:
         check_abort()
@@ -893,7 +991,8 @@ def line_search(ctx: Ctx, k: int, axis: str, centre: dict, half: float, step: fl
     if i in (0, len(vals) - 1):
         logger.warning("CHECK: %s: the %s peak is at the end of the search (%+.2f mm); widen it",
                        label, axis, offs[i])
-    logger.info("%s: %s peak at %.2f mm (I_PA %.3g W/cm2)", label, axis, best, np.nanmax(vals))
+    logger.info("%s: %s peak at %.2f mm (%s %.3g)", label, axis, best,
+                "SONIQ PII, mJ/cm2" if ctx.search_focus == k else "I_PA, W/cm2", np.nanmax(vals))
     return float(best)
 
 
@@ -901,12 +1000,15 @@ def find_peak(ctx: Ctx, k: int, guess: dict, *, lateral_half: float, lateral_ste
               z_half: float, z_step: float, label: str, duration_us: float) -> dict:
     """Coarse z, x, y line searches, then fine ones around the result."""
     c = dict(guess)
-    c["z"] = line_search(ctx, k, "z", c, z_half, z_step, label, duration_us)
-    c["x"] = line_search(ctx, k, "x", c, lateral_half, lateral_step, label, duration_us)
-    c["y"] = line_search(ctx, k, "y", c, lateral_half, lateral_step, label, duration_us)
-    c["z"] = line_search(ctx, k, "z", c, 4.0, 0.5, label, duration_us)
-    c["x"] = line_search(ctx, k, "x", c, 1.5, 0.25, label, duration_us)
-    c["y"] = line_search(ctx, k, "y", c, 1.5, 0.25, label, duration_us)
+    t0 = time.perf_counter()
+    with searching(ctx, k, duration_us):
+        c["z"] = line_search(ctx, k, "z", c, z_half, z_step, label, duration_us)
+        c["x"] = line_search(ctx, k, "x", c, lateral_half, lateral_step, label, duration_us)
+        c["y"] = line_search(ctx, k, "y", c, lateral_half, lateral_step, label, duration_us)
+        c["z"] = line_search(ctx, k, "z", c, 4.0, 0.5, label, duration_us)
+        c["x"] = line_search(ctx, k, "x", c, 1.5, 0.25, label, duration_us)
+        c["y"] = line_search(ctx, k, "y", c, 1.5, 0.25, label, duration_us)
+    logger.info("%s: search took %.0f s (%s)", label, time.perf_counter() - t0, ctx.args.search_mode)
     return c
 
 
@@ -980,6 +1082,7 @@ def step_depth(parts, args, step: Step):
     soniq, tx, preset, v_per_mpa, info = parts
     a = argparse.Namespace(**vars(args))
     a.apply = True
+    a.depth_rough_in = True  # find where the hydrophone is before moving: --depths are from the face
     a.voltage = args.depth_voltage
     step.args = a
     sd.step_depth(soniq, tx, a, step, v_per_mpa)  # plane waves; relabels SONIQ z
@@ -1076,10 +1179,11 @@ def tilt_decision(tilt: dict) -> tuple[bool, str]:
 def axis_centre(actx: Ctx, j: int, c: dict, half: float, d: float, label: str) -> dict:
     """x and y beam centre of steered on-axis focus ``j`` at depth c["z"], two passes."""
     c = dict(c)
-    for _ in range(2):  # the second pass centres each scan on the other axis's result
-        for ax in ("x", "y"):
-            offs, vals = scan_line(actx, j, ax, c, half, 0.5, label, d)
-            c[ax] += beam_centre(offs, vals)
+    with searching(actx, j, d):
+        for _ in range(2):  # the second pass centres each scan on the other axis's result
+            for ax in ("x", "y"):
+                offs, vals = scan_line(actx, j, ax, c, half, 0.5, label, d)
+                c[ax] += beam_centre(offs, vals)
     logger.info("%s: beam centre at x %+.3f, y %+.3f mm (z %g)", label, c["x"], c["y"], c["z"])
     return c
 
@@ -1746,11 +1850,51 @@ def compare_grid(centre: dict, half: float, step: float) -> list[dict]:
     return pts
 
 
+def take_free_point(ctx: Ctx, p: dict, d: float, foci: list[int], *, interval_ms: float, base: dict,
+                    keep: bool) -> tuple[list[dict], int]:
+    """One record at p (already moved there) while the train free-runs (16 pulses and an empty
+    slot), cut into one row per focus in ``foci``. Returns the rows and the retakes needed."""
+    n = ctx.preset.n_foci
+    T = interval_ms * 1e3
+    hv = ctx.tx.hv_reading()
+    h = (p["x"], p["y"], p["z"])
+    timings = {k: shot_timing(ctx, k, h, d) for k in range(1, n + 1)}
+    lo = min(tm.first_arrival_us for tm in timings.values()) - 2.0
+    hi = max(tm.last_arrival_us + tm.duration_us for tm in timings.values()) + 5.0
+    win = [(s_ * T + lo, s_ * T + hi) for s_ in range(n + 1)]
+    retakes, order = 0, None
+    for attempt in range(3):
+        wf, cap = capture_ranged(ctx, win)
+        order, lev = free_slot_order(wf, n, T, ctx.args.transmit_delay_us, d)
+        if order:
+            break
+        retakes += 1
+        logger.warning("free train at (%.2f, %.2f, %.2f): no single empty slot in the record (slot levels %s mV); "
+                       "retaking", *h, np.round(1e3 * lev, 2).tolist())
+    if not order:
+        logger.error("free train at (%.2f, %.2f, %.2f): 3 records without a single empty slot; point skipped", *h)
+        return [], retakes
+    rows = []
+    for k in foci:
+        seg = segment(wf, order[k] + 1, T, ctx.args.transmit_delay_us)
+        row, _, _ = _analyze(ctx, seg, timings[k], {**base, "mode": "free_train", "focus": k, "slot": order[k],
+                                                    "x_mm": h[0], "y_mm": h[1], "z_mm": h[2],
+                                                    "record_s": round(cap["record_s"], 3), "hv_v": hv,
+                                                    "interval_ms": interval_ms})
+        rows.append(row)
+    if keep:
+        ctx.step.add_shot(wf, {**base, "position": h, "interval_us": T, "slots": order, "capture": cap,
+                               "dt_us": wf.dt_us,
+                               "t_first_us": float(wf.time_from_trigger_us()[0] - ctx.args.transmit_delay_us)})
+    return rows, retakes
+
+
 def step_compare(parts, args, step: Step):
-    """Three ways to take the same small x-y grid, for the map method:
+    """Ways to take the same small x-y grid, for the map method:
     A, the current maps: at each point, each focus armed, fired and recorded in turn;
     B, the train free-running (16 pulses and an empty slot): one record per point;
     C, each focus free-running in turn while SONIQ runs its own 2D scan, waveforms recorded.
+    D, the train free-running while SONIQ runs its own 2D scan over a record one train long.
     Writes compare.csv (one row per method, focus and point) and the time each took."""
     soniq, tx, preset, v_per_mpa, info = parts
     ctx = Ctx(soniq, tx, args, preset, v_per_mpa, step)
@@ -1784,7 +1928,6 @@ def step_compare(parts, args, step: Step):
                     times["A"] / len(pts))
 
     if "B" in args.cmp_methods:
-        T = args.free_train_interval_ms * 1e3
         n = preset.n_foci
         ctx.set_averages(1, gated=False)
         prepare_record(ctx, duration_us=d, z_max_mm=z + 5.0, slots=n + 1, interval_ms=args.free_train_interval_ms)
@@ -1798,36 +1941,13 @@ def step_compare(parts, args, step: Step):
             t0 = time.perf_counter()
             for i, p in enumerate(pts):
                 soniq.move_abs(**p)
-                hv = tx.hv_reading()
-                logger.info("B point %d: HV %.2f V while free-running", i, hv)
-                h = (p["x"], p["y"], p["z"])
-                timings = {k: shot_timing(ctx, k, h, d) for k in range(1, n + 1)}
-                lo = min(tm.first_arrival_us for tm in timings.values()) - 2.0
-                hi = max(tm.last_arrival_us + tm.duration_us for tm in timings.values()) + 5.0
-                win = [(s_ * T + lo, s_ * T + hi) for s_ in range(n + 1)]
-                for attempt in range(3):
-                    wf, cap = capture_ranged(ctx, win)
-                    order, lev = free_slot_order(wf, n, T, args.transmit_delay_us, d)
-                    if order:
-                        break
-                    retakes += 1
-                    logger.warning("B point %d: no single empty slot in the record (slot levels %s mV); retaking",
-                                   i, np.round(1e3 * lev, 2).tolist())
-                if not order:
-                    logger.error("B point %d: 3 records without a single empty slot; point skipped", i)
-                    continue
-                for f in foci:
-                    seg = segment(wf, order[f.index] + 1, T, args.transmit_delay_us)
-                    base = {"label": "cmp_B", "mode": "free_train", "method": "B", "point": i, "focus": f.index,
-                            "slot": order[f.index], "x_mm": h[0], "y_mm": h[1], "z_mm": h[2],
-                            "record_s": round(cap["record_s"], 3), "hv_v": hv,
-                            "interval_ms": args.free_train_interval_ms}
-                    row, _, _ = _analyze(ctx, seg, timings[f.index], base)
-                    rows.append(row)
-                if i % args.keep_every_cmp == 0:
-                    step.add_shot(wf, {"label": "cmp_B", "point": i, "position": h, "interval_us": T,
-                                       "slots": order, "capture": cap, "dt_us": wf.dt_us,
-                                       "t_first_us": float(wf.time_from_trigger_us()[0] - args.transmit_delay_us)})
+                r, n_re = take_free_point(ctx, p, d, [f.index for f in foci],
+                                          interval_ms=args.free_train_interval_ms,
+                                          base={"label": "cmp_B", "method": "B", "point": i},
+                                          keep=i % args.keep_every_cmp == 0)
+                logger.info("B point %d: HV %.2f V while free-running", i, r[0]["hv_v"] if r else float("nan"))
+                rows += r
+                retakes += n_re
             times["B"] = time.perf_counter() - t0
         finally:
             tx.stop()
@@ -1890,6 +2010,9 @@ def step_compare(parts, args, step: Step):
         logger.info("C: %d foci x %d points in %.0f s (%.2f s per point and focus)", len(foci), n_side ** 2,
                     times["C"], times["C"] / (len(foci) * n_side ** 2))
 
+    if "D" in args.cmp_methods:
+        compare_d(ctx, args, step, pts, centre, n_side, d, rows, times)
+
     soniq.move_abs(**centre)
     write_csv(step.path / "compare.csv", rows)
     summary = compare_summary(rows)
@@ -1898,8 +2021,101 @@ def step_compare(parts, args, step: Step):
                                "foci": [f.index for f in foci], "times_s": times, "summary": summary})
     for line in summary["lines"]:
         logger.info("compare: %s", line)
-    logger.info("C's waveforms are in the C_fNN.snq files; they are read once the SONIQ file layout for recorded "
-                "waveforms is known (needs a sample file)")
+    if "C" in args.cmp_methods:
+        logger.info("C's waveforms are in the C_fNN.snq files; they are read once the SONIQ file layout for recorded "
+                    "waveforms is known (needs a sample file)")
+
+
+def compare_d(ctx: Ctx, args, step: Step, pts: list[dict], centre: dict, n_side: int, d: float,
+              rows: list[dict], times: dict) -> None:
+    """D: the whole train free-running (16 pulses and an empty slot) while SONIQ runs its own 2D
+    scan, with a record exactly one train cycle long. SONIQ's pulse intensity integral over that record
+    is the sum over the 16 foci, which is what the time-averaged map needs, so nothing has to come
+    back through the DLL per point. One scan per (points, record-waveforms) setting asked for."""
+    soniq, tx, preset = ctx.soniq, ctx.tx, ctx.preset
+    n = preset.n_foci
+    iv = args.d_interval_ms
+    # SONIQ closed itself twice (18 Dec) on the first 5 ms/div record (200,000 points); B's 2 ms/div
+    # records never trouble it. So one train must fit SONIQ's 20 ms record: 17 slots at 20/17 ms, and
+    # 39 cycles instead of 40 to stay inside the agreed 7.8 % duty.
+    d = args.d_cycles * 1000.0 / preset.frequency_khz
+    ctx.set_averages(1, gated=False)
+    prepare_record(ctx, duration_us=d, z_max_mm=centre["z"] + 5.0, slots=n + 1, interval_ms=iv)
+    tb = float(soniq.call("GetScopeTimebase"))
+    if tb > D_MAX_TIMEBASE_US:
+        raise SystemExit(f"D: one train at {iv:g} ms needs SONIQ's {tb:g} us/div record, and SONIQ crashes on "
+                         f"records past {D_MAX_TIMEBASE_US:g} us/div. Use a shorter --cmp-d-interval-ms "
+                         f"(17 x interval at most 20 ms)")
+    tx.run_free_train(preset, voltage=ctx.voltage, duration_us=d, interval_ms=iv, duty_ok=args.free_train_duty_ok)
+    ctx.free_running = True
+    half = args.cmp_half_mm
+    try:
+        # Range the scope (and check its resolution) on one record at the centre, the strongest point.
+        soniq.move_abs(**centre)
+        ref, _ = take_free_point(ctx, centre, d, list(range(1, n + 1)), interval_ms=iv,
+                                 base={"label": "cmp_D_range", "method": "D_range"}, keep=True)
+        rows += ref
+        # The record must hold whole trains, whichever pulse it triggers on: at 20/17 ms, 17 slots
+        # fill the 20 ms record and the 18th starts after it ends. The scope range found above is kept.
+        end_us = float(soniq.call("GetScopeDelay")) + 9 * tb - args.transmit_delay_us
+        slots_in = sum(1 for k in range(2 * (n + 1)) if k * iv * 1e3 + d <= end_us)
+        trains = slots_in / (n + 1)
+        logger.info("D: record %.1f ms holds %d slots at %.3f ms (%.2f trains)", 10 * tb / 1e3, slots_in, iv, trains)
+        if abs(trains - round(trains)) > 1e-6:
+            logger.warning("D: the record does not hold a whole number of trains; SONIQ's PII is biased. "
+                           "Pick --cmp-d-interval-ms so that whole trains fill it")
+        # SONIQ's time-averaged results (its scan Power is the sum of PII x cell area x PRF; bench files,
+        # 15 Dec) use the transducer PRF. The clinical sequence sends each focus a pulse_length_us pulse
+        # once per n_foci x pulse_interval; this record holds `trains` d-us pulses per focus. At this PRF
+        # SONIQ's Power is the clinical time-averaged power through the scanned area (before the ring-up
+        # correction and derating).
+        prf = (preset.pulse_length_us / d) / (trains * n * preset.pulse_interval_ms * 1e-3)
+        soniq.call("SetXdcrPRFHz", prf)
+        logger.info("D: SONIQ transducer PRF set to %.2f Hz, so its Power reads as the clinical time-averaged power",
+                    prf)
+        for pts_n in args.d_points or [None]:
+            if pts_n:
+                soniq.call("SetScopePoints", int(pts_n))
+            got = int(soniq.call("GetScopePoints"))
+            for rec in args.cmp_d_record:
+                hv = tx.hv_reading()
+                tag = f"D_{got}pts_wf{int(rec)}"
+                t0 = time.perf_counter()
+                scan = soniq.scan_2d(first_axis="x", first_mm=(centre["x"] - half, centre["x"] + half),
+                                     first_points=n_side, second_axis="y",
+                                     second_mm=(centre["y"] - half, centre["y"] + half), second_points=n_side,
+                                     params=(PARAM_PNP, PARAM_PPP, PARAM_PII), record_waveforms=bool(rec))
+                dt = time.perf_counter() - t0
+                times[tag] = dt
+                path = (step.path / f"{tag}.snq").resolve()
+                flags, power_mw = {}, float("nan")
+                try:
+                    soniq.save_as(str(path))
+                    sections = read_soniq_file(path)
+                    flags = soniq_scan_flags(sections)
+                    power_mw = next((float(r[1]) for r in sections.get("Calculations", [])
+                                     if len(r) > 1 and r[0] == "Power"), float("nan"))
+                except SoniqError as e:
+                    logger.error("SONIQ could not save scan %s (%s)", tag, e)
+                logger.info("%s: %d points in %.1f s (%.2f s per point), record %d points, HV %.2f V; SONIQ Power "
+                            "%.1f mW (clinical-equivalent, scanned area only); file flags %s",
+                            tag, n_side ** 2, dt, dt / n_side ** 2, got, hv, power_mw, flags)
+                g = scan["grids"]
+                for a, xa in enumerate(scan["first_mm"]):
+                    for b, yb in enumerate(scan["second_mm"]):
+                        rows.append({"label": "cmp_D", "mode": "free_train", "method": "D", "focus": 0,
+                                     "scan": tag, "record_points": got, "record_waveforms": bool(rec),
+                                     "interval_ms": iv, "trains_in_record": trains, "soniq_prf_hz": prf,
+                                     "soniq_power_mw": power_mw, "pulse_us": d,
+                                     "x_mm": float(xa), "y_mm": float(yb), "z_mm": centre["z"], "vdiv": ctx.vdiv,
+                                     "soniq_pnp_mpa": float(g[PARAM_PNP][a, b]),
+                                     "soniq_ppp_mpa": float(g[PARAM_PPP][a, b]),
+                                     "soniq_pii": float(g[PARAM_PII][a, b]), "soniq_file": path.name,
+                                     "scan_s_per_point": dt / n_side ** 2, "hv_v": hv})
+    finally:
+        tx.stop()
+        ctx.free_running = False
+        ctx.loaded = None
 
 
 def compare_summary(rows: list[dict]) -> dict:
@@ -1926,7 +2142,57 @@ def compare_summary(rows: list[dict]) -> dict:
                   "median_pct": float(np.median(pct)), "worst_pct": float(pct[np.argmax(np.abs(pct))])}
         lines.append(f"{m} vs A ({field}): median {out[m]['median_pct']:+.2f} %, worst {out[m]['worst_pct']:+.2f} % "
                      f"over {len(strong)} points above a quarter of the peak")
-    return {**out, "lines": lines}
+    out["D"], more = compare_d_summary(rows)
+    return {**out, "lines": lines + more}
+
+
+def compare_d_summary(rows: list[dict]) -> tuple[dict, list[str]]:
+    """Each D scan against B at the same points (or, without B, the one D_range record at the
+    centre): SONIQ's PII over a train cycle against the sum over the foci of B's pulse-average
+    intensity times the pulse length; and the two maps' shapes, each scaled to its own peak."""
+    def xy(r):
+        return (round(r["x_mm"], 2), round(r["y_mm"], 2))
+    ref_rows = [r for r in rows if r.get("method") == "B"] or [r for r in rows if r.get("method") == "D_range"]
+    ref: dict = {}
+    for r in ref_rows:
+        v = r.get("ipa_w_cm2")
+        if isinstance(v, float) and np.isfinite(v):
+            ref[xy(r)] = ref.get(xy(r), 0.0) + v  # summed over the foci, W/cm2
+    ipa_sum = dict(ref)
+    out, lines = {}, []
+    for tag in sorted({r["scan"] for r in rows if r.get("method") == "D"}):
+        dr = {xy(r): r for r in rows if r.get("scan") == tag}
+        d_us = float(next(iter(dr.values())).get("pulse_us", DEFAULT_PLAN["pulse_us"]))
+        ref = {k: v * d_us * 1e-3 for k, v in ipa_sum.items()}  # x D's pulse length: mJ/cm2
+        common = [k for k in dr if k in ref and np.isfinite(dr[k]["soniq_pii"]) and ref[k] > 0]
+        s_pt = float(np.median([r["scan_s_per_point"] for r in dr.values()]))
+        if not common:
+            out[tag] = {"s_per_point": s_pt}
+            lines.append(f"{tag}: {s_pt:.2f} s per point; no reference points to compare with")
+            continue
+        top = max(ref[k] for k in common)
+        strong = [k for k in common if ref[k] >= 0.25 * top]
+        ratio = np.array([dr[k]["soniq_pii"] / dr[k]["trains_in_record"] / ref[k] for k in strong])
+        dmax = max(dr[k]["soniq_pii"] for k in common)
+        shape = np.array([100.0 * (dr[k]["soniq_pii"] / dmax - ref[k] / top) for k in common])
+        # SONIQ integrates the whole record, so noise and the array's switching pickup add a floor that
+        # B's analysis removes: fit D per train = slope x B + offset over all the points.
+        xb = np.array([ref[k] for k in common])
+        yd = np.array([dr[k]["soniq_pii"] / dr[k]["trains_in_record"] for k in common])
+        slope, offset = (np.polyfit(xb, yd, 1) if len(common) >= 3 and np.ptp(xb) > 0 else (float("nan"),) * 2)
+        out[tag] = {"s_per_point": s_pt, "points": len(common), "strong_points": len(strong),
+                    "pii_ratio_median": float(np.median(ratio)), "pii_ratio_min": float(ratio.min()),
+                    "pii_ratio_max": float(ratio.max()),
+                    "shape_worst_pct_of_peak": float(shape[np.argmax(np.abs(shape))]),
+                    "fit_slope": float(slope), "fit_offset_mj_cm2": float(offset),
+                    "fit_offset_pct_of_peak": float(100.0 * offset / top)}
+        o = out[tag]
+        lines.append(f"{tag}: {s_pt:.2f} s per point; SONIQ PII per train / sum of the foci {o['pii_ratio_median']:.3f} "
+                     f"({o['pii_ratio_min']:.3f}-{o['pii_ratio_max']:.3f}) over {len(strong)} strong points; "
+                     f"fit D = {o['fit_slope']:.3f} x B {o['fit_offset_mj_cm2']:+.4f} mJ/cm2 (offset "
+                     f"{o['fit_offset_pct_of_peak']:+.1f} % of peak); map shape worst "
+                     f"{o['shape_worst_pct_of_peak']:+.1f} % of peak over {len(common)} points")
+    return out, lines
 
 
 def burst_edges(t_us: np.ndarray, x: np.ndarray, bin_us: float) -> list[tuple[float, float]]:
@@ -2120,15 +2386,30 @@ def step_maps(parts, args, step: Step):
     ctx = Ctx(soniq, tx, args, preset, v_per_mpa, step)
     st = session_state(Path(args.session))
     plan = load_plan(args)
+    if args.mode == "soniq":
+        return _maps_soniq(ctx, args, step, plan, st)
     d = plan["pulse_us"]
     train = args.mode == "train"
+    free = args.mode == "free"  # the train free-running, one record per point (compare B, 15-16 Dec)
     if train and not st.get("train_check_ok") and not args.fake:
-        raise SystemExit("maps --mode train needs a passed `train` step in this session (or use --mode focus)")
-    ctx.set_averages(args.map_averages)
+        raise SystemExit("maps --mode train needs a passed `train` step in this session (or use --mode free)")
+    if free:
+        if args.map_averages > 1:
+            raise SystemExit("maps --mode free takes one record per point; --map-averages must be 1")
+        check_free_train(preset, ctx.voltage, d, args.free_train_interval_ms, args.free_train_duty_ok)
+        ctx.set_averages(1, gated=False)
+    else:
+        ctx.set_averages(args.map_averages)
+    peaks_path = Path(args.session) / "peaks" / "peaks.json"
+    peaks = [r for r in json.loads(peaks_path.read_text()) if r["focus"] in args.foci_list] \
+        if free and peaks_path.exists() else []
+    if free and not peaks:
+        logger.warning("CHECK: no `peaks` results in this session, so the free-running train's level cannot be "
+                       "checked before each grid")
     grids = [g for g in GRID_ORDER if g in args.grids]
     foci = args.foci_list
     zp = st.get("z_peak_mm")
-    k0 = None if train else foci[0]
+    k0 = None if train or free else foci[0]
     n_pts = n_short = n_none = 0
     for g in grids:
         for p in grid_points(g, plan, zp if zp is not None else 35.0):
@@ -2145,18 +2426,20 @@ def step_maps(parts, args, step: Step):
                        "window reading stands in (marked 'emission'; pickup and echo uncertainty: see `pickup`, "
                        "emission vs clean %s)", n_none, ctx.start_margin_us,
                        "within limits" if st.get("pickup_ok") else "NOT within 2 %")
-    n_rec = n_pts * (1 if train else len(foci))
+    n_rec = n_pts * (1 if train or free else len(foci))
     by_n = {int(k): v for k, v in (st.get("seconds_per_record_by_averages") or {}).items()}
     sps = (st.get("seconds_per_train_record") if train else by_n.get(ctx.averages)) or \
         (float(st.get("seconds_per_record") or SECONDS_PER_RECORD) + ctx.fire_period_s())
     sps = float(sps) + 2.5  # + the move and analysis (bench, 14 Dec: 7.6 s a point against 4.7 s a record)
+    if free:
+        sps = FREE_POINT_S
     logger.info("maps (%s mode, %d averages): %s, %s; %d points (%d with a 1-3 cycle clean window), about %d "
                 "records, about %.1f h", args.mode, ctx.averages, ", ".join(grids),
-                "all foci per record" if train else f"{len(foci)} foci", n_pts, n_short, n_rec, n_rec * sps / 3600)
+                "all foci per record" if train or free else f"{len(foci)} foci", n_pts, n_short, n_rec, n_rec * sps / 3600)
     if args.estimate_only:
         return
     step.json("plan.json", plan)
-    keep_every = args.keep_every if args.keep_every is not None else (20 if train else 1)
+    keep_every = args.keep_every if args.keep_every is not None else (20 if train or free else 1)
     for g in grids:
         if g == "zpeak":
             if zp is None:
@@ -2165,52 +2448,340 @@ def step_maps(parts, args, step: Step):
                 update_session(Path(args.session), z_peak_mm=zp)
             logger.info("maps: z_peak plane at z = %.1f mm", zp)
         pts = grid_points(g, plan, zp)
-        prepare_record(ctx, duration_us=d, z_max_mm=max(p["z"] for p in pts), train=train)
-        for k in ([None] if train else foci):
-            stem = f"{g}_train" if train else f"{g}_f{k:02d}"
-            csv_path = step.path / f"{stem}.csv"
-            if args.redo and csv_path.exists():
-                csv_path.unlink()
-            done = {int(r["point"]) for r in read_csv(csv_path)} if csv_path.exists() else set()
-            todo = [(i, p) for i, p in enumerate(pts) if i not in done and p["z"] >= MIN_Z_MM]
-            if not todo:
-                logger.info("maps: %s already complete (%d points)", stem, len(pts))
-                continue
-            logger.info("maps: %s: %d of %d points to take", stem, len(todo), len(pts))
+        z_max = max([p["z"] for p in pts] + [r["z_mm"] for r in peaks])
+        if free:
+            prepare_record(ctx, duration_us=d, z_max_mm=z_max, slots=preset.n_foci + 1,
+                           interval_ms=args.free_train_interval_ms)
+            hv_idle = tx.hv_reading()
+            tx.run_free_train(preset, voltage=ctx.voltage, duration_us=d, interval_ms=args.free_train_interval_ms,
+                              duty_ok=args.free_train_duty_ok)
+            ctx.free_running = True
+            logger.info("maps: %s: the train free-running; HV %.2f V before it started (set %.2f V)", g, hv_idle,
+                        ctx.voltage)
+        else:
+            prepare_record(ctx, duration_us=d, z_max_mm=z_max, train=train)
+        try:
+            if free and peaks:
+                # 15 Dec: one free-running map read a quarter of the level everywhere, for no reason
+                # found since. Before each grid, read each focus at its own peak and compare with `peaks`.
+                chk = []
+                for r in peaks:
+                    pos = {"x": r["x_mm"], "y": r["y_mm"], "z": r["z_mm"]}
+                    soniq.move_abs(**pos)
+                    got, _ = take_free_point(ctx, pos, d, [r["focus"]], interval_ms=args.free_train_interval_ms,
+                                             base={"label": f"{g}_check", "grid": g}, keep=False)
+                    ratio = got[0]["pnp_mpa"] / r["pnp_mpa"] if got else float("nan")
+                    chk.append({"grid": g, "focus": r["focus"], "peaks_pnp_mpa": r["pnp_mpa"],
+                                "free_pnp_mpa": got[0]["pnp_mpa"] if got else float("nan"), "ratio": ratio,
+                                "hv_v": got[0]["hv_v"] if got else float("nan")})
+                write_csv(step.path / "free_check.csv", chk, append=True)
+                ratios = np.array([c["ratio"] for c in chk], float)
+                med = float(np.nanmedian(ratios)) if np.isfinite(ratios).any() else float("nan")
+                off = [c["focus"] for c in chk if not abs(c["ratio"] - 1) <= FREE_CHECK_TOL]
+                logger.info("maps: %s: free-running train against `peaks` at each focus's peak: median ratio %.3f "
+                            "(range %.3f-%.3f)", g, med, np.nanmin(ratios), np.nanmax(ratios))
+                if not abs(med - 1) <= FREE_CHECK_TOL:
+                    raise SystemExit(f"STOPPED: the free-running train reads {med:.2f} x the `peaks` level at the "
+                                     f"foci's peaks (limit +/-{100 * FREE_CHECK_TOL:.0f} %); see "
+                                     "maps/free_check.csv and the HV in the log. Rerun maps to resume.")
+                if off:
+                    logger.warning("CHECK: maps: %s: foci %s read more than %.0f %% off their `peaks` level", g,
+                                   off, 100 * FREE_CHECK_TOL)
+            for k in ([None] if train or free else foci):
+                _map_grid(ctx, step, args, g, k, pts, d, free, keep_every)
+        finally:
+            if free:
+                tx.stop()
+                ctx.free_running = False
+                ctx.loaded = None
+                logger.info("maps: %s: HV %.2f V after the train stopped", g, tx.hv_reading())
+
+
+def soniq_scans(name: str, plan: dict, z_peak: float | None, reach: dict | None = None) -> list[dict]:
+    """SONIQ 2D scans covering one grid of the plan: axial grids are one z by lateral scan; planes a
+    coarse scan of the whole square (its points inside the fine square dropped) and a fine one. The
+    coarse scan stops at the last step inside the stage's reach on each side (``reach``)."""
+    reach = reach or STAGE_REACH_MM
+
+    def n(lo, hi, step):
+        return int(round((hi - lo) / step)) + 1
+
+    def side(ax, half, step):  # -half..half on the step grid, cut back to the stage's reach
+        lo = -half + step * math.ceil((max(-half, reach[ax][0]) + half) / step - 1e-9)
+        hi = half - step * math.ceil((half - min(half, reach[ax][1])) / step - 1e-9)
+        return (round(lo, 4), round(hi, 4))
+
+    if name in ("axial_xz", "axial_yz"):
+        g = plan["axial"]
+        lat, (z0, z1) = g["lateral_half_mm"], (max(g["z_from_mm"], MIN_Z_MM), g["z_to_mm"])
+        z1 = z0 + (n(z0, z1, g["z_step_mm"]) - 1) * g["z_step_mm"]
+        a2, fixed = ("x", {"y": 0.0}) if name == "axial_xz" else ("y", {"x": 0.0})
+        return [{"tag": "scan", "a1": "z", "r1": (z0, z1), "n1": n(z0, z1, g["z_step_mm"]), "a2": a2,
+                 "r2": (-lat, lat), "n2": n(-lat, lat, g["lateral_step_mm"]), "fixed": fixed, "keep": None}]
+    if name == "zpeak":
+        if z_peak is None:
+            raise ValueError("the z_peak plane needs the axial grids first")
+        g, z = plan["zpeak"], round(float(z_peak), 1)
+    elif name in ("plane11", "post"):
+        g, z = plan[name], plan[name]["z_mm"]
+    else:
+        raise ValueError(name)
+    o, i, st = g["outer_half_mm"], g["inner_half_mm"], g["outer_step_mm"]
+    rx, ry = side("x", o, st), side("y", o, st)
+    return [{"tag": "coarse", "a1": "x", "r1": rx, "n1": n(*rx, st), "a2": "y",
+             "r2": ry, "n2": n(*ry, st), "fixed": {"z": float(z)}, "keep": i + 1e-6},
+            {"tag": "fine", "a1": "x", "r1": (-i, i), "n1": n(-i, i, g["inner_step_mm"]), "a2": "y",
+             "r2": (-i, i), "n2": n(-i, i, g["inner_step_mm"]), "fixed": {"z": float(z)}, "keep": None}]
+
+
+def _maps_soniq(ctx: Ctx, args, step: Step, plan: dict, st: dict) -> None:
+    """maps --mode soniq: per grid, the whole train free-running with one train per 20 ms record
+    (compare D), the scope ranged once at the foci's peaks and held, then SONIQ's own 2D scans,
+    which integrate each point's record (PII per train = the sum over the foci of I_PA x the pulse).
+    A few points per grid are read one record at a time (compare B) as a check on the scan.
+    Writes <grid>_soniq.csv (one row per point) and the .snq files; a grid with its csv is done."""
+    soniq, tx, preset = ctx.soniq, ctx.tx, ctx.preset
+    n = preset.n_foci
+    iv = args.d_interval_ms
+    d = args.d_cycles * 1000.0 / preset.frequency_khz
+    check_free_train(preset, ctx.voltage, d, iv, args.free_train_duty_ok)
+    ctx.set_averages(1, gated=False)
+    peaks_path = Path(args.session) / "peaks" / "peaks.json"
+    peaks = [r for r in json.loads(peaks_path.read_text()) if r["focus"] in args.foci_list] \
+        if peaks_path.exists() else []
+    if not peaks:
+        logger.warning("CHECK: no `peaks` results in this session: each grid is ranged at its centre only, and the "
+                       "train's level is not checked against them")
+    grids = [g for g in GRID_ORDER if g in args.grids]
+    zp = st.get("z_peak_mm")
+    n_pts = sum(sc["n1"] * sc["n2"] for g in grids for sc in soniq_scans(g, plan, zp if zp is not None else 35.0))
+    logger.info("maps (soniq mode: the train free-running at %.3f ms, %d cycles; SONIQ's own 2D scans): %s; about "
+                "%d points, about %.1f h", iv, args.d_cycles, ", ".join(grids), n_pts,
+                (n_pts * SONIQ_POINT_S + len(grids) * (len(peaks) + 2) * FREE_POINT_S) / 3600)
+    if args.estimate_only:
+        return
+    step.json("plan.json", plan)
+    for g in grids:
+        check_abort()
+        out_csv = step.path / f"{g}_soniq.csv"
+        if out_csv.exists() and not args.redo:
+            done_pts = sum(sc["n1"] * sc["n2"] for sc in soniq_scans(g, plan, zp if zp is not None else 35.0))
+            logger.info("maps: %s already complete (%d points)", g, done_pts)
+            continue
+        if g == "zpeak" and zp is None:
+            from openlifu_verification import ver14_analysis as va
+            zp = va.z_peak_from_axial(step.path, preset, st)
+            update_session(Path(args.session), z_peak_mm=zp)
+            logger.info("maps: z_peak plane at z = %.1f mm", zp)
+        scans = soniq_scans(g, plan, zp)
+        for sc in scans:
+            for ax, r in ((sc["a1"], sc["r1"]), (sc["a2"], sc["r2"])):
+                if ax in STAGE_REACH_MM and (min(r) < STAGE_REACH_MM[ax][0] - 1e-6 or max(r) > STAGE_REACH_MM[ax][1] + 1e-6):
+                    raise SystemExit(f"maps: {g} {sc['tag']} scan would take {ax} to {min(r):g}..{max(r):g} mm, past the "
+                                     f"stage's reach {STAGE_REACH_MM[ax]}; shrink the plan (--plan)")
+            if sc["tag"] == "coarse":
+                logger.info("maps: %s: coarse plane covers x %g..%g, y %g..%g mm (the plan asks +/-%g; the stage "
+                            "reaches x %g..%g, y %g..%g)", g, *sc["r1"], *sc["r2"], plan[g]["outer_half_mm"],
+                            *STAGE_REACH_MM["x"], *STAGE_REACH_MM["y"])
+        zs = [z for sc in scans for z in ((sc["r1"] if sc["a1"] == "z" else ()) + (sc["fixed"].get("z"),)) if z]
+        centre = {"x": 0.0, "y": 0.0, "z": float(np.mean(zs))}
+        prepare_record(ctx, duration_us=d, z_max_mm=max(zs + [r["z_mm"] for r in peaks]), slots=n + 1, interval_ms=iv)
+        tb = float(soniq.call("GetScopeTimebase"))
+        end_us = float(soniq.call("GetScopeDelay")) + 9 * tb - args.transmit_delay_us
+        trains = sum(1 for k in range(2 * (n + 1)) if k * iv * 1e3 + d <= end_us) / (n + 1)
+        if tb > D_MAX_TIMEBASE_US or abs(trains - round(trains)) > 1e-6:
+            raise SystemExit(f"maps: the record ({tb:g} us/div) holds {trains:.2f} trains at {iv:g} ms; it must hold "
+                             f"whole trains at {D_MAX_TIMEBASE_US:g} us/div or less (--d-interval-ms 20/17)")
+        prf = (preset.pulse_length_us / d) / (trains * n * preset.pulse_interval_ms * 1e-3)
+        soniq.call("SetXdcrPRFHz", prf)
+        hv_idle = tx.hv_reading()
+        tx.run_free_train(preset, voltage=ctx.voltage, duration_us=d, interval_ms=iv, duty_ok=args.free_train_duty_ok)
+        ctx.free_running = True
+        logger.info("maps: %s: the train free-running; HV %.2f V before it started (set %.2f V)", g, hv_idle,
+                    ctx.voltage)
+        step.records, step.meta = [], []
+        t_grid = time.perf_counter()
+        try:
+            # Range once: at each focus's peak (and the grid's centre), the range the strongest record needs,
+            # held through the scans (SONIQ's own autoscale stays off). The same records check the level.
             ctx.vdiv = args.vdiv
             ctx.set_vdiv(ctx.vdiv)
-            t0, buf, n_done = time.perf_counter(), [], 0
-            t_move = t_rec = 0.0
-            step.records, step.meta = [], []
-            for i, p in todo:
-                if ABORT.is_set():
-                    write_csv(csv_path, buf, append=True)  # keep the points taken; a rerun resumes after them
-                    buf = []
-                    check_abort()
-                tm = time.perf_counter()
-                soniq.move_abs(**p)
-                t_move += time.perf_counter() - tm
-                keep = keep_every > 0 and i % keep_every == 0
-                extra = {"grid": g, "point": i}
-                rows = take_point(ctx, k, p, duration_us=d, label=g, keep=keep, extra=extra)
-                t_rec += float(rows[0]["record_s"]) if rows else 0.0
-                buf += rows
-                n_done += 1
-                if len(buf) >= 50 * (preset.n_foci if train else 1):
-                    write_csv(csv_path, buf, append=True)
-                    buf = []
-                if n_done % 100 == 0:
-                    el = time.perf_counter() - t0
-                    logger.info("maps: %s: %d/%d points, %.1f min left; per point %.2f s: move %.2f, arm to record and "
-                                "fetch %.2f, analysis %.2f", stem, n_done, len(todo),
-                                el / n_done * (len(todo) - n_done) / 60, el / n_done, t_move / n_done,
-                                t_rec / n_done, (el - t_move - t_rec) / n_done)
-            write_csv(csv_path, buf, append=True)
+            vd, chk, ref_before = [], [], {}
+            for r in peaks + [None]:
+                pos = centre if r is None else {"x": r["x_mm"], "y": r["y_mm"], "z": r["z_mm"]}
+                soniq.move_abs(**pos)
+                got, _ = take_free_point(ctx, pos, d, list(range(1, n + 1)), interval_ms=iv,
+                                         base={"label": f"{g}_range", "grid": g}, keep=True)
+                vd += [x["vdiv"] for x in got]
+                if r is None:  # the grid's centre: the reference point, read again after the scans
+                    ref_before = {x["focus"]: x["pnp_mpa"] for x in got}
+                if r is not None:
+                    x = next((x for x in got if x["focus"] == r["focus"]), None)
+                    ratio = x["pnp_mpa"] / r["pnp_mpa"] if x else float("nan")
+                    chk.append({"grid": g, "focus": r["focus"], "peaks_pnp_mpa": r["pnp_mpa"],
+                                "free_pnp_mpa": x["pnp_mpa"] if x else float("nan"), "ratio": ratio,
+                                "hv_v": x["hv_v"] if x else float("nan")})
+            if chk:
+                write_csv(step.path / "free_check.csv", chk, append=True)
+                ratios = np.array([c["ratio"] for c in chk], float)
+                med = float(np.nanmedian(ratios)) if np.isfinite(ratios).any() else float("nan")
+                logger.info("maps: %s: free-running train against `peaks` at each focus's peak: median ratio %.3f "
+                            "(range %.3f-%.3f)", g, med, np.nanmin(ratios), np.nanmax(ratios))
+                if not abs(med - 1) <= FREE_CHECK_TOL:
+                    raise SystemExit(f"STOPPED: the free-running train reads {med:.2f} x the `peaks` level at the "
+                                     f"foci's peaks (limit +/-{100 * FREE_CHECK_TOL:.0f} %); see "
+                                     "maps/free_check.csv and the HV in the log. Rerun maps to resume.")
+            ctx.vdiv = max(vd) if vd else ctx.vdiv
+            ctx.set_vdiv(ctx.vdiv)
+            fetch_points = int(soniq.call("GetScopePoints"))
+            if args.d_points:  # SONIQ's own scans read larger records safely; the spot checks below may not
+                soniq.call("SetScopePoints", int(args.d_points[0]))
+            logger.info("maps: %s: scope held at %.3g V/div (the strongest record above), %d points per record; "
+                        "SONIQ PRF %.2f Hz", g, ctx.vdiv, int(soniq.call("GetScopePoints")), prf)
+            rows = []
+            for sc in scans:
+                check_abort()  # a SONIQ scan runs for minutes and is not interrupted
+                start = {sc["a1"]: sc["r1"][0], sc["a2"]: sc["r2"][0], **sc["fixed"]}
+                soniq.move_abs(**start)
+                hv = tx.hv_reading()
+                t0 = time.perf_counter()
+                scan = soniq.scan_2d(first_axis=sc["a1"], first_mm=sc["r1"], first_points=sc["n1"],
+                                     second_axis=sc["a2"], second_mm=sc["r2"], second_points=sc["n2"],
+                                     params=(PARAM_PNP, PARAM_PPP, PARAM_PII), record_waveforms=False)
+                dt = time.perf_counter() - t0
+                logger.info("maps: %s %s scan: %d points in %.1f min", g, sc["tag"], sc["n1"] * sc["n2"], dt / 60)
+                path = (step.path / f"{g}_{sc['tag']}.snq").resolve()
+                try:
+                    soniq.save_as(str(path))
+                except SoniqError as e:
+                    logger.error("SONIQ could not save scan %s %s (%s)", g, sc["tag"], e)
+                gr = scan["grids"]
+                for a, u in enumerate(scan["first_mm"]):
+                    for b, w in enumerate(scan["second_mm"]):
+                        pos = {sc["a1"]: round(float(u), 4), sc["a2"]: round(float(w), 4), **sc["fixed"]}
+                        if sc["keep"] is not None and max(abs(pos["x"]), abs(pos["y"])) <= sc["keep"]:
+                            continue  # inside the fine scan
+                        pii = float(gr[PARAM_PII][a, b])
+                        rows.append({"grid": g, "scan": sc["tag"], "x_mm": pos["x"], "y_mm": pos["y"],
+                                     "z_mm": pos["z"], "pii_mj_cm2": pii, "trains_in_record": trains, "pulse_us": d,
+                                     "ipa_sum_w_cm2": pii / trains / (d * 1e-3),
+                                     "soniq_pnp_mpa": float(gr[PARAM_PNP][a, b]),
+                                     "soniq_ppp_mpa": float(gr[PARAM_PPP][a, b]), "vdiv": ctx.vdiv,
+                                     "interval_ms": iv, "hv_v": hv, "soniq_file": path.name})
+                logger.info("maps: %s %s: %d x %d points in %.1f s (%.2f s per point)", g, sc["tag"], sc["n1"],
+                            sc["n2"], dt, dt / (sc["n1"] * sc["n2"]))
+            soniq.call("SetScopePoints", fetch_points)
+            # Reference point: the grid's centre again, against its reading before the scans. A level
+            # change between the two (a bubble on the hydrophone, a drive or scaling change: 14 Dec lost
+            # 13.8 dB partway through a map) stops the grid before its results are saved.
+            soniq.move_abs(**centre)
+            got, _ = take_free_point(ctx, centre, d, list(range(1, n + 1)), interval_ms=iv,
+                                     base={"label": f"{g}_ref", "grid": g}, keep=True)
+            ref = [{"grid": g, "focus": x["focus"], "before_pnp_mpa": ref_before.get(x["focus"], float("nan")),
+                    "after_pnp_mpa": x["pnp_mpa"], "hv_v": x["hv_v"]} for x in got]
+            for x in ref:
+                x["change_db"] = 20 * np.log10(x["after_pnp_mpa"] / x["before_pnp_mpa"]) \
+                    if x["before_pnp_mpa"] > 0 and x["after_pnp_mpa"] > 0 else float("nan")
+            write_csv(step.path / "ref_check.csv", ref, append=True)
+            ch = np.array([x["change_db"] for x in ref], float)
+            ref_db = float(np.nanmedian(ch)) if np.isfinite(ch).any() else float("nan")
+            logger.info("maps: %s: reference point (grid centre) after the scans against before: median %+.2f dB "
+                        "(range %+.2f to %+.2f)", g, ref_db, np.nanmin(ch), np.nanmax(ch))
+            if not abs(ref_db) <= REF_TOL_DB:
+                write_csv(step.path / f"{g}_soniq_rejected.csv", rows)
+                raise SystemExit(f"STOPPED: maps: {g}: the reference point reads {ref_db:+.2f} dB after the scans against "
+                                 f"before them (limit +/-{REF_TOL_DB:g} dB): the measuring chain changed during the "
+                                 f"map. Check the hydrophone for bubbles and the drive, then rerun maps to retake "
+                                 f"{g} (its points are in {g}_soniq_rejected.csv).")
+            # Spot checks: the scan's peak and points spread down to a quarter of it, each read as one
+            # record and split per focus (compare B), summed over the foci against the scan.
+            strong = sorted((r for r in rows if np.isfinite(r["ipa_sum_w_cm2"])), key=lambda r: -r["ipa_sum_w_cm2"])
+            strong = [r for r in strong if r["ipa_sum_w_cm2"] >= 0.25 * strong[0]["ipa_sum_w_cm2"]] if strong else []
+            idx = sorted({int(round(v)) for v in np.linspace(0, len(strong) - 1, min(args.d_spot_points, len(strong)))})
+            spots = []
+            for r in (strong[i] for i in idx):
+                pos = {"x": r["x_mm"], "y": r["y_mm"], "z": r["z_mm"]}
+                soniq.move_abs(**pos)
+                got, _ = take_free_point(ctx, pos, d, list(range(1, n + 1)), interval_ms=iv,
+                                         base={"label": f"{g}_spot", "grid": g}, keep=True)
+                ipa = [x["ipa_w_cm2"] for x in got if np.isfinite(x["ipa_w_cm2"])]
+                one = float(np.sum(ipa)) if len(ipa) == n else float("nan")
+                spots.append({"grid": g, "x_mm": pos["x"], "y_mm": pos["y"], "z_mm": pos["z"],
+                              "scan_ipa_sum_w_cm2": r["ipa_sum_w_cm2"], "record_ipa_sum_w_cm2": one,
+                              "ratio": r["ipa_sum_w_cm2"] / one if one > 0 else float("nan")})
+            if spots:
+                write_csv(step.path / "spot_check.csv", spots, append=True)
+                ratios = np.array([sp["ratio"] for sp in spots], float)
+                med = float(np.nanmedian(ratios)) if np.isfinite(ratios).any() else float("nan")
+                logger.info("maps: %s: scan against single records at %d points: median %.3f (range %.3f-%.3f)", g,
+                            len(spots), med, np.nanmin(ratios), np.nanmax(ratios))
+                if not abs(med - 1) <= D_SPOT_TOL:
+                    logger.error("CHECK: maps: %s: the scan reads %.3f x the single records (limit +/-%.0f %%); see "
+                                 "maps/spot_check.csv", g, med, 100 * D_SPOT_TOL)
+            write_csv(out_csv, rows)
+            logger.info("maps: %s: %d points in %.1f min", g, len(rows), (time.perf_counter() - t_grid) / 60)
+        finally:
+            tx.stop()
+            ctx.free_running = False
+            ctx.loaded = None
+            logger.info("maps: %s: HV %.2f V after the train stopped", g, tx.hv_reading())
             if step.records:
-                n = len(list(step.path.glob(f"{stem}_records*.npz")))
-                save_records(step.path / f"{stem}_records{n:02d}.npz", step.records, step.meta)
+                save_records(step.path / f"{g}_soniq_records.npz", step.records, step.meta)
             step.records, step.meta, step.rows = [], [], []
-            logger.info("maps: %s: %d points in %.1f min", stem, n_done, (time.perf_counter() - t0) / 60)
+
+
+def _map_grid(ctx: Ctx, step: Step, args, g: str, k, pts: list, d: float, free: bool, keep_every: int) -> None:
+    """Take one grid's remaining points for focus k (None: every focus per record), appending to its csv."""
+    soniq, preset = ctx.soniq, ctx.preset
+    stem = f"{g}_train" if k is None else f"{g}_f{k:02d}"
+    csv_path = step.path / f"{stem}.csv"
+    if args.redo and csv_path.exists():
+        csv_path.unlink()
+    done = {int(r["point"]) for r in read_csv(csv_path)} if csv_path.exists() else set()
+    todo = [(i, p) for i, p in enumerate(pts) if i not in done and p["z"] >= MIN_Z_MM]
+    if not todo:
+        logger.info("maps: %s already complete", stem)
+        return
+    logger.info("maps: %s: %d of %d points to take", stem, len(todo), len(pts))
+    ctx.vdiv = args.vdiv
+    ctx.set_vdiv(ctx.vdiv)
+    t0, buf, n_done = time.perf_counter(), [], 0
+    t_move = t_rec = 0.0
+    step.records, step.meta = [], []
+    for i, p in todo:
+        if ABORT.is_set() or (_stop_file is not None and _stop_file.exists()):
+            write_csv(csv_path, buf, append=True)  # keep the points taken; a rerun resumes after them
+            buf = []
+            check_abort()
+        tm = time.perf_counter()
+        soniq.move_abs(**p)
+        t_move += time.perf_counter() - tm
+        keep = keep_every > 0 and i % keep_every == 0
+        extra = {"grid": g, "point": i}
+        if free:
+            rows, _ = take_free_point(ctx, p, d, list(range(1, preset.n_foci + 1)),
+                                      interval_ms=args.free_train_interval_ms,
+                                      base={"label": g, **extra}, keep=keep)
+        else:
+            rows = take_point(ctx, k, p, duration_us=d, label=g, keep=keep, extra=extra)
+        t_rec += float(rows[0]["record_s"]) if rows else 0.0
+        buf += rows
+        n_done += 1
+        if len(buf) >= 50 * (preset.n_foci if k is None else 1):
+            write_csv(csv_path, buf, append=True)
+            buf = []
+        if n_done % 100 == 0:
+            el = time.perf_counter() - t0
+            logger.info("maps: %s: %d/%d points, %.1f min left; per point %.2f s: move %.2f, arm to record and "
+                        "fetch %.2f, analysis %.2f", stem, n_done, len(todo),
+                        el / n_done * (len(todo) - n_done) / 60, el / n_done, t_move / n_done,
+                        t_rec / n_done, (el - t_move - t_rec) / n_done)
+    write_csv(csv_path, buf, append=True)
+    if step.records:
+        n = len(list(step.path.glob(f"{stem}_records*.npz")))
+        save_records(step.path / f"{stem}_records{n:02d}.npz", step.records, step.meta)
+    step.records, step.meta, step.rows = [], [], []
+    logger.info("maps: %s: %d points in %.1f min", stem, n_done, (time.perf_counter() - t0) / 60)
 
 
 def load_plan(args) -> dict:
@@ -2270,9 +2841,69 @@ def import_method(session: Path, method_dir: Path) -> None:
                 method_dir, m["clean_start_margin_us"], m.get("emission_window_spread_pct"), m["shortfall_us"])
 
 
-def run_all(argv: list[str], args) -> None:
-    """The VER-14 test on one unit: every per-unit step in order, stopping on a failed set-up check."""
+CONNECTION_LOST_EXIT = 75  # a step's exit code when SONIQ's connection was lost: `run` tries it again
+RUN_RETRIES = 2            # times `run` repeats a step that lost the connection
+RUN_RETRY_WAIT_S = 10.0
+RUN_STOPPED = ("If SONIQ is still open, run the same command again: finished steps and maps are kept. If SONIQ closed or "
+               "was restarted, its position zero may be lost: set 14 bits in its oscilloscope dialog, check the "
+               "position it shows, and run with a new --session name")
+
+
+def _step_process(name: str, rest: list[str]) -> int:
+    """One step as its own program, so it gets a fresh SONIQ DLL. Returns its exit code. Ctrl+C reaches
+    the step too; wait for it to switch the transmitter off instead of killing it."""
+    proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), name, *rest])
+    stopped = False
+    while True:
+        try:
+            code = proc.wait()
+            break
+        except KeyboardInterrupt:
+            stopped = True
+    if stopped:
+        raise KeyboardInterrupt
+    return code
+
+
+def _run_step(name: str, rest: list[str], own_process: bool) -> None:
+    """One step of `run`, repeated if SONIQ's connection was lost."""
+    for left in range(RUN_RETRIES, -1, -1):
+        if own_process:
+            code = _step_process(name, rest)
+            if code == 0:
+                return
+            if code == STOPPED_EXIT:
+                raise RunAborted(f"stopped by the operator in `{name}`")
+            if code != CONNECTION_LOST_EXIT:
+                raise SystemExit(f"run stopped in `{name}` (see the message above). {RUN_STOPPED}")
+        else:
+            try:
+                main([name, *rest])
+                return
+            except SoniqConnectionLost as e:
+                logger.error("%s", e)
+        if left:
+            logger.warning("run: SONIQ's connection was lost in `%s`; trying the step again in %g s (%d more after "
+                           "that)", name, RUN_RETRY_WAIT_S, left - 1)
+            time.sleep(RUN_RETRY_WAIT_S)
+    raise SystemExit(f"run stopped in `{name}`: SONIQ's connection was lost {RUN_RETRIES + 1} times. {RUN_STOPPED}")
+
+
+def run_all(argv: list[str], args, *, own_process: bool = False) -> None:
+    """The VER-14 test on one unit: every per-unit step in order, stopping on a failed set-up check.
+    From the command line each step is its own program (``own_process``); the GUI and the tests run them
+    in this one."""
     session = Path(args.session)
+    (session / STOP_FILE_NAME).unlink(missing_ok=True)  # an old request does not stop a new run
+    if args.mode in ("free", "soniq") and not args.free_train_duty_ok:
+        n = 16
+        d, iv = ((load_plan(args)["pulse_us"], args.free_train_interval_ms) if args.mode == "free" else
+                 (args.d_cycles * 1000.0 / 400.0, args.d_interval_ms))
+        duty = n * d / ((n + 1) * iv * 1e3)
+        if duty > FREE_TRAIN_DUTY + 1e-9:
+            raise SystemExit(f"run: maps --mode {args.mode} runs the train at {100 * duty:.1f} % duty, above "
+                             f"the {100 * FREE_TRAIN_DUTY:.1f} % agreed for it. Add --free-train-duty-ok "
+                             "(or choose --mode train)")
     rest, skip = [], False
     for i, a in enumerate(argv):
         if skip:
@@ -2293,7 +2924,7 @@ def run_all(argv: list[str], args) -> None:
             logger.info("run: %s already done in this session; skipped", name)
         else:
             logger.info("run: ---- %s", name)
-            main([name, *rest])
+            _run_step(name, rest, own_process)
         st = session_state(session)
         if name == "session":
             if args.method_session:
@@ -2325,6 +2956,9 @@ def build_parser():
     p.add_argument("--coupling", default="DC 1M")
     p.add_argument("--vdiv", type=float, default=0.05, help="starting V/div (auto-ranged)")
     p.add_argument("--no-autorange-down", dest="autorange_down", action="store_false")
+    p.add_argument("--search-mode", choices=["soniq", "points"], default="soniq",
+                   help="align/peaks line searches: soniq (default), one focus free-running while SONIQ scans each "
+                        "line; points, each point fired and recorded")
     p.add_argument("--trigger-source", default=None)
     p.add_argument("--trigger-level-v", type=float, default=None)
     p.add_argument("--arm-delay-s", type=float, default=1.0)
@@ -2335,7 +2969,8 @@ def build_parser():
     g.add_argument("--water-temp-c", type=float, default=None)
     g.add_argument("--water-do-mg-l", type=float, default=None)
     g = p.add_argument_group("depth")
-    g.add_argument("--depths", type=float, nargs="+", default=[30.0, 40.0, 50.0])
+    g.add_argument("--depths", type=float, nargs="+", default=[30.0, 40.0, 50.0],
+                   help="distances from the face, mm; reached after a rough-in where the hydrophone is")
     g.add_argument("--depth-voltage", type=float, default=30.0)
     g.add_argument("--depth-duration-us", type=float, default=8.0)
     g.add_argument("--depth-vdiv", type=float, default=0.005)
@@ -2376,6 +3011,10 @@ def build_parser():
                    help="band-passes to try, MHz; the first is the reporting band")
     g.add_argument("--pk-max-groups", type=int, default=8, help="disjoint groups per number averaged")
     g.add_argument("--pk-tolerance-pct", type=float, default=2.0)
+    g.add_argument("--fake-start-z-mm", type=float, default=None,
+                   help="--fake only: where the hydrophone starts, true mm from the face (default 45)")
+    g.add_argument("--fake-z-label-off-mm", type=float, default=None,
+                   help="--fake only: how far SONIQ's z label is from the true distance (default 0.4)")
     g.add_argument("--fake-droop-pct-per-ms", type=float, default=0.0,
                    help="--fake only: I_PA falls this much per ms through each pulse")
     g = p.add_argument_group("align, pulse, train, peaks")
@@ -2402,7 +3041,12 @@ def build_parser():
     g.add_argument("--peak-repeats", type=int, default=4, help="averaged records at each focus peak")
     g.add_argument("--foci", default="1-16")
     g = p.add_argument_group("maps")
-    g.add_argument("--mode", choices=["train", "focus"], default="train")
+    g.add_argument("--mode", choices=["soniq", "free", "train", "focus"], default="soniq",
+                   help="soniq (default): the train free-running while SONIQ runs its own 2D scans and integrates "
+                        "each point's record (compare D, 18 Dec); free: the train free-running, one record per point; "
+                        "train: the train fired per point; focus: each focus fired per point")
+    g.add_argument("--d-spot-points", type=int, default=5,
+                   help="--mode soniq: points per grid also read one record at a time (compare B) as a check")
     g.add_argument("--plan", default=None, help="JSON overriding parts of the default scan plan")
     g.add_argument("--grids", nargs="+", default=list(GRID_ORDER), choices=list(GRID_ORDER))
     g.add_argument("--redo", action="store_true", help="retake what is already saved")
@@ -2416,7 +3060,16 @@ def build_parser():
     g.add_argument("--timing-spc-train", type=float, default=0.0377,
                    help="samples per carrier cycle over the whole-train record (about 15 kS/s, 30k points)")
     g = p.add_argument_group("compare (map methods A, B, C on a small x-y grid)")
-    g.add_argument("--cmp-methods", nargs="+", default=["A", "B", "C"], choices=["A", "B", "C"])
+    g.add_argument("--cmp-methods", nargs="+", default=["A", "B", "C"], choices=["A", "B", "C", "D"])
+    g.add_argument("--d-points", "--cmp-d-points", type=int, nargs="+", default=None,
+                   help="D (compare): scope points per record, one scan each (default: SONIQ's; maps use the first)")
+    g.add_argument("--d-interval-ms", "--cmp-d-interval-ms", type=float, default=20.0 / 17,
+                   help="D and maps --mode soniq: slot interval; 17 slots must fill SONIQ's 20 ms record (20/17 ms)")
+    g.add_argument("--d-cycles", "--cmp-d-cycles", type=int, default=39,
+                   help="D and maps --mode soniq: cycles per pulse; 39 keeps 16 pulses in 20 ms inside the agreed "
+                        "7.8 %% duty")
+    g.add_argument("--cmp-d-record", type=int, nargs="+", default=[0, 1], choices=[0, 1],
+                   help="D: SONIQ's Record Waveforms off (0) and/or on (1), one scan each")
     g.add_argument("--cmp-half-mm", type=float, default=4.0)
     g.add_argument("--cmp-step-mm", type=float, default=2.0)
     g.add_argument("--cmp-z", type=float, default=None, help="grid depth, mm (default: focus 1's preset depth)")
@@ -2426,7 +3079,7 @@ def build_parser():
     g.add_argument("--free-train-interval-ms", type=float, default=FREE_TRAIN_INTERVAL_MS)
     g.add_argument("--cmp-tag", default="", help="write compare_<tag> instead of compare (keeps earlier runs)")
     g.add_argument("--free-train-duty-ok", action="store_true",
-                   help="allow the free-running train's duty (16 x 100 us per 20.4 ms, 7.8 %%) at the hydrophone")
+                   help="allow a free-running train above the agreed 7.8 %% duty (a shorter interval or longer pulse)")
     g = p.add_argument_group("run")
     g.add_argument("--method-session", default=None,
                    help="method-validation session folder whose acq/rfcheck/pickup/pulse/train results this run uses")
@@ -2439,6 +3092,8 @@ def build_parser():
     g.add_argument("--uncertainty", default=str(ROOT / "docs" / "ver14_uncertainty_budget.json"))
     g.add_argument("--mirror", action="store_true",
                    help="fill foci missing from focus-mode maps from their mirror partner")
+    p.add_argument("--allow-low-bits", action="store_true",
+                   help="keep going when the scope digitizes below 12 bits (otherwise the step stops at its first record)")
     p.add_argument("-v", "--verbose", action="store_true")
     return p
 
@@ -2447,12 +3102,15 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     args.allow_full_drive = True  # VER-14 drives at the preset's own voltage; check_* guard it
     args.foci_list = parse_foci(args.foci)
+    sd.STOP_BELOW_BITS = None if args.allow_low_bits else 12
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     session = Path(args.session)
     session.mkdir(parents=True, exist_ok=True)
+    global _stop_file
+    _stop_file = session / STOP_FILE_NAME
     if args.step == "run":
-        return run_all(list(sys.argv[1:] if argv is None else argv), args)
+        return run_all(list(sys.argv[1:] if argv is None else argv), args, own_process=argv is None)
     if args.step == "analyze":
         from openlifu_verification import ver14_analysis as va
         return va.analyze(session, balance_power_w=args.balance_power_w, spec2_path=args.spec2,
@@ -2502,4 +3160,10 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SoniqConnectionLost as e:
+        logger.error("STOPPED: %s", e)
+        sys.exit(CONNECTION_LOST_EXIT)
+    except RunAborted:
+        sys.exit(STOPPED_EXIT)

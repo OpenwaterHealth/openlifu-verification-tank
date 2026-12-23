@@ -57,6 +57,11 @@ PARAM_PNP = "Peak Negative Pressure"
 PARAM_PPP = "Peak Positive Pressure"
 PARAM_PULSE_AVERAGE = "Pulse Average"
 PARAM_PII = "Pulse Intensity Integral"
+# SONIQ 5.3.7 closed itself three times when about 200,000 points were read back through the DLL
+# (11 Dec, and twice on 18 Dec); 80,000 never troubled it, and its own scans of 208,333 were fine.
+MAX_FETCH_POINTS = 100_000
+# Waits before trying again when a new connection answers with no values.
+RECONNECT_WAITS_S = (2.0, 5.0, 10.0)
 
 _STR_BUF = 1024
 
@@ -221,6 +226,16 @@ class SoniqError(RuntimeError):
     """A SONIQ call failed or returned a result other than Okay."""
 
 
+class SoniqConnectionLost(SoniqError):
+    """SONIQ's DLL is answering with its "no value" numbers: the connection is not a working one."""
+
+
+def _no_value(v) -> bool:
+    """The DLL's answer when it has nothing to say: the largest int or the largest double
+    (bench, 14 and 22 Dec: every reading, from a connection opened 0.2 s after the last closed)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and (v == 2147483647 or abs(v) > 1e300)
+
+
 def _find_dll(path: Optional[str]) -> Path:
     name = "SoniqClient64.dll" if ctypes.sizeof(ctypes.c_void_p) == 8 else "SoniqClient.dll"
     candidates = [Path(path)] if path else [Path(d) / name for d in DEFAULT_DLL_DIRS]
@@ -343,12 +358,39 @@ class SoniqClient:
 
     # -- plumbing ---------------------------------------------------
     def call(self, name: str, *args):
-        return self._exec.submit(lambda: getattr(self.dll, name)(*args)).result()
+        out = self._exec.submit(lambda: getattr(self.dll, name)(*args)).result()
+        if name.startswith("Get") and _no_value(out):
+            raise SoniqConnectionLost(f"SONIQ answered {name} with {out:g}, its \"no value\": the connection to "
+                                      "SONIQ is lost")
+        return out
+
+    def _open(self) -> None:
+        """Open the connection and see that SONIQ answers with real values; if not, close it, wait
+        and open it again."""
+        import time
+        for wait in (*RECONNECT_WAITS_S, None):
+            if not self.call("OpenSoniqConnection", self._host):
+                raise SoniqError(f"OpenSoniqConnection({self._host!r}) failed: is Soniq.exe running "
+                                 "and no other client connected?")
+            try:
+                self.call("GetScopeTimebase")
+                if self.call("GetScopeTriggerMode"):
+                    return
+                bad = "SONIQ gives no trigger mode"
+            except SoniqConnectionLost as e:
+                bad = str(e)
+            self.call("CloseSoniqConnection")
+            if wait is None:
+                raise SoniqConnectionLost(f"{bad}, also after {len(RECONNECT_WAITS_S)} reconnections")
+            logger.warning("%s; connecting again in %g s", bad, wait)
+            time.sleep(wait)
 
     def __enter__(self):
-        if not self.call("OpenSoniqConnection", self._host):
-            raise SoniqError(f"OpenSoniqConnection({self._host!r}) failed: is Soniq.exe running "
-                             "and no other client connected?")
+        try:
+            self._open()
+        except BaseException:
+            self._exec.shutdown(wait=True)
+            raise
         self.axes = Axes(self.call("GetOrientationXAxis"), self.call("GetOrientationYAxis"),
                          self.call("GetOrientationZAxis"))
         self._save_scope_state()
@@ -366,7 +408,7 @@ class SoniqClient:
         """The record SONIQ holds now (from before this connection), if any."""
         def work():
             n = self.dll.GetWaveformPoints()
-            if n <= 0:
+            if not 0 < n <= MAX_FETCH_POINTS:
                 return None
             buf = (ctypes.c_double * n)()
             self.dll.GetWaveformData(buf, n)
@@ -629,6 +671,12 @@ class SoniqClient:
             n = self.dll.GetWaveformPoints()
             if n <= 0:
                 raise SoniqError("SONIQ holds no waveform (0 points): the scope did not trigger")
+            if _no_value(n):
+                raise SoniqConnectionLost("SONIQ answered with no value for its record's length: the connection to "
+                                          "SONIQ is lost")
+            if n > MAX_FETCH_POINTS:
+                raise SoniqError(f"SONIQ holds a {n}-point record; reading back more than {MAX_FETCH_POINTS} "
+                                 "points has crashed SONIQ, so it is not read. Set fewer points per record")
             buf = (ctypes.c_double * n)()
             self.dll.GetWaveformData(buf, n)
             params = {}
@@ -652,8 +700,9 @@ class SoniqClient:
 
     def scan_1d(self, *, axis: str, start_mm: float, end_mm: float, points: int,
                 params=(PARAM_PNP, PARAM_PPP), record_waveforms: bool = True,
-                pause_ms: int = 0) -> dict:
-        """Run SONIQ's own 1D scan and return its parameter columns."""
+                pause_ms: int = 0, real_time_plotting: bool = False) -> dict:
+        """Run SONIQ's own 1D scan and return its parameter columns (positions are SONIQ's labels).
+        A line is a 1D scan: a 2D scan with one point on its second axis is refused (InvalidIncrement)."""
         def work():
             d = self.dll
             d.Set1DScanAxis(self.axes.index(axis))
@@ -663,7 +712,7 @@ class SoniqClient:
             d.Set1DScanPause(int(pause_ms))
             d.Set1DScanAfterScan("GoBack")
             d.Set1DScanAutoScale(False)
-            d.Set1DScanRealTimePlotting(True)
+            d.Set1DScanRealTimePlotting(bool(real_time_plotting))
             d.Set1DScanRecordWaveforms(bool(record_waveforms))
             d.Clear1DScanParameters()
             for p in params:
@@ -1092,6 +1141,12 @@ class FakeSoniq:
             return float(-v.min()) / self.v_per_mpa
         if p == PARAM_PPP:
             return float(v.max()) / self.v_per_mpa
+        if p == PARAM_PII:  # over the whole record, mJ/cm2 (water, 1.48 MRayl)
+            dt_s = 10 * self.scope["tb"] * 1e-6 / v.size
+            # Levelled first: the tank's record carries a DC offset that SONIQ's PII does not show
+            # (bench, 18 Dec: the scan's PII matched the per-focus sum with no offset floor).
+            v = v - np.median(v)
+            return float(np.sum((v / self.v_per_mpa * 1e6) ** 2) / 1.48e6 * dt_s * 0.1)
         raise SoniqError(p)
 
     def SaveFileAs(self, p):  # bench, 8 Dec: a relative path returned 51
@@ -1124,7 +1179,7 @@ class FakeSoniq:
         c["pos"] = np.linspace(c["start"], c["end"], c["points"])
         c["data"] = []
         for x in c["pos"]:
-            self.pos[axis] = x
+            self.pos[axis] = x - self.label_off.get(axis, 0.0)  # positions are labels, as in the 2D scan
             self._record = self._record_now()
             c["data"].append([self.WaveformCalculate(q) for q in c["params"]])
         self.pos[axis] = back
@@ -1160,6 +1215,8 @@ class FakeSoniq:
         if not self.free_running:
             return 36  # ScopeTimedOut: nothing triggers the scope
         a1, a2 = c["a1"], c["a2"]
+        if c["n1"] < 2 or c["n2"] < 2:
+            return 40  # InvalidIncrement: SONIQ refuses a one-point axis (bench, 18 Dec)
         back = dict(self.pos)
         c["p1"] = np.linspace(c["s1"], c["e1"], c["n1"])
         c["p2"] = np.linspace(c["s2"], c["e2"], c["n2"])
@@ -1171,7 +1228,7 @@ class FakeSoniq:
                 self.pos[a2] = w - self.label_off.get(a2, 0.0)
                 self._record = self._record_now()
                 c["records"].append(self._record.copy())
-                data[i, j] = [self.WaveformCalculate(q) if q != PARAM_PII else float("nan") for q in c["params"]]
+                data[i, j] = [self.WaveformCalculate(q) for q in c["params"]]
         self.pos.update(back)
         c["data"] = data
         return 1
