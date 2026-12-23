@@ -668,7 +668,9 @@ def test_run_takes_the_method_results_kept_with_the_code(tmp_path, monkeypatch):
     assert steps == list(v14.RUN_STEPS)
     st = v14.session_state(tmp_path)
     m = json.loads(v14.METHOD_FILE.read_text(encoding="utf-8"))
-    assert {k: st[k] for k in m if k != "source"} == {k: v for k, v in m.items() if k != "source"}
+    kept = set(m) - {"source", "clean_start_margin_us"}
+    assert {k: st[k] for k in kept} == {k: m[k] for k in kept}
+    assert st["clean_start_margin_us"] == 2.0  # `run`'s default, not the 0.5 rfcheck measured
     assert set(m) - {"source"} <= set(v14.METHOD_KEYS)
     assert "development_20261211" in st["method_session"]["path"]
     assert st["method_session"]["train_check_ok"] is True and st["method_session"]["rfcheck_ok"] is False
@@ -677,5 +679,20 @@ def test_run_takes_the_method_results_kept_with_the_code(tmp_path, monkeypatch):
     newer = tmp_path / "newer"
     newer.mkdir()
     v14.update_session(newer, **{**m, "shortfall_us": 1.5})
-    v14.import_method(tmp_path, newer)
-    assert v14.session_state(tmp_path)["shortfall_us"] == 1.5
+    run = ["run", "--session", str(tmp_path), "--preset", str(preset), "--free-train-duty-ok"]
+    v14.main([*run, "--method-session", str(newer)])
+    st = v14.session_state(tmp_path)
+    assert (st["shortfall_us"], st["clean_start_margin_us"]) == (1.5, 2.0)
+    v14.main([*run, "--clean-start-margin-us", "3"])
+    assert v14.session_state(tmp_path)["clean_start_margin_us"] == 3.0
+
+
+def test_timing_fires_the_clinical_sequence_at_15_v():
+    """No separate low-voltage file: only the voltage and its range change."""
+    p = load_preset(None)
+    tp = _script().timing_preset(p)
+    assert (tp.voltage, tp.voltage_range) == (15.0, (15.0, 15.0))
+    assert (tp.sha256, tp.path) == (p.sha256, p.path)
+    assert tp.delays_s is p.delays_s and tp.apodization is p.apodization
+    changed = {k for k in p.data if tp.data[k] != p.data[k]}
+    assert changed == {"voltage", "voltage_range"} and p.voltage == 30.0

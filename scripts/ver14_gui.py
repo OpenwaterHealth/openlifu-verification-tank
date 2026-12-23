@@ -94,7 +94,7 @@ STOPPED_EXIT = 76
 REHEARSAL_ARGS = ["--fake", "--foci", "1-2", "--grids", "axial_xz"]
 
 #: Arguments every run gets, as in the 18 Dec session.
-RUN_DEFAULT_ARGS = ["--align-half-mm", "12", "--clean-start-margin-us", "2"]
+RUN_DEFAULT_ARGS = ["--align-half-mm", "12"]
 
 #: The stages of ``ver14_acoustic.py run`` with their length on the tank (s),
 #: from 18 Dec. Each starts at its ``run: ---- <stage>`` log line. The maps
@@ -115,7 +115,6 @@ MAPS_PHASE = [p.label for p in RUN_PHASES].index("Field maps")
 SETTINGS_ORG = "Openwater"
 SETTINGS_APP = "VER14AcousticGUI"
 KEY_PRESET = "preset_path"
-KEY_TIMING = "timing_preset_path"
 
 DRIVE_NOT_ADJUSTED = "drive not adjusted"
 DRIVE_WARNING = ("Drive not adjusted: this array has no stored sensitivity, so the preset's own "
@@ -142,7 +141,6 @@ class RunForm:
     water_temp_c: str = ""
     water_do_mg_l: str = ""
     preset: str = ""
-    timing_preset: str = ""
     session: str = ""
     rehearsal: bool = False
     array_swapped: bool = False
@@ -207,8 +205,6 @@ def validate(form: RunForm) -> list[str]:
                             "code is for rehearsals only.")
     elif not form.rehearsal:
         problems.append("Choose the clinical preset file.")
-    if form.timing_preset.strip() and not Path(form.timing_preset.strip()).is_file():
-        problems.append("The timing (lowv) preset file does not exist.")
     if not form.session.strip():
         problems.append("Enter the session folder for this array.")
     return problems
@@ -223,8 +219,6 @@ def build_argv(form: RunForm) -> list[str]:
         argv += ["--water-do-mg-l", f"{_number(form.water_do_mg_l):g}"]
     if form.preset.strip():
         argv += ["--preset", form.preset.strip()]
-    if form.timing_preset.strip():
-        argv += ["--timing-preset", form.timing_preset.strip()]
     argv += RUN_DEFAULT_ARGS
     if form.rehearsal:
         argv += REHEARSAL_ARGS
@@ -756,9 +750,6 @@ class Ver14Form(QDialog):
         self.preset_edit = QLineEdit(str(self._settings.value(KEY_PRESET, "") or ""))
         self.preset_edit.setPlaceholderText("diathermy_soft_tissue_settings.json (clinical)")
         ff.addRow("Clinical preset", self._row(self.preset_edit, self._browse_button(self._browse_preset)))
-        self.timing_edit = QLineEdit(str(self._settings.value(KEY_TIMING, "") or ""))
-        self.timing_edit.setPlaceholderText("blank: found next to the clinical preset")
-        ff.addRow("Timing (lowv) preset", self._row(self.timing_edit, self._browse_button(self._browse_timing)))
         self.session_edit = QLineEdit(new_session_folder(""))
         self.session_edit.textEdited.connect(self._on_session_edited)
         new_button = QPushButton("New")
@@ -923,13 +914,6 @@ class Ver14Form(QDialog):
         if path:
             self.preset_edit.setText(str(Path(path)))
 
-    def _browse_timing(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Timing (lowv) preset file", self.timing_edit.text() or self.preset_edit.text(),
-            "Preset settings (*.json);;All files (*)")
-        if path:
-            self.timing_edit.setText(str(Path(path)))
-
     def _browse_session(self) -> None:
         path = QFileDialog.getExistingDirectory(
             self, "Session folder", str(resolve_session(self.session_edit.text()).parent))
@@ -945,17 +929,15 @@ class Ver14Form(QDialog):
             water_temp_c=self.temp_edit.text(),
             water_do_mg_l=self.do_edit.text(),
             preset=self.preset_edit.text(),
-            timing_preset=self.timing_edit.text(),
             session=self.session_edit.text(),
             rehearsal=self.rehearsal_check.isChecked(),
             array_swapped=self.swap_check.isChecked(),
         )
 
     def remember(self) -> None:
-        """Keep the preset files for the next run."""
+        """Keep the preset file for the next run."""
         form = self.form()
-        for key, value in ((KEY_PRESET, form.preset), (KEY_TIMING, form.timing_preset)):
-            self._settings.setValue(key, value.strip())
+        self._settings.setValue(KEY_PRESET, form.preset.strip())
         self._settings.sync()
 
     def show_problems(self, problems: list[str]) -> None:

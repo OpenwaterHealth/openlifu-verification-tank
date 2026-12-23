@@ -93,7 +93,7 @@ sys.modules["soniq_dryrun"] = sd
 _spec.loader.exec_module(sd)
 
 from openlifu_verification.preset_foci import (  # noqa: E402
-    BUNDLED_PRESET, arrival_timing_us, axis_preset, element_positions_mm, fit_foci,
+    BUNDLED_PRESET, Preset, arrival_timing_us, axis_preset, element_positions_mm, fit_foci,
     load_preset)
 from openlifu_verification.pulse_align import estimate_lag_samples, shift_trace  # noqa: E402
 from openlifu_verification.soniq_client import (  # noqa: E402
@@ -424,15 +424,15 @@ PresetTransmitter.run_free_train = _free_train
 PresetTransmitter.hv_reading = _hv_reading
 
 
-def timing_preset_path(clinical_path: str) -> Path:
-    """The research `lowv` preset beside the clinical one in the release package (the same
-    sequence at 15 V, so a hydrophone can sit in the beam for whole 50 ms pulses)."""
-    p = Path(clinical_path)
-    name = "diathermy_soft_tissue_lowv_settings.json"
-    beside = p.parent / name  # a copy kept next to the clinical file
-    if beside.exists() or len(p.parents) < 3:
-        return beside
-    return p.parents[2] / "research" / "diathermy_soft_tissue_lowv" / name
+TIMING_VOLTAGE_V = 15.0  # low enough for the hydrophone to sit in the beam for whole 50 ms pulses
+
+
+def timing_preset(preset: Preset) -> Preset:
+    """The clinical preset at 15 V: the same delays, apodization and timing. The release's research
+    `lowv` file is the same thing: it differs only in voltage, voltage range and label (checked 23 Dec
+    2026)."""
+    v = min(TIMING_VOLTAGE_V, preset.voltage)
+    return replace(preset, data={**preset.data, "voltage": v, "voltage_range": [v, v]})
 
 
 def _load_sequence(tx, preset, voltage: float) -> None:
@@ -2224,23 +2224,11 @@ def burst_edges(t_us: np.ndarray, x: np.ndarray, bin_us: float) -> list[tuple[fl
 
 def step_timing(parts, args, step: Step):
     """Pulse timing of the clinical sequence (PRODREQ-1, 11; SPEC-2 item 3): the released
-    preset's own sequence, whole 50 ms pulses, fired at 15 V from the research `lowv` preset
-    (identical timing), with the hydrophone at the centre focus. Two long records: one over
+    preset's own sequence, whole 50 ms pulses, fired at 15 V (timing_preset()), with the hydrophone at the centre focus. Two long records: one over
     a few pulses (pulse length and interval), one over the whole train (pulse count, train
     length). Replaces the timing oscilloscope."""
     soniq, tx, preset, v_per_mpa, info = parts
-    tpath = Path(args.timing_preset) if args.timing_preset else \
-        timing_preset_path(session_state(Path(args.session))["preset_path"])
-    if not tpath.exists():
-        if not args.fake:
-            raise SystemExit(f"timing: no lowv preset at {tpath}. Copy diathermy_soft_tissue_lowv_settings.json from "
-                             "the release (preset_settings\\research\\diathermy_soft_tissue_lowv) next to the clinical "
-                             "preset, or pass --timing-preset <file>")
-        tpath = Path(session_state(Path(args.session))["preset_path"])  # the simulator: the clinical file
-    tp = load_preset(tpath)
-    for k in ("pulse_length_us", "pulse_interval_ms"):
-        if getattr(tp, k) != getattr(preset, k) or tp.n_foci != preset.n_foci:
-            raise SystemExit(f"timing preset {k} differs from the clinical preset; it must be the same sequence")
+    tp = timing_preset(preset)
     ctx = Ctx(soniq, tx, args, tp, v_per_mpa, step)
     st = session_state(Path(args.session))
     soniq.move_abs(x=0.0, y=0.0, z=float(st.get("focus1_peak_z_mm", fit_foci(preset)[0].z_mm)))
@@ -2256,7 +2244,7 @@ def step_timing(parts, args, step: Step):
     tx.load_sequence(tp, voltage=tp.voltage)
     T, D = tp.pulse_interval_ms * 1e3, tp.pulse_length_us
     train_us = (tp.n_foci - 1) * T + D
-    out = {"preset": str(tpath), "preset_sha256": tp.sha256, "voltage_v": tp.voltage,
+    out = {"preset": tp.path, "preset_sha256": tp.sha256, "voltage_v": tp.voltage,
            "nominal_pulse_length_ms": D / 1e3, "nominal_interval_ms": T / 1e3,
            "nominal_train_length_ms": train_us / 1e3, "nominal_pulses": tp.n_foci}
     recs = {}
@@ -2834,9 +2822,8 @@ def import_method(session: Path, method_dir: Path | None = None) -> None:
                        method_session={"path": f"{METHOD_FILE.name}, from {m['source']}",
                                        **{k: m[k] for k in ("rfcheck_ok", "pickup_ok", "pulse_check_ok",
                                                             "train_check_ok")}})
-        logger.info("method results taken from %s, from %s (start margin %.2f us, emission-window spread %.2f %%, "
-                    "shortfall %.2f us)", METHOD_FILE.name, m["source"], m["clean_start_margin_us"],
-                    m["emission_window_spread_pct"], m["shortfall_us"])
+        logger.info("method results taken from %s, from %s (emission-window spread %.2f %%, shortfall %.2f us)",
+                    METHOD_FILE.name, m["source"], m["emission_window_spread_pct"], m["shortfall_us"])
         return
     if not (method_dir / "session.json").exists():
         raise SystemExit(f"--method-session {method_dir}: no session.json there. Give the folder of the session "
@@ -2856,7 +2843,7 @@ def import_method(session: Path, method_dir: Path | None = None) -> None:
                                    "last_step_at": runs[-1]["at"] if runs else None,
                                    "rfcheck_ok": m.get("rfcheck_ok"), "pickup_ok": m.get("pickup_ok"),
                                    "pulse_check_ok": m.get("pulse_check_ok"), "train_check_ok": True})
-    logger.info("method results taken from %s (start margin %.2f us, emission-window spread %s %%, shortfall %.2f us)",
+    logger.info("method results taken from %s (measured start margin %.2f us, emission-window spread %s %%, shortfall %.2f us)",
                 method_dir, m["clean_start_margin_us"], m.get("emission_window_spread_pct"), m["shortfall_us"])
 
 
@@ -2950,6 +2937,10 @@ def run_all(argv: list[str], args, *, own_process: bool = False) -> None:
                 import_method(session, Path(args.method_session))
             elif "method_session" not in st and not args.fake:
                 import_method(session)
+            # In the session, so that every step and the report have the margin this run uses.
+            margin = CLEAN_START_MARGIN_US if args.clean_start_margin_us is None else args.clean_start_margin_us
+            update_session(session, clean_start_margin_us=margin)
+            logger.info("clean-window start margin %.2f us", margin)
         if name == "depth" and not st.get("depth_ok"):
             raise SystemExit("run stopped: the depth calibration failed (see depth/log.txt). Check the hydrophone "
                              "and the water, then run the same command again")
@@ -3018,8 +3009,8 @@ def build_parser():
     g.add_argument("--rf-far-z", type=float, default=65.0, help="depth for the settle test")
     g.add_argument("--rf-short-us", type=float, default=10.0, help="pulse for the settle test")
     g.add_argument("--clean-start-margin-us", type=float, default=None,
-                   help=f"override the measured clean-window start margin (default {CLEAN_START_MARGIN_US:g} "
-                        "until rfcheck)")
+                   help=f"clean-window start margin (default: {CLEAN_START_MARGIN_US:g} for `run`; for a step on its "
+                        f"own, the session's, or {CLEAN_START_MARGIN_US:g} until rfcheck measures it)")
     g.add_argument("--clean-end-margin-us", type=float, default=CLEAN_END_MARGIN_US)
     g = p.add_argument_group("pickup (focus 1 on axis, single records, averaged offline)")
     g.add_argument("--pk-depths", type=float, nargs="+", default=[35.0, 50.0, 65.0])
@@ -3069,8 +3060,6 @@ def build_parser():
     g.add_argument("--grids", nargs="+", default=list(GRID_ORDER), choices=list(GRID_ORDER))
     g.add_argument("--redo", action="store_true", help="retake what is already saved")
     g = p.add_argument_group("timing")
-    g.add_argument("--timing-preset", default=None,
-                   help="the research lowv preset (default: beside the clinical one in the release package)")
     g.add_argument("--timing-arm-delay-s", type=float, default=1.0,
                    help="wait after arming before firing when a timing record is retaken; grows to 2.5 times this "
                         "(keep it to 1 s or so: SONIQ gives up about 5 s after arming)")

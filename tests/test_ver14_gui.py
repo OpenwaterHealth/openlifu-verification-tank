@@ -48,24 +48,19 @@ def test_argv_for_a_unit(tmp_path):
     assert gui.build_argv(form) == [
         "run", "--session", str(tmp_path / "sess"), "--operator", "PH", "--water-temp-c", "22.5",
         "--water-do-mg-l", "3.1", "--preset", form.preset,
-        "--align-half-mm", "12", "--clean-start-margin-us", "2"]
+        "--align-half-mm", "12"]
     # The argv parses as the run's own command line.
     args = v14.build_parser().parse_args(gui.build_argv(form))
-    assert (args.align_half_mm, args.clean_start_margin_us) == (12.0, 2.0)
+    assert args.align_half_mm == 12.0
 
 
-def test_dissolved_oxygen_may_be_left_blank_and_timing_preset_is_passed(tmp_path):
-    timing = tmp_path / "lowv.json"
-    timing.write_text("{}")
-    form = _form(tmp_path, water_do_mg_l="", timing_preset=str(timing))
+def test_dissolved_oxygen_may_be_left_blank(tmp_path):
+    form = _form(tmp_path, water_do_mg_l="")
     assert gui.validate(form) == []
     argv = gui.build_argv(form)
     assert "--water-do-mg-l" not in argv
-    assert argv[argv.index("--timing-preset") + 1] == str(timing)
     assert gui.validate(_form(tmp_path, water_do_mg_l="x")) == [
         "Dissolved oxygen must be in mg/L (0 to 20), or left blank if not measured."]
-    assert gui.validate(_form(tmp_path, timing_preset=str(tmp_path / "nope.json"))) == [
-        "The timing (lowv) preset file does not exist."]
 
 
 def test_argv_for_a_rehearsal(tmp_path):
@@ -123,13 +118,10 @@ def test_form_widgets_map_to_argv_and_remember_files(tmp_path, settings):
     dlg.session_edit.setText(f.session)
     dlg.session_edit.textEdited.emit(f.session)  # as typed: no longer follows the serial
     dlg.serial_edit.setText("VA-0013")
-    dlg.timing_edit.setText(str(tmp_path / "lowv.json"))
-    assert dlg.form() == f.__class__(**{**f.__dict__, "array_serial": "VA-0013",
-                                        "timing_preset": str(tmp_path / "lowv.json")})
+    assert dlg.form() == f.__class__(**{**f.__dict__, "array_serial": "VA-0013"})
     dlg.remember()
     again = gui.Ver14Form(settings=settings, read_serials=None)
     assert again.preset_edit.text() == f.preset
-    assert again.timing_edit.text() == str(tmp_path / "lowv.json")
     assert not again.swap_check.isChecked()  # confirmed again for each array
 
 
@@ -376,9 +368,9 @@ def test_timing_give_up_shows_the_steps_own_recovery_text(tmp_path, monkeypatch)
 
 
 def test_a_step_message_not_about_soniq_gets_no_soniq_advice():
-    title, text = gui.explain_stop("timing: no lowv preset at x.\n"
-                                   f"run stopped in `timing` (see the message above). {v14.RUN_STOPPED}")
-    assert title == "Run stopped by a check" and "no lowv preset" in text
+    title, text = gui.explain_stop("peaks: the plan file is wrong.\n"
+                                   f"run stopped in `peaks` (see the message above). {v14.RUN_STOPPED}")
+    assert title == "Run stopped by a check" and "plan file is wrong" in text
 
 
 def test_the_copy_of_the_preset_in_the_code_is_refused_for_a_real_run(tmp_path, settings):
