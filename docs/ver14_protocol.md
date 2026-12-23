@@ -40,10 +40,10 @@ balance in a separate VER, which uses the ERA-equivalent from this report.
 
 ## Prerequisites
 
-- Method validation complete for this tank set-up and hydrophone: a
-  method-validation session exists and its `train` check passed
-  (`docs/ver14_method_validation.md`). Repeat it after changing the
-  hydrophone, scope, cabling or SONIQ version.
+- Method validation complete for this tank set-up and hydrophone, with its
+  `train` check passed (`docs/ver14_method_validation.md`). Its results are
+  kept with the script, in `openlifu_verification/ver14_method.json`. Repeat
+  it after changing the hydrophone, scope, cabling or SONIQ version.
 - Hydrophone calibration in date.
 - SPEC-2 values in `docs/ver14_spec2_nominal.json` match the released SPEC-2
   version; uncertainty budget in `docs/ver14_uncertainty_budget.json` is the
@@ -64,11 +64,11 @@ One sample (one array on one console). The number of samples is set by the sampl
 | 7 | Position hydrophone | Jog the hydrophone until its tip is under the centre of the array face, about 35 mm from it, by eye and ruler. | Tip under the face centre, about 35 mm away. |
 | 8 | Assign position | In SONIQ, Assign the current position as x 0, y 0, z 35 mm. | SONIQ shows 0, 0, 35. |
 | 9 | Open PowerShell | On the AIMS PC, open PowerShell in the verification-tank folder and check the script version (Bench instructions). | Version matches the released version in the test record. |
-| 10 | Set names | Type the three names for this test: the session folder (date and array serial), the clinical preset file of the installed release, and the method-validation session folder (Bench instructions). | No error. |
-| 11 | Start the run | Type the run command with operator initials, water temperature and DO (Bench instructions), and press Enter. | Within a minute the script prints the console and array serial numbers and firmware versions; record them. |
+| 10 | Set names | Type the two names for this test: the session folder (date and array serial) and the clinical preset file of the installed release (Bench instructions). | No error. |
+| 11 | Start the run | Type the run command with operator initials, water temperature and DO (Bench instructions), and press Enter. Or enter the same values in the VER-14 window and start the run there. | Within a minute the script prints the console and array serial numbers and firmware versions; record them. |
 | 12 | Wait for the run | Leave the tank alone while the script runs its stages (table below, about 3.5 h). Do not move the stage in SONIQ. | The last line reads 'run complete'; no error lines. If the script stops on a set-up check, do what its message says and type the same run command again; it resumes. |
 | 13 | Remove array | Switch the console off. Raise the array out of the tank and dry it. Inspect the face and housing. | No water inside; no damage. |
-| 14 | Open report | Open analysiseport.md in the session folder. Record the report's file name and time in the test record. | Report present, with the serial numbers recorded at 'Start the run'. |
+| 14 | Open report | Open analysis\report.md in the session folder. Record the report's file name and time in the test record. | Report present, with the serial numbers recorded at 'Start the run'. |
 | 15 | Check A1 | In the report's acceptance table, read row A1: Pulse length. Record the value. | Result 'pass': 50 ms ± 1 %. |
 | 16 | Check A2 | In the report's acceptance table, read row A2: Pulse interval. Record the value. | Result 'pass': 100 ms ± 1 %. |
 | 17 | Check A3 | In the report's acceptance table, read row A3: Train length, first pulse start to last pulse end. Record the value. | Result 'pass': 1550 ms ± 1 %. |
@@ -98,7 +98,7 @@ One sample (one array on one console). The number of samples is set by the sampl
 | align | Finds the centre focus and sets x, y = 0 there; steers three foci along the array axis to check the tilt. Stops if the tilt is over 1°. | 6 min |
 | peaks | Finds each of the 16 foci from the preset's own focus position and takes 4 records at each peak. | 40 min |
 | maps | Maps the time-averaged field: two axial planes, the plane at the depth of the peak, the 11 mm plane and the post-target plane. | 2.5 h |
-| timing | Fires the preset's whole sequence at 15 V (the release's lowv preset) with the hydrophone at the centre focus; measures pulse length, interval, train length and pulses per train. | 1 min |
+| timing | Fires the preset's whole sequence at 15 V with the hydrophone at the centre focus; measures pulse length, interval, train length and pulses per train. | 1 min |
 | analyze | Computes every VER-14 quantity, judges each against the SPEC-2 values file and writes the report. | 1 min |
 
 If a stage stops, the run can be started again with the same command: finished stages are kept, and the peaks and maps resume where they stopped.
@@ -158,7 +158,7 @@ cycles of the clean window after the array's switching noise has died away.
 ## Records
 
 - The session folder: `session.json` (configuration, serial numbers,
-  firmware, preset SHA-256, set-up checks, the method-validation session
+  firmware, preset SHA-256, set-up checks, the method-validation results
   used), one folder per step with its log and raw records, and
   `analysis\` with `report.md`, `acceptance.csv`, `results.json` and the
   figures.
@@ -182,32 +182,43 @@ record):
 git describe --tags --always
 ```
 
-Set the three names. Replace `<array serial>` with the array's serial number
-and the preset path with the installed release's; `$m` is the
-method-validation session for this tank set-up:
+Set the two names. Replace `<array serial>` with the array's serial number
+and the preset path with the installed release's:
 
 ```powershell
-$s = "runs\ver14\20261214_<array serial>"; $p = "C:\path\to\release\preset_settings\clinical\diathermy_soft_tissue\diathermy_soft_tissue_settings.json"; $m = "runs\ver14\method_20261214"
+$s = "runs\ver14\20261214_<array serial>"; $p = "C:\path\to\release\preset_settings\clinical\diathermy_soft_tissue\diathermy_soft_tissue_settings.json"
 ```
 
 Start the run (replace the initials and the two water readings):
 
 ```powershell
-.\.venv\Scripts\python scripts\ver14_acoustic.py run --session $s --preset $p --method-session $m --operator PH --water-temp-c 21.5 --water-do-mg-l 2.8
+.\.venv\Scripts\python scripts\ver14_acoustic.py run --session $s --preset $p --operator PH --water-temp-c 21.5 --water-do-mg-l 2.8
 ```
 
 If it stops, read the last message, do what it says, and type the same line
 again. Ctrl+C stops it safely.
+
+To use the VER-14 window instead of typing the names and the run command,
+open it and follow it from the top:
+
+```powershell
+.\.venv\Scripts\python scripts\ver14_gui.py
+```
+
+After a new method validation, add `--method-session <folder>` to the run
+command to use that session's results instead of the ones kept with the
+script. The run uses a 2 µs start margin for the clean window either way,
+unless `--clean-start-margin-us` is given.
 
 If the connection to SONIQ is lost, the script reconnects and repeats the
 step by itself, up to twice. If SONIQ closed or was restarted, its position
 zero may be lost: reopen it, set 14 bits in its oscilloscope dialog, check the
 position it shows, and start again with a new `$s` name.
 
-The pulse-timing stage uses the release's research `lowv` preset
-(`preset_settings\research\diathermy_soft_tissue_lowv\...`), found next to the
-clinical one; the script checks its timing is identical to the clinical
-preset's.
+The pulse-timing stage fires the same clinical preset file at 15 V, so the
+hydrophone can stay in the beam for whole 50 ms pulses. Delays, elements
+driven and timing are the clinical preset's own; no second preset file is
+needed.
 
 Rehearsal without hardware (a few minutes, two foci and one plane):
 
