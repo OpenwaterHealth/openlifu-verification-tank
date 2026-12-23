@@ -18,6 +18,8 @@ SPEC-2's old simulated values are retired:
 - Array 2: WLM44Q80028, 23 Dec, 27.65 V.
 - Each was driven at its own calibrated voltage for the released preset.
 
+**Preset file.** Both arrays were measured with the tank script's own copy of the preset (SHA-256 `6ffe0198…`). The release file will be a different file (SHA-256 `edfc60ef…`, diathermy PR #142, not merged yet). Only the displayed values and `depth_mm` (33 → 35) differ; the delays, apodization, voltage and timing are identical, so these measurements still apply. When PR #142 merges, update the script's copy. Start a new session folder after that, because a session refuses a changed preset file.
+
 Values are derated 0.3 dB/cm/MHz below the 8 mm pad, unless marked "water".
 
 | Row | Item | Nominal | Range | Array 1 | Array 2 | Average | U, k=2 (placeholder) |
