@@ -18,7 +18,7 @@ SPEC-2's old simulated values are retired:
 - Array 2: WLM44Q80028, 23 Dec, 27.65 V.
 - Each was driven at its own calibrated voltage for the released preset.
 
-**Preset file.** Both arrays were measured with the tank script's own copy of the preset (SHA-256 `6ffe0198…`). The release file will be a different file (SHA-256 `edfc60ef…`, diathermy PR #142, not merged yet). Only the displayed values and `depth_mm` (33 → 35) differ; the delays, apodization, voltage and timing are identical, so these measurements still apply. When PR #142 merges, update the script's copy. Start a new session folder after that, because a session refuses a changed preset file.
+**Preset file.** Both arrays were measured with the tank script's own copy of the preset (SHA-256 `6ffe0198…`). The release file will be a different file (SHA-256 `edfc60ef…`, diathermy PR #142, not merged yet). Only the displayed values and `depth_mm` (33 → 35) differ; the delays, apodization, voltage and timing are identical, so these measurements still apply. Real sessions must now name the released file with `--preset`; the copy is for the simulator and tests only. After PR #142 is released, start a new session folder, because a session refuses a changed preset file.
 
 Values are derated 0.3 dB/cm/MHz below the 8 mm pad, unless marked "water".
 
@@ -42,7 +42,7 @@ Values are derated 0.3 dB/cm/MHz below the 8 mm pad, unless marked "water".
 
 Every value on both arrays is inside its range. Array 2 is higher than nominal by 6 % in pressure and 9 % in ISPPA, both well inside the tolerance and the measurement uncertainty.
 
-**Pulse timing (A1–A4).** Array 2: pulse length 49.71 ms and interval 100.00 ms pass. **Train length and pulse count have not been measured on either array in these two sessions.** On 23 Dec SONIQ returned no numbers for the whole-train record, three times out of three. The same record also failed on 14 Dec. The script has to be fixed before the formal run.
+**Pulse timing (A1–A4).** Array 2: pulse length 49.71 ms and interval 100.00 ms pass. **Train length and pulse count have not been measured on either array in these two sessions.** The script waited 8 s before firing, and SONIQ gives up after about 5 s. The script is fixed (23 Dec) but not yet tried in the tank. Take the timing step again before the formal run.
 
 **Recommendation:** keep the nominals until the third array is measured. If it is also high, 420 kPa, MI 0.67 and ISPPA 6.0 would centre the ranges better, and 500-00035 and PR #141 would have to change with them.
 

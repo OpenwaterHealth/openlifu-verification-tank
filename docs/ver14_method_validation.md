@@ -437,7 +437,7 @@ $s = "runs\ver14\20261210_bench1"; $p = "C:\path\to\release\preset_settings\clin
 
 Notes:
 
-- Only `session` needs `--preset`; later steps take it from the session and
+- Only `session` (and `run`) needs `--preset`, and a real one won't start without it; later steps take it from the session and
   refuse a different file.
 - If `train` fails, run the maps with `--mode focus`; start with the axial
   planes only (`--grids axial_xz axial_yz`) and check the time estimate.
@@ -499,8 +499,9 @@ Notes:
 
 - **Q14-11 decided: the delays are right.** SPEC-2 item 5 becomes 15 foci on
   a 3.35 mm ring at 35 mm (Matrix wording to approve), and the preset's
-  `depth_mm` 33 → 35 in the diathermy application (a new preset file, so
-  this procedure's bundled copy and its SHA-256 change with that release).
+  `depth_mm` 33 → 35 in the diathermy application (a new preset file; real
+  sessions take it with `--preset`, and the copy in this repo is for the
+  simulator and tests only).
   The corrected simulation (Q14-8, Q14-13) used 3.35 mm at 35 mm, so its
   values describe the released beam.
 - **Train mode in firmware.** 100 µs pulses 1.25 ms apart with the profile
