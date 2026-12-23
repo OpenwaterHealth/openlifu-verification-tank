@@ -40,7 +40,8 @@ Two uses (docs/ver14_protocol.md):
   run      THE VER-14 TEST on one unit: session, depth, align, peaks, maps,
            analyze in order into one session folder, then the report. Takes the
            method results (start margin, pickup spread, train check, pulse
-           shortfall) from a method-validation session (--method-session).
+           shortfall) from openlifu_verification/ver14_method.json, or from a
+           newer method-validation session (--method-session).
            Stops with a message if a set-up check fails; run it again to resume.
            Each step is its own program, and is repeated if SONIQ's connection is lost.
 
@@ -75,6 +76,7 @@ import logging
 import math
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import replace
 from datetime import datetime
@@ -91,7 +93,7 @@ sys.modules["soniq_dryrun"] = sd
 _spec.loader.exec_module(sd)
 
 from openlifu_verification.preset_foci import (  # noqa: E402
-    BUNDLED_PRESET, arrival_timing_us, axis_preset, element_positions_mm, fit_foci,
+    BUNDLED_PRESET, Preset, arrival_timing_us, axis_preset, element_positions_mm, fit_foci,
     load_preset)
 from openlifu_verification.pulse_align import estimate_lag_samples, shift_trace  # noqa: E402
 from openlifu_verification.soniq_client import (  # noqa: E402
@@ -150,6 +152,27 @@ GRID_ORDER = ("axial_xz", "axial_yz", "zpeak", "plane11", "post")
 # (tested no further). A 2 mm margin on the switch. maps --mode soniq stops a coarse plane at the last
 # step inside these and refuses any scan that would go past them.
 STAGE_REACH_MM = {"x": (-95.0, 47.0), "y": (-75.0, 75.0)}
+
+# ---------------------------------------------------------------- stop request
+#: Set (from another thread) to stop the run at the next point. The step then leaves the same way as on
+#: Ctrl+C: the transmitter stops, HV goes off and SONIQ is put back as it was.
+ABORT = threading.Event()
+#: The same request from another program (the VER-14 GUI's Stop button): this file in the session folder.
+#: Each step checks for it at the next line scan, map point or SONIQ scan and between grids; `run` between
+#: steps. `run` deletes an old one when it starts.
+STOP_FILE_NAME = "STOP_REQUESTED"
+STOPPED_EXIT = 76  # a step's or run's exit code when it stopped on request
+_stop_file: Path | None = None
+
+
+class RunAborted(Exception):
+    """The operator asked the run to stop. Running the same command again resumes."""
+
+
+def check_abort() -> None:
+    if ABORT.is_set() or (_stop_file is not None and _stop_file.exists()):
+        logger.warning("STOPPED on request: stopping here; run the same command again to resume")
+        raise RunAborted("stopped by the operator")
 
 
 # ---------------------------------------------------------------- session folder
@@ -401,15 +424,15 @@ PresetTransmitter.run_free_train = _free_train
 PresetTransmitter.hv_reading = _hv_reading
 
 
-def timing_preset_path(clinical_path: str) -> Path:
-    """The research `lowv` preset beside the clinical one in the release package (the same
-    sequence at 15 V, so a hydrophone can sit in the beam for whole 50 ms pulses)."""
-    p = Path(clinical_path)
-    name = "diathermy_soft_tissue_lowv_settings.json"
-    beside = p.parent / name  # a copy kept next to the clinical file
-    if beside.exists() or len(p.parents) < 3:
-        return beside
-    return p.parents[2] / "research" / "diathermy_soft_tissue_lowv" / name
+TIMING_VOLTAGE_V = 15.0  # low enough for the hydrophone to sit in the beam for whole 50 ms pulses
+
+
+def timing_preset(preset: Preset) -> Preset:
+    """The clinical preset at 15 V: the same delays, apodization and timing. The release's research
+    `lowv` file is the same thing: it differs only in voltage, voltage range and label (checked 23 Dec
+    2026)."""
+    v = min(TIMING_VOLTAGE_V, preset.voltage)
+    return replace(preset, data={**preset.data, "voltage": v, "voltage_range": [v, v]})
 
 
 def _load_sequence(tx, preset, voltage: float) -> None:
@@ -509,28 +532,35 @@ class FakePresetWorld(sd.FakeWorld):
 
 
 class FakePresetTransmitter(sd.FakeTransmitter):
+    """The fake transmitter. ``world.state["hv_on"]`` follows HV as the real one does: on with each load,
+    off when the transmitter is closed (VerificationTank.__exit__ turns HV off)."""
+
+    def __exit__(self, *exc):
+        self.world.state["hv_on"] = False
+
     def load_sequence(self, preset, *, voltage):
         check_voltage(preset, voltage)
+        self.world.state["hv_on"] = True
         n, _ = whole_cycles(preset.pulse_length_us, preset.frequency_khz)
         self.world.state.update(row=None, train=True, preset=None, voltage=voltage,
                                 interval_ms=preset.pulse_interval_ms, duration=n * 1000.0 / preset.frequency_khz)
 
     def configure(self, **kw):
-        self.world.state.update(row=None, train=False)
+        self.world.state.update(row=None, train=False, hv_on=True)
         return super().configure(**kw)
 
     def load_focus(self, preset, k, *, voltage, duration_us, interval_ms=MIN_INTERVAL_MS, shots=1):
         check_focus_drive(preset, voltage, duration_us, interval_ms)
         n, _ = whole_cycles(duration_us, preset.frequency_khz)
         self.world.state.update(row=k, train=False, voltage=voltage, duration=n * 1000.0 / preset.frequency_khz,
-                                preset=preset)
+                                preset=preset, hv_on=True)
         return {"mode": "focus", "focus": k, "cycles": n, "voltage": voltage, "shots": shots}
 
     def run_free_focus(self, preset, k, *, voltage, duration_us, interval_ms):
         check_free_focus(preset, voltage, duration_us, interval_ms)
         n, _ = whole_cycles(duration_us, preset.frequency_khz)
         self.world.state.update(row=k, train=False, free=False, voltage=voltage,
-                                duration=n * 1000.0 / preset.frequency_khz, preset=preset)
+                                duration=n * 1000.0 / preset.frequency_khz, preset=preset, hv_on=True)
         self.world.soniq.free_running = True
         return {"mode": "free_focus", "focus": k, "cycles": n, "voltage": voltage, "interval_ms": interval_ms}
 
@@ -538,7 +568,7 @@ class FakePresetTransmitter(sd.FakeTransmitter):
         period_ms = check_free_train(preset, voltage, duration_us, interval_ms, duty_ok)
         n, _ = whole_cycles(duration_us, preset.frequency_khz)
         self.world.state.update(row=None, train=True, free=True, preset=None, voltage=voltage,
-                                interval_ms=interval_ms, duration=n * 1000.0 / preset.frequency_khz)
+                                interval_ms=interval_ms, duration=n * 1000.0 / preset.frequency_khz, hv_on=True)
         self.world.soniq.free_running = True
         return {"mode": "free_train", "cycles": n, "voltage": voltage, "interval_ms": interval_ms,
                 "period_ms": period_ms}
@@ -546,6 +576,7 @@ class FakePresetTransmitter(sd.FakeTransmitter):
     def stop(self):
         self.world.soniq.free_running = False
         self.world.state["free"] = False
+        self.world.state["triggering"] = False
 
     def hv_reading(self):
         return float(self.world.state.get("voltage") or float("nan"))
@@ -555,7 +586,7 @@ class FakePresetTransmitter(sd.FakeTransmitter):
         check_train_drive(preset, voltage, duration_us, interval_ms, repeat_ms)
         n, _ = whole_cycles(duration_us, preset.frequency_khz)
         self.world.state.update(row=None, train=True, preset=None, voltage=voltage, interval_ms=interval_ms,
-                                duration=n * 1000.0 / preset.frequency_khz)
+                                duration=n * 1000.0 / preset.frequency_khz, hv_on=True)
         return {"mode": "train", "cycles": n, "voltage": voltage, "interval_ms": interval_ms}
 
 
@@ -927,10 +958,12 @@ def scan_line(ctx: Ctx, k: int, axis: str, centre: dict, half: float, step: floa
     """Focus ``k``'s level at offsets along ``axis`` through ``centre`` (nan where z is too near):
     I_PA point by point, or SONIQ's PII per point inside searching() in soniq mode."""
     offs = np.arange(-half, half + 1e-9, step)
+    check_abort()
     if ctx.search_focus == k:
         return offs, _scan_line_soniq(ctx, k, axis, centre, offs, label, duration_us)
     vals = []
     for o in offs:
+        check_abort()
         tgt = dict(centre)
         tgt[axis] = centre[axis] + o
         if tgt["z"] < MIN_Z_MM:
@@ -1756,9 +1789,12 @@ def step_peaks(parts, args, step: Step):
     out = step.path / "peaks.json"
     table = json.loads(out.read_text()) if out.exists() and not args.redo else []
     done = {r["focus"] for r in table}
+    n_foci = len(args.foci_list)
     for f in fit_foci(preset):
         if f.index not in args.foci_list or f.index in done:
             continue
+        check_abort()
+        logger.info("peaks: focus %d/%d (preset focus %d)", args.foci_list.index(f.index) + 1, n_foci, f.index)
         ctx.set_averages(args.search_averages)
         pk = find_peak(ctx, f.index, {"x": f.x_mm, "y": f.y_mm, "z": f.z_mm}, lateral_half=3.0, lateral_step=0.25,
                        z_half=15.0, z_step=1.0, label=f"peak_f{f.index:02d}", duration_us=d)
@@ -2188,23 +2224,11 @@ def burst_edges(t_us: np.ndarray, x: np.ndarray, bin_us: float) -> list[tuple[fl
 
 def step_timing(parts, args, step: Step):
     """Pulse timing of the clinical sequence (PRODREQ-1, 11; SPEC-2 item 3): the released
-    preset's own sequence, whole 50 ms pulses, fired at 15 V from the research `lowv` preset
-    (identical timing), with the hydrophone at the centre focus. Two long records: one over
+    preset's own sequence, whole 50 ms pulses, fired at 15 V (timing_preset()), with the hydrophone at the centre focus. Two long records: one over
     a few pulses (pulse length and interval), one over the whole train (pulse count, train
     length). Replaces the timing oscilloscope."""
     soniq, tx, preset, v_per_mpa, info = parts
-    tpath = Path(args.timing_preset) if args.timing_preset else \
-        timing_preset_path(session_state(Path(args.session))["preset_path"])
-    if not tpath.exists():
-        if not args.fake:
-            raise SystemExit(f"timing: no lowv preset at {tpath}. Copy diathermy_soft_tissue_lowv_settings.json from "
-                             "the release (preset_settings\\research\\diathermy_soft_tissue_lowv) next to the clinical "
-                             "preset, or pass --timing-preset <file>")
-        tpath = Path(session_state(Path(args.session))["preset_path"])  # the simulator: the clinical file
-    tp = load_preset(tpath)
-    for k in ("pulse_length_us", "pulse_interval_ms"):
-        if getattr(tp, k) != getattr(preset, k) or tp.n_foci != preset.n_foci:
-            raise SystemExit(f"timing preset {k} differs from the clinical preset; it must be the same sequence")
+    tp = timing_preset(preset)
     ctx = Ctx(soniq, tx, args, tp, v_per_mpa, step)
     st = session_state(Path(args.session))
     soniq.move_abs(x=0.0, y=0.0, z=float(st.get("focus1_peak_z_mm", fit_foci(preset)[0].z_mm)))
@@ -2220,7 +2244,7 @@ def step_timing(parts, args, step: Step):
     tx.load_sequence(tp, voltage=tp.voltage)
     T, D = tp.pulse_interval_ms * 1e3, tp.pulse_length_us
     train_us = (tp.n_foci - 1) * T + D
-    out = {"preset": str(tpath), "preset_sha256": tp.sha256, "voltage_v": tp.voltage,
+    out = {"preset": tp.path, "preset_sha256": tp.sha256, "voltage_v": tp.voltage,
            "nominal_pulse_length_ms": D / 1e3, "nominal_interval_ms": T / 1e3,
            "nominal_train_length_ms": train_us / 1e3, "nominal_pulses": tp.n_foci}
     recs = {}
@@ -2530,9 +2554,11 @@ def _maps_soniq(ctx: Ctx, args, step: Step, plan: dict, st: dict) -> None:
         return
     step.json("plan.json", plan)
     for g in grids:
+        check_abort()
         out_csv = step.path / f"{g}_soniq.csv"
         if out_csv.exists() and not args.redo:
-            logger.info("maps: %s already complete", g)
+            done_pts = sum(sc["n1"] * sc["n2"] for sc in soniq_scans(g, plan, zp if zp is not None else 35.0))
+            logger.info("maps: %s already complete (%d points)", g, done_pts)
             continue
         if g == "zpeak" and zp is None:
             from openlifu_verification import ver14_analysis as va
@@ -2606,6 +2632,7 @@ def _maps_soniq(ctx: Ctx, args, step: Step, plan: dict, st: dict) -> None:
                         "SONIQ PRF %.2f Hz", g, ctx.vdiv, int(soniq.call("GetScopePoints")), prf)
             rows = []
             for sc in scans:
+                check_abort()  # a SONIQ scan runs for minutes and is not interrupted
                 start = {sc["a1"]: sc["r1"][0], sc["a2"]: sc["r2"][0], **sc["fixed"]}
                 soniq.move_abs(**start)
                 hv = tx.hv_reading()
@@ -2614,6 +2641,7 @@ def _maps_soniq(ctx: Ctx, args, step: Step, plan: dict, st: dict) -> None:
                                      second_axis=sc["a2"], second_mm=sc["r2"], second_points=sc["n2"],
                                      params=(PARAM_PNP, PARAM_PPP, PARAM_PII), record_waveforms=False)
                 dt = time.perf_counter() - t0
+                logger.info("maps: %s %s scan: %d points in %.1f min", g, sc["tag"], sc["n1"] * sc["n2"], dt / 60)
                 path = (step.path / f"{g}_{sc['tag']}.snq").resolve()
                 try:
                     soniq.save_as(str(path))
@@ -2713,6 +2741,10 @@ def _map_grid(ctx: Ctx, step: Step, args, g: str, k, pts: list, d: float, free: 
     t_move = t_rec = 0.0
     step.records, step.meta = [], []
     for i, p in todo:
+        if ABORT.is_set() or (_stop_file is not None and _stop_file.exists()):
+            write_csv(csv_path, buf, append=True)  # keep the points taken; a rerun resumes after them
+            buf = []
+            check_abort()
         tm = time.perf_counter()
         soniq.move_abs(**p)
         t_move += time.perf_counter() - tm
@@ -2777,8 +2809,22 @@ METHOD_KEYS = ("acq_ok", "seconds_per_record", "seconds_per_record_by_averages",
                "pulse_check_ok", "pulse_fit", "shortfall_us", "train_check_ok", "train_interval_ms")
 
 
-def import_method(session: Path, method_dir: Path) -> None:
-    """Copy the method-validation results the run relies on into this session."""
+#: The method-validation results `run` uses unless --method-session names a newer session.
+METHOD_FILE = Path(__file__).resolve().parents[1] / "openlifu_verification" / "ver14_method.json"
+
+
+def import_method(session: Path, method_dir: Path | None = None) -> None:
+    """Copy the method-validation results the run relies on into this session: those kept with the
+    code, or those of the session folder ``method_dir``."""
+    if method_dir is None:
+        m = json.loads(METHOD_FILE.read_text(encoding="utf-8"))
+        update_session(session, **{k: m[k] for k in METHOD_KEYS if k in m},
+                       method_session={"path": f"{METHOD_FILE.name}, from {m['source']}",
+                                       **{k: m[k] for k in ("rfcheck_ok", "pickup_ok", "pulse_check_ok",
+                                                            "train_check_ok")}})
+        logger.info("method results taken from %s, from %s (emission-window spread %.2f %%, shortfall %.2f us)",
+                    METHOD_FILE.name, m["source"], m["emission_window_spread_pct"], m["shortfall_us"])
+        return
     if not (method_dir / "session.json").exists():
         raise SystemExit(f"--method-session {method_dir}: no session.json there. Give the folder of the session "
                          "where rfcheck, pickup, pulse and train were run (on this PC, e.g. runs\\ver14\\<name>)")
@@ -2797,7 +2843,7 @@ def import_method(session: Path, method_dir: Path) -> None:
                                    "last_step_at": runs[-1]["at"] if runs else None,
                                    "rfcheck_ok": m.get("rfcheck_ok"), "pickup_ok": m.get("pickup_ok"),
                                    "pulse_check_ok": m.get("pulse_check_ok"), "train_check_ok": True})
-    logger.info("method results taken from %s (start margin %.2f us, emission-window spread %s %%, shortfall %.2f us)",
+    logger.info("method results taken from %s (measured start margin %.2f us, emission-window spread %s %%, shortfall %.2f us)",
                 method_dir, m["clean_start_margin_us"], m.get("emission_window_spread_pct"), m["shortfall_us"])
 
 
@@ -2832,6 +2878,8 @@ def _run_step(name: str, rest: list[str], own_process: bool) -> None:
             code = _step_process(name, rest)
             if code == 0:
                 return
+            if code == STOPPED_EXIT:
+                raise RunAborted(f"stopped by the operator in `{name}`")
             if code != CONNECTION_LOST_EXIT:
                 raise SystemExit(f"run stopped in `{name}` (see the message above). {RUN_STOPPED}")
         else:
@@ -2852,6 +2900,7 @@ def run_all(argv: list[str], args, *, own_process: bool = False) -> None:
     From the command line each step is its own program (``own_process``); the GUI and the tests run them
     in this one."""
     session = Path(args.session)
+    (session / STOP_FILE_NAME).unlink(missing_ok=True)  # an old request does not stop a new run
     if args.mode in ("free", "soniq") and not args.free_train_duty_ok:
         n = 16
         d, iv = ((load_plan(args)["pulse_us"], args.free_train_interval_ms) if args.mode == "free" else
@@ -2874,6 +2923,7 @@ def run_all(argv: list[str], args, *, own_process: bool = False) -> None:
         else:
             rest.append(a)
     for name in RUN_STEPS:
+        check_abort()
         st = session_state(session)
         passed = {"session": True, "depth": st.get("depth_ok"), "align": st.get("tilt_ok")}.get(name)
         if name in ("session", "depth", "align") and name in st.get("steps_ok", []) and passed:
@@ -2886,8 +2936,11 @@ def run_all(argv: list[str], args, *, own_process: bool = False) -> None:
             if args.method_session:
                 import_method(session, Path(args.method_session))
             elif "method_session" not in st and not args.fake:
-                raise SystemExit("run needs --method-session <folder>: the method-validation session for this tank "
-                                 "set-up and hydrophone")
+                import_method(session)
+            # In the session, so that every step and the report have the margin this run uses.
+            margin = CLEAN_START_MARGIN_US if args.clean_start_margin_us is None else args.clean_start_margin_us
+            update_session(session, clean_start_margin_us=margin)
+            logger.info("clean-window start margin %.2f us", margin)
         if name == "depth" and not st.get("depth_ok"):
             raise SystemExit("run stopped: the depth calibration failed (see depth/log.txt). Check the hydrophone "
                              "and the water, then run the same command again")
@@ -2956,8 +3009,8 @@ def build_parser():
     g.add_argument("--rf-far-z", type=float, default=65.0, help="depth for the settle test")
     g.add_argument("--rf-short-us", type=float, default=10.0, help="pulse for the settle test")
     g.add_argument("--clean-start-margin-us", type=float, default=None,
-                   help=f"override the measured clean-window start margin (default {CLEAN_START_MARGIN_US:g} "
-                        "until rfcheck)")
+                   help=f"clean-window start margin (default: {CLEAN_START_MARGIN_US:g} for `run`; for a step on its "
+                        f"own, the session's, or {CLEAN_START_MARGIN_US:g} until rfcheck measures it)")
     g.add_argument("--clean-end-margin-us", type=float, default=CLEAN_END_MARGIN_US)
     g = p.add_argument_group("pickup (focus 1 on axis, single records, averaged offline)")
     g.add_argument("--pk-depths", type=float, nargs="+", default=[35.0, 50.0, 65.0])
@@ -3007,8 +3060,6 @@ def build_parser():
     g.add_argument("--grids", nargs="+", default=list(GRID_ORDER), choices=list(GRID_ORDER))
     g.add_argument("--redo", action="store_true", help="retake what is already saved")
     g = p.add_argument_group("timing")
-    g.add_argument("--timing-preset", default=None,
-                   help="the research lowv preset (default: beside the clinical one in the release package)")
     g.add_argument("--timing-arm-delay-s", type=float, default=1.0,
                    help="wait after arming before firing when a timing record is retaken; grows to 2.5 times this "
                         "(keep it to 1 s or so: SONIQ gives up about 5 s after arming)")
@@ -3039,7 +3090,8 @@ def build_parser():
                    help="allow a free-running train above the agreed 7.8 %% duty (a shorter interval or longer pulse)")
     g = p.add_argument_group("run")
     g.add_argument("--method-session", default=None,
-                   help="method-validation session folder whose acq/rfcheck/pickup/pulse/train results this run uses")
+                   help="method-validation session folder whose acq/rfcheck/pickup/pulse/train results this run uses "
+                        "(default: those kept with the code, openlifu_verification/ver14_method.json)")
     g.add_argument("--keep-every", type=int, default=None,
                    help="keep the raw record of every Nth point (default 20 in train mode, 1 in focus mode; 0 none)")
     g.add_argument("--estimate-only", action="store_true")
@@ -3078,6 +3130,8 @@ def main(argv=None):
                         format="%(asctime)s %(levelname)s %(message)s")
     session = Path(args.session)
     session.mkdir(parents=True, exist_ok=True)
+    global _stop_file
+    _stop_file = session / STOP_FILE_NAME
     if args.step in ("run", "session"):
         require_released_preset(args, session_state(session))
     if args.step == "run":
@@ -3138,3 +3192,5 @@ if __name__ == "__main__":
     except SoniqConnectionLost as e:
         logger.error("STOPPED: %s", e)
         sys.exit(CONNECTION_LOST_EXIT)
+    except RunAborted:
+        sys.exit(STOPPED_EXIT)

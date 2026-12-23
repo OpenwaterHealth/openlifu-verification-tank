@@ -172,6 +172,38 @@ def read_console_hwid(open_interface: Optional[Callable] = None) -> str:
     return read_console_identity(open_interface)[1]
 
 
+def read_lifu_serials(open_interface: Optional[Callable] = None) -> dict:
+    """Briefly connect to the console and transmitter and return the
+    serial numbers in their user configs::
+
+        {"console": sn, "modules": [sn of each TXM module],
+         "console_connected": bool, "tx_connected": bool}
+
+    A device that is not connected gives ``""`` / ``[]``; a user config
+    with no serial gives ``""`` for that device. Raises ``RuntimeError``
+    if neither device is connected. ``open_interface`` as in
+    :func:`read_console_identity`."""
+    if open_interface is None:
+        from openlifu_sdk.io import LIFUInterface as open_interface
+
+    with open_interface() as lifu:
+        tx_ok, hv_ok = (bool(c) for c in lifu.is_device_connected()[:2])
+        if not tx_ok and not hv_ok:
+            raise RuntimeError("Neither the console nor the transmitter is connected.")
+        console = _read_config_sn(lifu.hvcontroller, "console") if hv_ok else ""
+        modules: list[str] = []
+        if tx_ok:
+            tx = lifu.txdevice
+            try:
+                n = max(1, int(tx.get_module_count()))
+            except Exception as e:
+                logger.warning("Could not read the transmitter module count: %s", e)
+                n = 1
+            modules = [_read_config_sn(tx, f"TXM {m}", module=m) for m in range(n)]
+    return {"console": console, "modules": modules,
+            "console_connected": hv_ok, "tx_connected": tx_ok}
+
+
 def read_lifu_identity(lifu) -> dict:
     """Serial numbers, base58 hardware IDs and firmware versions of a
     connected LIFU interface: the console (HV controller) and every

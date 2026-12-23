@@ -650,3 +650,49 @@ def test_a_real_session_needs_the_released_preset_file(tmp_path):
             mod.main([step, "--session", str(tmp_path / "s"), "--preset", str(tmp_path / "none.json")])
     with pytest.raises(SystemExit, match="run the session step first"):
         mod.main(["peaks", "--session", str(tmp_path / "s")])
+
+
+def test_run_takes_the_method_results_kept_with_the_code(tmp_path, monkeypatch):
+    """A real run needs no method-validation folder: the constants come with the code, and the report
+    names where they were measured. A folder still overrides them."""
+    v14 = _script()
+    preset = tmp_path / "released.json"
+    preset.write_text("{}")
+    steps = []
+
+    def step(name, rest, own_process):  # no hardware: each step just passes
+        steps.append(name)
+        v14.update_session(tmp_path, depth_ok=True, tilt_ok=True)
+    monkeypatch.setattr(v14, "_run_step", step)
+    v14.main(["run", "--session", str(tmp_path), "--preset", str(preset), "--free-train-duty-ok"])
+    assert steps == list(v14.RUN_STEPS)
+    st = v14.session_state(tmp_path)
+    m = json.loads(v14.METHOD_FILE.read_text(encoding="utf-8"))
+    kept = set(m) - {"source", "clean_start_margin_us"}
+    assert {k: st[k] for k in kept} == {k: m[k] for k in kept}
+    assert st["clean_start_margin_us"] == 2.0  # `run`'s default, not the 0.5 rfcheck measured
+    assert set(m) - {"source"} <= set(v14.METHOD_KEYS)
+    assert "development_20261211" in st["method_session"]["path"]
+    assert st["method_session"]["train_check_ok"] is True and st["method_session"]["rfcheck_ok"] is False
+    assert va._energy_fraction(st, load_preset(None)) == pytest.approx(1 - 0.847484 / 50000, abs=1e-9)
+
+    newer = tmp_path / "newer"
+    newer.mkdir()
+    v14.update_session(newer, **{**m, "shortfall_us": 1.5})
+    run = ["run", "--session", str(tmp_path), "--preset", str(preset), "--free-train-duty-ok"]
+    v14.main([*run, "--method-session", str(newer)])
+    st = v14.session_state(tmp_path)
+    assert (st["shortfall_us"], st["clean_start_margin_us"]) == (1.5, 2.0)
+    v14.main([*run, "--clean-start-margin-us", "3"])
+    assert v14.session_state(tmp_path)["clean_start_margin_us"] == 3.0
+
+
+def test_timing_fires_the_clinical_sequence_at_15_v():
+    """No separate low-voltage file: only the voltage and its range change."""
+    p = load_preset(None)
+    tp = _script().timing_preset(p)
+    assert (tp.voltage, tp.voltage_range) == (15.0, (15.0, 15.0))
+    assert (tp.sha256, tp.path) == (p.sha256, p.path)
+    assert tp.delays_s is p.delays_s and tp.apodization is p.apodization
+    changed = {k for k in p.data if tp.data[k] != p.data[k]}
+    assert changed == {"voltage", "voltage_range"} and p.voltage == 30.0
