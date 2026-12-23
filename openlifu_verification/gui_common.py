@@ -676,6 +676,17 @@ class RunningDialog(QDialog):
         """Hook for subclasses: called with each raw log message
         before the phase table is checked."""
 
+    def set_phase_seconds(self, index: int, seconds: float) -> None:
+        """Replace phase ``index``'s expected length (e.g. with the
+        run's own estimate once it is logged)."""
+        old = self._phases[index]
+        self._phases[index] = _Phase(old.marker, old.label, max(float(seconds), 0.0))
+        self._phase_starts = [0.0]
+        for p in self._phases[:-1]:
+            self._phase_starts.append(self._phase_starts[-1] + p.seconds)
+        self._total_s = max(self._phase_starts[-1] + self._phases[-1].seconds, 1e-9)
+        self._refresh_time_text()
+
     def set_phase_fraction(self, fraction: float) -> None:
         """Report how much of the current phase is done (0..1), for
         long phases that log their own progress. The bar then follows
