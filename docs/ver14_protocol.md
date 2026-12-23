@@ -86,9 +86,8 @@ One sample (one array on one console). The number of samples is set by the sampl
 | 29 | Check A15 | In the report's acceptance table, read row A15: Depth below the pad where I_TA averaged over a 5 mm radius is largest. Record the value. | Result 'pass': 15 to 35 mm. |
 | 30 | Check A16 | In the report's acceptance table, read row A16: -6 dB beamwidth, x. Record the value. | Result 'pass': 6 to 8 mm. |
 | 31 | Check A17 | In the report's acceptance table, read row A17: -6 dB beamwidth, y. Record the value. | Result 'pass': 6 to 8 mm. |
-| 32 | Check A18 | In the report's acceptance table, read row A18: -3 dB axial length. Record the value. | Result 'pass': 20 to 40 mm. |
-| 33 | Check A19 | In the report's acceptance table, read row A19: I_TA outside a 10 mm radius cylinder on the beam axis, all mapped depths, fraction of the I_TA peak (< 0.5). Record the value. | Result 'pass': ≤ 0.5. |
-| 34 | Check A20 | In the report's acceptance table, read row A20: Peak I_TA at z = 58 mm, fraction of the I_TA peak. Record the value. | Result 'pass': ≤ 0.85. |
+| 32 | Check A18 | In the report's acceptance table, read row A18: I_TA outside a 10 mm radius cylinder on the beam axis, all mapped depths, fraction of the I_TA peak (< 0.5). Record the value. | Result 'pass': ≤ 0.5. |
+| 33 | Check A19 | In the report's acceptance table, read row A19: Peak I_TA at z = 58 mm, fraction of the I_TA peak. Record the value. | Result 'pass': ≤ 0.85. |
 
 ### What the script does during 'Wait for the run'
 
@@ -106,7 +105,7 @@ If a stage stops, the run can be started again with the same command: finished s
 
 ## Acceptance criteria
 
-Each row of the report's acceptance table is one criterion and one procedure step (A1–A20), so a failed test names the row that failed.
+Each row of the report's acceptance table is one criterion and one procedure step (A1–A19), so a failed test names the row that failed.
 
 | Row | Requirement | Criterion | Rule |
 |---|---|---|---|
@@ -127,9 +126,8 @@ Each row of the report's acceptance table is one criterion and one procedure ste
 | A15 | PRODREQ-13; SPEC-2 13.1 | Depth below the pad where I_TA averaged over a 5 mm radius is largest: 15 to 35 mm | Simple |
 | A16 | PRODREQ-13; SPEC-2 13.2 | -6 dB beamwidth, x: 6 to 8 mm | Simple |
 | A17 | PRODREQ-13; SPEC-2 13.2 | -6 dB beamwidth, y: 6 to 8 mm | Simple |
-| A18 | PRODREQ-13; SPEC-2 13.3 | -3 dB axial length: 20 to 40 mm | Simple |
-| A19 | PRODREQ-14 p1; SPEC-2 13.4 | I_TA outside a 10 mm radius cylinder on the beam axis, all mapped depths, fraction of the I_TA peak (< 0.5): ≤ 0.5 | Simple |
-| A20 | PRODREQ-14 p1; SPEC-2 13.5 | Peak I_TA at z = 58 mm, fraction of the I_TA peak: ≤ 0.85 | Simple |
+| A18 | PRODREQ-14 p1; SPEC-2 13.4 | I_TA outside a 10 mm radius cylinder on the beam axis, all mapped depths, fraction of the I_TA peak (< 0.5): ≤ 0.5 | Simple |
+| A19 | PRODREQ-14 p1; SPEC-2 13.5 | Peak I_TA at z = 58 mm, fraction of the I_TA peak: ≤ 0.85 | Simple |
 
 Simple acceptance: the measured value within the limit. Guarded acceptance: the measured value plus its expanded uncertainty (k = 2) within the limit (DV-plan decision rule). The report shows the expanded uncertainty of each guarded row.
 

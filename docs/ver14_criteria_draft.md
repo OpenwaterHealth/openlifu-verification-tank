@@ -5,12 +5,13 @@ Status: **DRAFT for Peter's review.** Nothing goes to Matrix until Peter approve
 What changed since draft 2:
 - **Depth** is now judged on the average within 5 mm of the beam axis, 15 to 35 mm below the pad (Peter, 23 Dec).
 - **Off-axis** is now judged outside a cylinder of 10 mm radius, not a 10 mm square (Peter, 23 Dec).
+- The **axial length** limit is dropped (Peter, 23 Dec). The length is still reported, for information. The rows after it move up by one: off-axis is now A18 and z = 58 mm is A19.
 - A **second array** has been measured. No nominal value needs to change yet.
 
 SPEC-2's old simulated values are retired:
 - **Nominal values** come from the 18 Dec measurement, rounded by Peter toward the simulation values.
 - **Preset values** (PNP, MI, ISPPA, ISPTA, TIS) are the declared values in 500-00035 and match diathermy PR #141.
-- **Beam values** (ERA, width, length) are stated in VER-14 itself.
+- **Beam values** (ERA, width) are stated in VER-14 itself.
 
 ## Two arrays against the draft values
 
@@ -36,9 +37,10 @@ Values are derated 0.3 dB/cm/MHz below the 8 mm pad, unless marked "water".
 | A14 | Single fault (35 V), ISPTA | limit | ≤ 3 W/cm² | 1.23 | 1.36 | 1.29 | 24 % |
 | A15 | Depth below the pad, 5 mm radius average, water | 25 ± 10 mm | 15–35 mm | 27.2 | 29.1 | 28.2 | 4 mm |
 | A16, A17 | −6 dB beamwidth, x / y | 11.5 ± 1.5 mm | 10–13 mm | 11.5 / 11.7 | 11.4 / 11.5 | 11.4 / 11.6 | 0.5 mm |
-| A18 | −3 dB axial length | 50 ± 15 mm | 35–65 mm | 53.8 | at least 52.6 | – | 2.5 mm |
-| A19 | Outside 10 mm radius, fraction of peak | limit | ≤ 0.5 | 0.13 | 0.11 | 0.12 | 15 % |
-| A20 | Highest point at z = 58 mm, fraction of peak | limit | ≤ 0.85 | 0.63 | 0.61 | 0.62 | 15 % |
+| A18 | Outside 10 mm radius, fraction of peak | limit | ≤ 0.5 | 0.13 | 0.11 | 0.12 | 15 % |
+| A19 | Highest point at z = 58 mm, fraction of peak | limit | ≤ 0.85 | 0.63 | 0.61 | 0.62 | 15 % |
+
+For information: the −3 dB axial length was 53.8 mm on array 1 and at least 52.6 mm on array 2. The beam is already at or above half its peak where the scan starts, so this length depends on the starting depth. The depth and z = 58 mm limits bound the beam at both ends.
 
 Every value on both arrays is inside its range. Array 2 is higher than nominal by 6 % in pressure and 9 % in ISPPA, both well inside the tolerance and the measurement uncertainty.
 
@@ -54,7 +56,7 @@ Every value on both arrays is inside its range. Array 2 is higher than nominal b
 - That also shows in the derated values: 27.0 mm on array 1, 23.8 mm on array 2. Both ways are inside the range.
 - The two axial maps give four radial cuts, so this assumes a roughly round beam. Against the full planes the cuts agree within 3 % at the two deeper planes, and within 12 % at z = 11 mm, where the average is far below its maximum.
 
-**Off-axis (A19).** The largest value at any measured point more than 10 mm from the beam axis, at any depth, as a fraction of the I_TA peak. The ring from 5 to 10 mm is in neither check.
+**Off-axis (A18).** The largest value at any measured point more than 10 mm from the beam axis, at any depth, as a fraction of the I_TA peak. The ring from 5 to 10 mm is in neither check.
 
 **The z_peak plane stays at the highest point,** not at the disc-average depth. ISPTA has to be measured at the highest point, and the beamwidth is read there. On array 1 the two depths are 6 mm apart, on array 2 less than 1 mm.
 
@@ -85,13 +87,14 @@ Step 3 has to be re-checked when the real budget is derived.
 
 ## Changes this needs in Matrix (on Peter's approval)
 
-- **PRODREQ-13:** define the depth as the depth where the average within 5 mm of the beam axis is largest. The 25 ± 10 mm stays. Its beamwidth and axial length limits still hold the old 7 ± 1 mm and 30 ± 10 mm.
+- **PRODREQ-13:** define the depth as the depth where the average within 5 mm of the beam axis is largest. The 25 ± 10 mm stays. Remove the 30 ± 10 mm axial length. Its beamwidth limit still holds the old 7 ± 1 mm (open question 1).
 - **PRODREQ-14, first paragraph:** replace the 10 × 10 mm square with "more than 10 mm from the beam axis, at any depth". The 50 % and 85 % limits stay.
 - **VER-14:**
-  - New wording for rows A15 and A19, and "sidelobes" becomes "off-axis exposure" in the purpose and analysis text.
+  - Remove the axial length row (A18 in Matrix today) and renumber the two rows after it.
+  - New wording for the depth and off-axis rows, and "sidelobes" becomes "off-axis exposure" in the purpose and analysis text.
   - Replace "SPEC-2 values file" and "SPEC-2 tolerance" with the nominal values and tolerances above.
   - Name 500-00035 as the source of the preset's declared values.
-- **DOC-24 (VER-14 protocol):** the same rewording in steps A15 and A19, the set-up and the analysis.
+- **DOC-24 (VER-14 protocol):** the same rewording and renumbering in the acceptance steps, the set-up and the analysis.
 - **VER-80:** step "Effective intensity within the SPEC-2 tolerance of the SPEC-2 nominal value". The plane sum gives 0.14 W/cm² (array 1) and 0.11 W/cm² (array 2); the balance value should replace it once measured.
 - **500-00035:** declared PNP 410 kPa, MI 0.65, ISPPA 5.8 W/cm², ISPTA 750 mW/cm², TIS 1.2.
 - **Uncertainty budget:** derive it, approve it and put it under document control, so VER-14's "approved budget" points at something real.
@@ -100,7 +103,6 @@ The exact PRODREQ text was not re-read for this draft. Check it against the live
 
 ## Open questions
 
-1. **Axial length (A18).** The beam is already above half its peak at the shallowest depth scanned (2 mm below the pad) on array 2, and exactly at half on array 1. So the length really measures where the scan starts. Drop this row? The depth and z = 58 mm limits already bound the beam at both ends.
-2. **Beamwidth.** ± 1.5 mm around 11.5 mm? No standard sets it. PRODREQ-13 would have to change to match.
-3. **PNP tolerance.** ± 15 % (1.25 × the 12 % pressure U), or ± 20 %?
-4. **TIS tolerance.** SPEC-2 shows ± 20 % with ± 30 % proposed. Both arrays pass either way, but ± 20 % is smaller than the 25 % placeholder U.
+1. **Beamwidth.** ± 1.5 mm around 11.5 mm? No standard sets it. PRODREQ-13 would have to change to match.
+2. **PNP tolerance.** ± 15 % (1.25 × the 12 % pressure U), or ± 20 %?
+3. **TIS tolerance.** SPEC-2 shows ± 20 % with ± 30 % proposed. Both arrays pass either way, but ± 20 % is smaller than the 25 % placeholder U.
