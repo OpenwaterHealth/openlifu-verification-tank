@@ -113,7 +113,7 @@ def test_fake_session_end_to_end(tmp_path):
     s.main(["peaks", *common, "--foci", "1-2", "--peak-repeats", "3", "--averages", "2"])
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({
-        "axial": {"lateral_half_mm": 4, "lateral_step_mm": 2, "z_from_mm": 20, "z_to_mm": 50, "z_step_mm": 10},
+        "axial": {"lateral_half_mm": 6, "lateral_step_mm": 2, "z_from_mm": 20, "z_to_mm": 50, "z_step_mm": 10},
         "zpeak": {"inner_half_mm": 4, "inner_step_mm": 2, "outer_half_mm": 12, "outer_step_mm": 6},
         "plane11": {"inner_half_mm": 6, "inner_step_mm": 3, "outer_half_mm": 12, "outer_step_mm": 6},
         "post": {"inner_half_mm": 4, "inner_step_mm": 4, "outer_half_mm": 12, "outer_step_mm": 12}}))
@@ -144,7 +144,8 @@ def test_fake_session_end_to_end(tmp_path):
     res = s.main(["analyze", "--session", str(sess)])
     assert res["map_sources"]["plane11"] == {k: "summed (SONIQ scan)" for k in range(1, 17)}
     assert set(res["soniq_spot_check"]) == set(grids)
-    for k in ("ispta_w_cm2", "z_peak_mm", "width_6db_x_mm", "sidelobe_ratio", "post_target_ratio", "era_cm2",
+    for k in ("ispta_w_cm2", "z_peak_mm", "width_6db_x_mm", "disc_depth_below_pad_mm", "offaxis_ratio", "post_target_ratio",
+              "era_cm2",
               "bnr", "i_e_w_cm2", "tis", "ispta_sf_w_cm2"):
         assert np.isfinite(res[k]), k
     assert res["ispta_sf_w_cm2"] == pytest.approx(res["ispta_w_cm2"] * (35 / 30) ** 2)
@@ -543,3 +544,37 @@ def test_run_repeats_a_step_that_lost_the_connection(monkeypatch):
     monkeypatch.setattr(v14, "main", lost_once)
     v14._run_step("align", ["--session", "x"], False)
     assert calls == [["align", "--session", "x"]] * 2
+
+
+def _grid(points_and_ita):
+    """A GridData-like grid at duty 1 from {(x, y, z): I_TA}."""
+    from openlifu_verification import ver14_analysis as va
+    g = va.GridData.__new__(va.GridData)
+    g.pts = np.array(list(points_and_ita), float)
+    g.ipa_sum = np.array(list(points_and_ita.values()), float)
+    g.ipa = np.full((1, len(g.pts)), np.nan)
+    return g
+
+
+def test_disc_average_of_a_known_beam():
+    from openlifu_verification import ver14_analysis as va
+    s = 4.0
+
+    def beam(x, y, z):
+        return np.exp(-(x * x + y * y) / (2 * s * s)) * (1 - ((z - 35) / 60) ** 2)
+    lat, zs = np.arange(-12, 13), np.arange(10, 66, 2.5)
+    cuts = {"axial_xz": _grid({(x, 0, z): beam(x, 0, z) for x in lat for z in zs}),
+            "axial_yz": _grid({(0, y, z): beam(0, y, z) for y in lat for z in zs})}
+    z, disc = va.disc_profile(cuts, 1.0, 1.0)
+    exact = 2 * s * s / 25 * (1 - np.exp(-25 / (2 * s * s)))
+    assert z[np.argmax(disc)] == 35.0 and disc.max() == pytest.approx(exact, rel=0.01)
+    plane = _grid({(x, y, 35): beam(x, y, 35) for x in lat for y in lat})
+    assert va.disc_mean_plane(plane, plane.ita(1.0)) == pytest.approx(exact, rel=0.01)
+    # A spike narrower than the disc moves the highest point but not the depth.
+    cuts["axial_xz"].ipa_sum[(cuts["axial_xz"].pts[:, 0] == 0) & (cuts["axial_xz"].pts[:, 2] == 50)] = 1.05
+    z, disc = va.disc_profile(cuts, 1.0, 1.0)
+    assert z[np.argmax(disc)] == 35.0
+    # A grid that stops short of the radius gives no value.
+    short = {g: _grid({k: v for k, v in zip(map(tuple, d.pts), d.ipa_sum) if abs(k[0]) + abs(k[1]) <= 4})
+             for g, d in cuts.items()}
+    assert not va.disc_profile(short, 1.0, 1.0)[0].size

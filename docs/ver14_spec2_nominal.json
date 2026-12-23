@@ -20,11 +20,11 @@
     {"id": "PRODREQ-12 p2", "label": "Plane BNR <= 8 (11 mm plane)", "key": "bnr", "unit": "", "max": 8.0, "rule": "guarded", "uncertainty": "bnr", "source": "11 mm plane"},
     {"id": "PRODREQ-12 p2", "label": "Single fault (35 V): ISPTA <= 3 W/cm2", "key": "ispta_sf_w_cm2", "unit": "W/cm2", "max": 3.0, "rule": "guarded", "uncertainty": "intensity", "source": "maps x (35/V)^2"},
     {"ver": "balance", "id": "PRODREQ-12 p2", "label": "Single fault (35 V): effective intensity <= 3 W/cm2", "key": "i_e_sf_w_cm2", "unit": "W/cm2", "max": 3.0, "rule": "guarded", "uncertainty": "effective_intensity", "source": "x (35/V)^2"},
-    {"id": "PRODREQ-13; SPEC-2 13.1", "label": "Depth of the I_TA maximum below the pad (25 +/- 10 mm)", "key": "z_peak_below_pad_mm", "unit": "mm", "nominal": 25.0, "tol_abs": 10.0, "rule": "simple", "uncertainty": "position", "source": "axial maps"},
+    {"id": "PRODREQ-13; SPEC-2 13.1", "label": "Depth below the pad where I_TA averaged over a 5 mm radius is largest (25 +/- 10 mm)", "key": "disc_depth_below_pad_mm", "unit": "mm", "nominal": 25.0, "tol_abs": 10.0, "rule": "simple", "uncertainty": "disc_depth", "source": "axial maps"},
     {"id": "PRODREQ-13; SPEC-2 13.2", "label": "-6 dB beamwidth, x (7 +/- 1 mm)", "key": "width_6db_x_mm", "unit": "mm", "nominal": 7.0, "tol_abs": 1.0, "rule": "simple", "uncertainty": "width", "source": "z_peak plane"},
     {"id": "PRODREQ-13; SPEC-2 13.2", "label": "-6 dB beamwidth, y (7 +/- 1 mm)", "key": "width_6db_y_mm", "unit": "mm", "nominal": 7.0, "tol_abs": 1.0, "rule": "simple", "uncertainty": "width", "source": "z_peak plane"},
     {"id": "PRODREQ-13; SPEC-2 13.3", "label": "-3 dB axial length (30 +/- 10 mm)", "key": "axial_length_3db_mm", "unit": "mm", "nominal": 30.0, "tol_abs": 10.0, "rule": "simple", "uncertainty": "axial_length", "source": "axial maps"},
-    {"id": "PRODREQ-14 p1; SPEC-2 13.4", "label": "I_TA outside the 10 x 10 mm square at z_peak, fraction of peak (< 0.5)", "key": "sidelobe_ratio", "unit": "", "max": 0.5, "rule": "simple", "uncertainty": "ratio", "source": "z_peak plane"},
+    {"id": "PRODREQ-14 p1; SPEC-2 13.4", "label": "I_TA outside a 10 mm radius cylinder on the beam axis, all mapped depths, fraction of the I_TA peak (< 0.5)", "key": "offaxis_ratio", "unit": "", "max": 0.5, "rule": "simple", "uncertainty": "ratio", "source": "all maps"},
     {"id": "PRODREQ-14 p1; SPEC-2 13.5", "label": "Peak I_TA at z = 58 mm, fraction of the I_TA peak (< 0.85)", "key": "post_target_ratio", "unit": "", "max": 0.85, "rule": "simple", "uncertainty": "ratio", "source": "post-target plane"}
   ]
 }

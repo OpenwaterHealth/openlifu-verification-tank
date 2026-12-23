@@ -34,7 +34,8 @@ PAD_MM = 8.0
 ALPHA_DB_CM_MHZ = 0.3
 C_TIS1_MW_MHZ = 210.0      # IEC 62359 TIS constant (mW MHz)
 ELEMENT_PITCH_MM = 5.0
-SQUARE_HALF_MM = 5.0       # SPEC-2 13.4: the 10 x 10 mm square around the beam axis
+DISC_R_MM = 5.0            # the beam's depth is read from I_TA averaged over this disc on the beam axis
+CYLINDER_R_MM = 10.0       # off-axis I_TA is judged outside this cylinder on the beam axis, at every mapped depth
 
 
 # ---------------------------------------------------------------- loading
@@ -181,6 +182,36 @@ def axial_profile(grids: list[GridData], duty: float, ef: float) -> tuple[np.nda
                 best[z] = v
     z = np.array(sorted(best))
     return z, np.array([best[k] for k in z])
+
+
+def disc_profile(cuts: dict[str, GridData], duty: float, ef: float, radius: float = DISC_R_MM
+                 ) -> tuple[np.ndarray, np.ndarray]:
+    """Per z, I_TA averaged over a disc of ``radius`` on the beam axis (x = y = 0, where `align` put it).
+    The axial grids cross the disc along x and along y, which gives four radial cuts; each stands for the
+    quarter of the disc around it: mean = 2/R^2 x the integral of I(r) r dr. Empty if a grid stops short of
+    the radius."""
+    per_z: dict[float, list[float]] = {}
+    r = np.linspace(0.0, radius, 201)
+    for g, d in cuts.items():
+        ita, lat = d.ita(duty, ef), d.pts[:, 0 if g == "axial_xz" else 1]
+        for z in np.unique(d.pts[:, 2]):
+            m = (d.pts[:, 2] == z) & np.isfinite(ita)
+            o = np.argsort(lat[m])
+            u, v = lat[m][o], ita[m][o]
+            if not u.size or u[0] > -radius + 1e-6 or u[-1] < radius - 1e-6:
+                continue
+            for side in (1.0, -1.0):
+                f = np.interp(side * r, u, v) * r
+                per_z.setdefault(float(z), []).append(float(((f[1:] + f[:-1]) / 2 * np.diff(r)).sum() * 2 / radius ** 2))
+    z = np.array(sorted(k for k, v in per_z.items() if len(v) == 2 * len(cuts)))
+    return z, np.array([np.mean(per_z[k]) for k in z])
+
+
+def disc_mean_plane(d: GridData, ita: np.ndarray, radius: float = DISC_R_MM) -> float:
+    """I_TA averaged over the same disc from a whole lateral plane."""
+    ax, ay, v = regrid(d.pts, ita, radius, 0.25)
+    X, Y = np.meshgrid(ax, ay, indexing="ij")
+    return float(v[np.hypot(X, Y) <= radius].mean())
 
 
 LEVEL_STEP_DB = 3.0  # axial grids: the largest I_TA may not change by more than this between neighbouring z rows
@@ -391,6 +422,21 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
         res.update(z_peak_mm=zp, z_peak_below_pad_mm=zp - PAD_MM, axial_length_3db_mm=l3, axial_length_3db_closed=f3,
                    axial_length_6db_mm=l6, axial_profile={"z_mm": z, "ita_w_cm2": prof})
         ispta_candidates.append(float(np.nanmax(prof)))
+        zd, disc = disc_profile({g: grids[g] for g in ("axial_xz", "axial_yz") if grids.get(g) in ax}, duty, ef)
+        if zd.size:
+            zm, dm = _parabolic_peak(zd, disc)
+            derated = disc * np.array([derate_i(max(v - PAD_MM, 0), f_mhz) for v in zd])
+            near = zd[disc >= 0.97 * dm] - PAD_MM
+            res.update(disc_depth_below_pad_mm=zm - PAD_MM, disc_ita_max_w_cm2=dm,
+                       disc_depth_derated_below_pad_mm=_parabolic_peak(zd, derated)[0] - PAD_MM,
+                       disc_depth_within_3pct_mm=[float(near.min()), float(near.max())],
+                       disc_profile={"z_mm": zd, "ita_w_cm2": disc})
+            res["disc_check"] = {
+                g: {"z_mm": float(d.pts[0, 2]),
+                    "cuts_over_plane": float(np.interp(d.pts[0, 2], zd, disc)) / disc_mean_plane(d, d.ita(duty, ef))}
+                for g, d in grids.items() if not g.startswith("axial") and not d.empty and d.complete}
+            if len(ax) < 2:
+                res["notes"].append("disc average: only one axial grid, so two radial cuts instead of four")
         # Emission-window vs clean-window agreement is checked per point in the `pulse` step;
         # here, report where the axial maps used each method.
     zg = grids.get("zpeak")
@@ -403,17 +449,13 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
         line_y = np.isclose(zg.pts[:, 0], xc) & (np.abs(zg.pts[:, 1] - yc) <= 15)
         wx, fx = width_at(zg.pts[line_x, 0], ita[line_x], 0.25)
         wy, fy = width_at(zg.pts[line_y, 1], ita[line_y], 0.25)
-        outside = (np.abs(zg.pts[:, 0]) > SQUARE_HALF_MM) | (np.abs(zg.pts[:, 1]) > SQUARE_HALF_MM)
-        j = int(np.nanargmax(np.where(outside, ita, -np.inf)))
         xs, ys, I = regrid(zg.pts, ita, float(np.max(np.abs(zg.pts[:, :2]))))
         res.update(zpeak_plane={"z_mm": float(zc), "peak_x_mm": float(xc), "peak_y_mm": float(yc),
                                 "ita_peak_w_cm2": float(ita[i]), "width_6db_x_mm": wx, "width_6db_y_mm": wy,
                                 "widths_closed": bool(fx and fy),
                                 "area_6db_mm2": float((I >= 0.25 * ita[i]).sum() * (xs[1] - xs[0]) ** 2),
                                 "plane_power_w": float(I.sum() * ((xs[1] - xs[0]) / 10) ** 2)},
-                   width_6db_x_mm=wx, width_6db_y_mm=wy,
-                   sidelobe_ratio=float(ita[j] / ita[i]),
-                   sidelobe_at_mm=[float(zg.pts[j, 0]), float(zg.pts[j, 1])])
+                   width_6db_x_mm=wx, width_6db_y_mm=wy)
     pg = grids.get("post")
     if pg is not None and not pg.empty and pg.complete:
         ita = pg.ita(duty, ef)
@@ -431,6 +473,21 @@ def _analyze(session: Path, st: dict, preset, balance_power_w, mirror) -> dict:
             res["ispta_derated_w_cm2"] = ispta * derate_i(max(res["z_peak_mm"] - PAD_MM, 0), f_mhz)
         if "post_plane" in res:
             res["post_target_ratio"] = res["post_plane"]["ita_max_w_cm2"] / ispta
+        off = {}
+        for g, d in grids.items():  # every mapped point outside the cylinder, whatever its depth
+            if d.empty or not d.complete:
+                continue
+            v = np.where(np.hypot(d.pts[:, 0], d.pts[:, 1]) > CYLINDER_R_MM + 1e-6, d.ita(duty, ef), np.nan)
+            if np.isfinite(v).any():
+                j = int(np.nanargmax(v))
+                off[g] = {"ratio": float(v[j] / ispta), "at_mm": [float(c) for c in d.pts[j]]}
+        if off:
+            worst = max(off, key=lambda g: off[g]["ratio"])
+            res["offaxis"] = off
+            if {"zpeak", "plane11", "post"} <= set(off):
+                res.update(offaxis_ratio=off[worst]["ratio"], offaxis_at_mm=off[worst]["at_mm"])
+            else:
+                res["notes"].append("off-axis check not judged: it needs the 11 mm, z_peak and post-target planes")
 
     # ---- 11 mm plane: IEC 60601-2-5 equivalents
     d = grids.get("plane11")
@@ -551,10 +608,15 @@ def _square(ax, half: float, **kw) -> None:
     ax.plot([-half, half, half, -half, -half], [-half, -half, half, half, -half], **kw)
 
 
+def _circle(ax, radius: float, **kw) -> None:
+    a = np.linspace(0, 2 * np.pi, 181)
+    ax.plot(radius * np.cos(a), radius * np.sin(a), **kw)
+
+
 def figures(session: Path, res: dict, preset, out_dir: Path) -> list[tuple[str, str]]:
     """Beam plots of the summed time-averaged intensity; returns (file, caption) for the report.
     Axial grids: linear and dB. Planes: the whole plane in dB (where grating or side lobes would
-    show) and the fine region on a linear scale with the -6 dB contour and the 10 x 10 mm square."""
+    show) and the fine region on a linear scale with the -6 dB contour and the 10 mm radius cylinder."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -590,10 +652,14 @@ def figures(session: Path, res: dict, preset, out_dir: Path) -> list[tuple[str, 
             axs[0].tricontour(lat, pts[:, 2], ita, levels=[0.5 * peak], colors="w", linewidths=0.8)
             if "z_peak_mm" in res:
                 axs[0].axhline(res["z_peak_mm"], color="w", ls=":", lw=0.8)
+            for axx in axs:
+                for edge in (-CYLINDER_R_MM, CYLINDER_R_MM):
+                    axx.axvline(edge, color="r", lw=0.8)
             axs[0].set_title(f"{g}: linear; white: -3 dB, dotted: z_peak")
             axs[1].set_title(f"{g}: dB")
             cap = (f"{g}: summed time-averaged intensity in the {ax_name}-z plane through the axis, peak "
-                   f"{peak:.3g} W/cm2. Left linear (-3 dB contour; z_peak dotted), right dB.")
+                   f"{peak:.3g} W/cm2. Left linear (-3 dB contour; z_peak dotted), right dB. "
+                   f"Red: the {CYLINDER_R_MM:g} mm radius cylinder.")
         else:
             z = float(pts[0, 2])
             inner = float((plan.get(g) or {}).get("inner_half_mm") or 15.0)
@@ -609,31 +675,42 @@ def figures(session: Path, res: dict, preset, out_dir: Path) -> list[tuple[str, 
             sc = axs[1].tricontourf(pts[fine, 0], pts[fine, 1], ita[fine], levels=30)
             fig.colorbar(sc, ax=axs[1], label="I_TA (W/cm2)")
             axs[1].tricontour(pts[fine, 0], pts[fine, 1], ita[fine], levels=[0.25 * peak], colors="w", linewidths=0.9)
-            _square(axs[1], SQUARE_HALF_MM, color="r", lw=0.8)
-            if g == "zpeak" and res.get("sidelobe_at_mm"):
-                axs[1].plot(*res["sidelobe_at_mm"], "r+", ms=10)
-            axs[1].set_title(f"{g}: fine region, linear; white: -6 dB, red: 10 x 10 mm square")
+            off = (res.get("offaxis") or {}).get(g)
+            for axx in axs:
+                _circle(axx, CYLINDER_R_MM, color="r", lw=0.8)
+                if off:
+                    axx.plot(*off["at_mm"][:2], "r+", ms=10)
+            axs[1].set_title(f"{g}: fine region, linear; white: -6 dB, red: {CYLINDER_R_MM:g} mm radius")
             for axx in axs:
                 axx.set_xlabel("x (mm)")
                 axx.set_ylabel("y (mm)")
                 axx.set_aspect("equal")
             cap = (f"{g}: summed time-averaged intensity at z = {z:g} mm, peak {peak:.3g} W/cm2. Left: the whole "
                    f"scanned plane in dB re its peak (floor {DB_FLOOR:g} dB; dots are measured points, dashed the "
-                   f"fine region). Right: the fine region, linear, with the -6 dB contour and the 10 x 10 mm square"
-                   + ("; + marks the largest value outside the square." if g == "zpeak" else "."))
+                   f"fine region). Right: the fine region, linear, with the -6 dB contour. Red: the "
+                   f"{CYLINDER_R_MM:g} mm radius cylinder"
+                   + (f"; + marks the largest value outside it, {100 * off['ratio']:.0f} % of the I_TA peak." if off
+                      else "."))
         fig.savefig(out_dir / f"{g}.png", dpi=120)
         plt.close(fig)
         out.append((f"{g}.png", cap))
     if "axial_profile" in res:
         fig, axx = plt.subplots(figsize=(6, 4), constrained_layout=True)
-        axx.plot(res["axial_profile"]["z_mm"], res["axial_profile"]["ita_w_cm2"], "o-")
-        axx.axvline(res["z_peak_mm"], color="0.5", lw=0.8)
-        axx.set_xlabel("z from array face (mm)")
-        axx.set_ylabel("largest I_TA at this z (W/cm2)")
+        axx.plot(np.array(res["axial_profile"]["z_mm"]) - PAD_MM, res["axial_profile"]["ita_w_cm2"], "o-", color="0.6",
+                 ms=3, label="largest value")
+        if "disc_profile" in res:
+            axx.plot(np.array(res["disc_profile"]["z_mm"]) - PAD_MM, res["disc_profile"]["ita_w_cm2"], "o-", color="C0",
+                     label=f"average over {DISC_R_MM:g} mm radius")
+            axx.axvline(res["disc_depth_below_pad_mm"], color="C0", lw=0.8, ls="--")
+        axx.set_ylim(0, None)
+        axx.legend()
+        axx.set_xlabel("depth below the pad (mm)")
+        axx.set_ylabel("I_TA (W/cm2)")
         fig.savefig(out_dir / "axial_profile.png", dpi=120)
         plt.close(fig)
-        out.insert(0, ("axial_profile.png", "Largest summed I_TA at each depth across the axial grids; the line "
-                                            "marks z_peak."))
+        out.insert(0, ("axial_profile.png", "Summed I_TA at each depth: averaged over a disc of "
+                                            f"{DISC_R_MM:g} mm radius on the beam axis (its maximum, dashed, is the "
+                                            "beam's depth), and the largest value."))
     if "peaks" in res:
         pk = res["peaks"]
         fig, axs = plt.subplots(1, 2, figsize=(10, 4), constrained_layout=True)
@@ -709,13 +786,23 @@ def report(res: dict, st: dict, spec2: dict | None, budget: dict | None,
     L += ["## Values", "", "| Quantity | Value |", "|---|---|"]
     for k in ("frequency_khz", "pnp_max_mpa", "pnp_derated_max_mpa", "mi_water_max", "mi_derated_max",
               "mi_derated_full_z_max", "isppa_max_w_cm2", "isppa_derated_max_w_cm2", "pnp_spread_pct", "ispta_w_cm2",
-              "ispta_derated_w_cm2", "ispta_sf_w_cm2", "z_peak_mm", "z_peak_below_pad_mm", "width_6db_x_mm",
-              "width_6db_y_mm", "axial_length_3db_mm", "axial_length_6db_mm", "sidelobe_ratio", "post_target_ratio",
+              "ispta_derated_w_cm2", "ispta_sf_w_cm2", "disc_depth_below_pad_mm",
+              "disc_depth_derated_below_pad_mm", "disc_ita_max_w_cm2", "z_peak_mm", "z_peak_below_pad_mm",
+              "width_6db_x_mm", "width_6db_y_mm", "axial_length_3db_mm", "axial_length_6db_mm", "offaxis_ratio",
+              "post_target_ratio",
               "power_w", "power_source", "power_plane_sum_w", "plane_sum_vs_balance_pct", "era_cm2", "bnr", "bnr_abs",
               "i_e_w_cm2",
               "i_e_plane_sum_w_cm2", "i_e_balance_w_cm2", "i_e_sf_w_cm2", "tis"):
         if k in res:
             L.append(f"| {k} | {_fmt(res[k])} |")
+    if "disc_check" in res:
+        lo, hi = res["disc_depth_within_3pct_mm"]
+        L += ["", "## Depth and off-axis detail", "",
+              f"- The {DISC_R_MM:g} mm radius average is within 3 % of its maximum from {lo:.1f} to {hi:.1f} mm below the pad.",
+              "- That average from the axial cuts against the whole plane: " +
+              ", ".join(f"{c['cuts_over_plane']:.2f} at z {c['z_mm']:g} mm" for c in res["disc_check"].values()) + "."]
+        L += [f"- Largest I_TA outside {CYLINDER_R_MM:g} mm radius, {g}: {100 * o['ratio']:.1f} % of the peak at "
+              f"({o['at_mm'][0]:g}, {o['at_mm'][1]:g}, z {o['at_mm'][2]:g}) mm" for g, o in res.get("offaxis", {}).items()]
     if "focus_positions" in res:
         L += ["", "## Focus positions (against the preset)", ""]
         L += [f"- {k}: {_fmt(v) if not isinstance(v, list) else v}" for k, v in res["focus_positions"].items()]

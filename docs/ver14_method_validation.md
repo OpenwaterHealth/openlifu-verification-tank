@@ -281,13 +281,22 @@ one 50 ms pulse each every 100 ms). From the I_TA maps and the peaks:
   derated (MI derated over z − 8 mm and over z, both reported); the maxima go
   to acceptance. Focus positions against the preset: lateral error, depth
   offset, ring radius and rotation.
-- **Depth of the I_TA maximum** (z_peak, parabolic fit on the largest I_TA
-  per z across the axial planes), and that minus 8 mm (below the pad).
+- **Depth**: at each z of the axial planes, I_TA (water) averaged over a disc
+  of 5 mm radius on the beam axis (x = y = 0, set by `align`). The two planes
+  give four radial cuts, each standing for a quarter of the disc: mean
+  = 2/R² ∫ I(r) r dr. The depth is the maximum of that average (parabolic fit),
+  minus 8 mm (below the pad). The report compares the cuts with the whole-plane
+  average on the three lateral planes.
+- **z_peak**: depth of the highest I_TA (parabolic fit on the largest I_TA per z
+  across the axial planes). It places the z_peak plane, where the beamwidth is
+  read; it is reported, not judged.
 - **Axial length** where I_TA ≥ 50 % of the peak (−3 dB) and ≥ 25 % (−6 dB).
 - **Beamwidth** at z_peak where I_TA ≥ 25 % of its peak (−6 dB in
   pressure), in x and y through the peak, and the −6 dB area.
-- **Sidelobes**: largest I_TA at z_peak outside the 10 × 10 mm square around
-  the beam axis, as a fraction of the plane's peak.
+- **Off-axis**: largest I_TA at any mapped point outside a cylinder of 10 mm
+  radius on the beam axis, on every map (three lateral planes, and the axial
+  planes' outer 2 mm at every z), as a fraction of the spatial-peak I_TA. The
+  ring from 5 to 10 mm is in neither this check nor the depth average.
 - **Post-target**: largest I_TA on the z = 58 mm plane / spatial-peak ISPTA.
 - **11 mm plane (IEC 60601-2-5 equivalents)**: the measured points are
   interpolated to a 1 mm grid; A_BCS from the rose fit, ERA-equivalent
