@@ -5,8 +5,10 @@ This is the engineering record behind the VER-14 procedure
 measures and cleans each record, and the method-validation steps (`acq`,
 `rfcheck`, `pickup`, `pulse`, `train`) that are run **once per tank set-up
 and hydrophone** into a method-validation session, not on each unit. The
-per-unit VER run takes their results from that session
-(`run --method-session <folder>`).
+per-unit VER run takes their results from
+`openlifu_verification/ver14_method.json`, which holds the values of the
+session `development_20261211`. After a new method validation, update that
+file, or pass the new session with `run --method-session <folder>`.
 
 Up to rev. 5 (10 Dec) this file was the VER-14 protocol itself; Peter's
 review on 14 Dec split it: the per-unit procedure moved to
@@ -135,8 +137,12 @@ CHECK (Peter, 10 Dec); `train` must pass for the run to use train mode.
      the last switching edge and the sound, and times how long the
      band-passed pickup takes to fall back to the quiet level before
      emission. The longest of 16 records plus 0.25 µs, rounded up to
-     0.25 µs, becomes the start margin for the session. The end margin is
-     half a cycle (1.25 µs).
+     0.25 µs, becomes the start margin for the method-validation session.
+     The end margin is half a cycle (1.25 µs).
+   - The per-unit `run` does not use the measured margin (0.5 µs in
+     `development_20261211`). It uses 2 µs (Peter, 23 Dec), the margin both
+     arrays were measured with on 18 and 23 Dec, unless
+     `--clean-start-margin-us` is given.
    - Intensity needs one whole cycle of clean window, not three. `rfcheck`
      shows a single cycle at either end of the window reads the same as the
      whole window wherever it holds 3 or more, on axis from 18 to 35 mm.
@@ -323,6 +329,23 @@ Outputs in `<session>\analysis\`: `report.md`, `acceptance.csv`,
 `results.json`, and figures of each plane, the axial profile and the
 per-focus peaks.
 
+## 5a. Results in use: `development_20261211`
+
+Run on the AIMS PC on 11 Dec; `pulse` and `train` were repeated on 14 Dec.
+Only `train` passed. The other checks failed as shown, and the report prints
+them (except `acq`). **The last column is a proposal; Peter has not accepted it yet.**
+
+| Check | Result | Why it failed | Effect on VER-14 (proposed) |
+|---|---|---|---|
+| `acq` | Failed | SONIQ's averaged records read 12–20 % low in intensity, because the trigger jitters by 150 ns rms. | None: the script takes single records and does not use SONIQ's averaging. |
+| `rfcheck` | Failed | One narrow miss: a single cycle at either end of the window read up to 2.5 % off the whole window in intensity (limit 2 %; pressure passed). | The run now skips 2 µs instead of the measured 0.5 µs. The check has not been repeated at 2 µs. |
+| `pickup` | Failed | The emission window stays up to 2.4 % off the clean window (limit 2 %), from the hydrophone–array echo. In `rfcheck` it was up to 6.2 % off. | Expected. The uncertainty budget should use the larger figure wherever the emission window is read. |
+| `pulse` | Failed on one of three parts | The straight line through 50, 100, 200 and 500 µs misses the 50 µs point by 10 % (limit 2 %). | Very small: with 100, 200 and 500 µs only, as the command above asks for (`--pulse-steady-min-us 100`), the line fits within 1 % and the intensities agree within 0.4 %. A 10 µs error in the shortfall changes the 50 ms pulse by 0.02 %. |
+| `train` | Passed | – | Intensity within 1.4 % and pressure within 0.8 % of single-focus firing. |
+
+To close this properly, repeat `rfcheck` with `--clean-start-margin-us 2` and
+`pulse` with `--pulse-steady-min-us 100`, then update `ver14_method.json`.
+
 ## 6. Records
 
 The session folder is the raw record: `session.json` (configuration and
@@ -339,9 +362,10 @@ mapped everything (Peter, 11 Dec), apart from mounting the array at the start,
 and except `analyze`, which runs last because it needs the balance power. In
 order:
 
-1. Pulse timing of the clinical sequence with the 15 V `lowv` preset, with the
-   hydrophone back at the centre-focus peak, recorded on the timing
-   oscilloscope.
+1. Pulse timing is no longer a manual part: the `timing` step fires the
+   clinical preset at 15 V with the hydrophone at the centre-focus peak and
+   reads it through SONIQ. The release's `lowv` file is not needed; it
+   differs from the clinical file only in voltage, voltage range and label.
 2. On the radiation-force balance: the console drive voltage from the
    treatment log, power at 120 V mains (P_120 goes into
    `analyze --balance-power-w`), stability over a full treatment, and the
@@ -452,7 +476,8 @@ Notes:
   `rfcheck` folder. If only the last-cycle comparison fails,
   the sound starts to fall earlier than the arrival geometry says: rerun
   `rfcheck` with `--clean-end-margin-us 2.5` and pass the same to later
-  steps. `--clean-start-margin-us` overrides the measured start margin.
+  steps. `--clean-start-margin-us` overrides the start margin (the measured one in
+  these steps, 2 µs in `run`).
 - `pickup` will usually say CHECK on the bench (the hydrophone-array echo
   keeps the emission window a few % off the clean window). That is expected;
   it records the spread for the report and the maps go on.
