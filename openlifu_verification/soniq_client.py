@@ -60,6 +60,8 @@ PARAM_PII = "Pulse Intensity Integral"
 # SONIQ 5.3.7 closed itself three times when about 200,000 points were read back through the DLL
 # (11 Dec, and twice on 18 Dec); 80,000 never troubled it, and its own scans of 208,333 were fine.
 MAX_FETCH_POINTS = 100_000
+# Waits before trying again when a new connection answers with no values.
+RECONNECT_WAITS_S = (2.0, 5.0, 10.0)
 
 _STR_BUF = 1024
 
@@ -224,6 +226,16 @@ class SoniqError(RuntimeError):
     """A SONIQ call failed or returned a result other than Okay."""
 
 
+class SoniqConnectionLost(SoniqError):
+    """SONIQ's DLL is answering with its "no value" numbers: the connection is not a working one."""
+
+
+def _no_value(v) -> bool:
+    """The DLL's answer when it has nothing to say: the largest int or the largest double
+    (bench, 14 and 22 Dec: every reading, from a connection opened 0.2 s after the last closed)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and (v == 2147483647 or abs(v) > 1e300)
+
+
 def _find_dll(path: Optional[str]) -> Path:
     name = "SoniqClient64.dll" if ctypes.sizeof(ctypes.c_void_p) == 8 else "SoniqClient.dll"
     candidates = [Path(path)] if path else [Path(d) / name for d in DEFAULT_DLL_DIRS]
@@ -346,12 +358,39 @@ class SoniqClient:
 
     # -- plumbing ---------------------------------------------------
     def call(self, name: str, *args):
-        return self._exec.submit(lambda: getattr(self.dll, name)(*args)).result()
+        out = self._exec.submit(lambda: getattr(self.dll, name)(*args)).result()
+        if name.startswith("Get") and _no_value(out):
+            raise SoniqConnectionLost(f"SONIQ answered {name} with {out:g}, its \"no value\": the connection to "
+                                      "SONIQ is lost")
+        return out
+
+    def _open(self) -> None:
+        """Open the connection and see that SONIQ answers with real values; if not, close it, wait
+        and open it again."""
+        import time
+        for wait in (*RECONNECT_WAITS_S, None):
+            if not self.call("OpenSoniqConnection", self._host):
+                raise SoniqError(f"OpenSoniqConnection({self._host!r}) failed: is Soniq.exe running "
+                                 "and no other client connected?")
+            try:
+                self.call("GetScopeTimebase")
+                if self.call("GetScopeTriggerMode"):
+                    return
+                bad = "SONIQ gives no trigger mode"
+            except SoniqConnectionLost as e:
+                bad = str(e)
+            self.call("CloseSoniqConnection")
+            if wait is None:
+                raise SoniqConnectionLost(f"{bad}, also after {len(RECONNECT_WAITS_S)} reconnections")
+            logger.warning("%s; connecting again in %g s", bad, wait)
+            time.sleep(wait)
 
     def __enter__(self):
-        if not self.call("OpenSoniqConnection", self._host):
-            raise SoniqError(f"OpenSoniqConnection({self._host!r}) failed: is Soniq.exe running "
-                             "and no other client connected?")
+        try:
+            self._open()
+        except BaseException:
+            self._exec.shutdown(wait=True)
+            raise
         self.axes = Axes(self.call("GetOrientationXAxis"), self.call("GetOrientationYAxis"),
                          self.call("GetOrientationZAxis"))
         self._save_scope_state()
@@ -369,7 +408,7 @@ class SoniqClient:
         """The record SONIQ holds now (from before this connection), if any."""
         def work():
             n = self.dll.GetWaveformPoints()
-            if n <= 0:
+            if not 0 < n <= MAX_FETCH_POINTS:
                 return None
             buf = (ctypes.c_double * n)()
             self.dll.GetWaveformData(buf, n)
@@ -632,6 +671,9 @@ class SoniqClient:
             n = self.dll.GetWaveformPoints()
             if n <= 0:
                 raise SoniqError("SONIQ holds no waveform (0 points): the scope did not trigger")
+            if _no_value(n):
+                raise SoniqConnectionLost("SONIQ answered with no value for its record's length: the connection to "
+                                          "SONIQ is lost")
             if n > MAX_FETCH_POINTS:
                 raise SoniqError(f"SONIQ holds a {n}-point record; reading back more than {MAX_FETCH_POINTS} "
                                  "points has crashed SONIQ, so it is not read. Set fewer points per record")

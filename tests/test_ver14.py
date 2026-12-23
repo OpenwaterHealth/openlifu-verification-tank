@@ -473,3 +473,73 @@ def test_range_scaling_check_catches_a_scope_that_kept_its_range():
     assert not s.range_scaling_ok(0.060, 0.030, 0.02, 0.01)      # read at 10 mV/div, scope still at 20
     assert not s.range_scaling_ok(0.060, 0.012, 0.02, 0.004)     # read at 4 mV/div, scope still at 20
     assert s.range_scaling_ok(0.060, 0.120, 0.01, 0.02)          # stepping up is not judged here
+
+
+class _LostDll:
+    """A FakeSoniq whose first ``bad`` connections answer with SONIQ's "no value" numbers (bench, 22 Dec)."""
+
+    def __init__(self, fake, bad):
+        self.fake, self.bad, self.opens = fake, bad, 0
+        self.lost = False
+
+    def __getattr__(self, name):
+        fn = getattr(self.fake, name)
+        if name == "OpenSoniqConnection":
+            def fn(host):
+                self.opens += 1
+                self.lost = self.opens <= self.bad
+                return True
+        elif self.lost and name == "GetScopeTriggerMode":
+            return lambda *a: ""
+        elif self.lost and name in ("GetWaveformPoints", "GetScopePoints"):
+            return lambda *a: 2147483647
+        elif self.lost and name.startswith("Get"):
+            return lambda *a: 1.7976931348623157e308
+        return fn
+
+
+def test_a_connection_with_no_values_is_opened_again(monkeypatch):
+    from openlifu_verification import soniq_client as sc
+    monkeypatch.setattr(sc, "RECONNECT_WAITS_S", (0.0, 0.0))
+    fake = sc.FakeSoniq(lambda t, pos: 0.0 * t)
+    dll = _LostDll(fake, bad=2)
+    with sc.SoniqClient(dll) as s:
+        assert dll.opens == 3 and s.position() == {"x": 0.0, "y": 0.0, "z": 50.0}
+        dll.lost = True  # lost while a step runs: the next reading says so, whichever it is
+        for read in (s.position, s.waveform_points, s.fetch_waveform):
+            with pytest.raises(sc.SoniqConnectionLost):
+                read()
+    dll = _LostDll(fake, bad=9)
+    with pytest.raises(sc.SoniqConnectionLost, match="2 reconnections"):
+        sc.SoniqClient(dll).__enter__()
+    assert dll.opens == 3 and not fake.connected
+
+
+def test_run_repeats_a_step_that_lost_the_connection(monkeypatch):
+    v14 = _script()
+    monkeypatch.setattr(v14, "RUN_RETRY_WAIT_S", 0.0)
+
+    def codes(*seq):
+        left = list(seq)
+        monkeypatch.setattr(v14, "_step_process", lambda name, rest: left.pop(0))
+        return left
+    left = codes(v14.CONNECTION_LOST_EXIT, 0)
+    v14._run_step("maps", [], True)
+    assert not left
+    left = codes(1, 0)  # any other failure stops the run at once
+    with pytest.raises(SystemExit, match="run stopped in `maps`"):
+        v14._run_step("maps", [], True)
+    assert left == [0]
+    codes(*[v14.CONNECTION_LOST_EXIT] * 3)
+    with pytest.raises(SystemExit, match="lost 3 times"):
+        v14._run_step("maps", [], True)
+
+    calls = []
+
+    def lost_once(argv):  # the GUI's way: the steps in this process
+        calls.append(argv)
+        if len(calls) == 1:
+            raise v14.SoniqConnectionLost("gone")
+    monkeypatch.setattr(v14, "main", lost_once)
+    v14._run_step("align", ["--session", "x"], False)
+    assert calls == [["align", "--session", "x"]] * 2

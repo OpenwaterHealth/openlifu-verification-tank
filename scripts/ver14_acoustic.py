@@ -42,6 +42,7 @@ Two uses (docs/ver14_protocol.md):
            method results (start margin, pickup spread, train check, pulse
            shortfall) from a method-validation session (--method-session).
            Stops with a message if a set-up check fails; run it again to resume.
+           Each step is its own program, and is repeated if SONIQ's connection is lost.
 
   The single steps below, one at a time. acq, rfcheck, pickup, pulse and
   train validate the measurement method on a tank set-up and hydrophone; they
@@ -72,6 +73,7 @@ import importlib.util
 import json
 import logging
 import math
+import subprocess
 import sys
 import time
 from dataclasses import replace
@@ -93,7 +95,8 @@ from openlifu_verification.preset_foci import (  # noqa: E402
     load_preset)
 from openlifu_verification.pulse_align import estimate_lag_samples, shift_trace  # noqa: E402
 from openlifu_verification.soniq_client import (  # noqa: E402
-    PARAM_PII, PARAM_PNP, PARAM_PPP, read_soniq_file, soniq_scan_flags, SoniqClient, SoniqError, Waveform, capture_shot)
+    PARAM_PII, PARAM_PNP, PARAM_PPP, read_soniq_file, soniq_scan_flags, SoniqClient, SoniqConnectionLost,
+    SoniqError, Waveform, capture_shot)
 from openlifu_verification.soniq_shot import (  # noqa: E402
     MIN_WINDOW_CYCLES, PRE_EMISSION_GUARD_US, ShotTiming, analyze_shot, averaging_gain, bandpass, drift_fit,
     emission_vs_clean, emission_window_intensity, intensity_envelope, pickup_onset_us, plot_shot, pulse_length_fit,
@@ -2795,8 +2798,56 @@ def import_method(session: Path, method_dir: Path) -> None:
                 method_dir, m["clean_start_margin_us"], m.get("emission_window_spread_pct"), m["shortfall_us"])
 
 
-def run_all(argv: list[str], args) -> None:
-    """The VER-14 test on one unit: every per-unit step in order, stopping on a failed set-up check."""
+CONNECTION_LOST_EXIT = 75  # a step's exit code when SONIQ's connection was lost: `run` tries it again
+RUN_RETRIES = 2            # times `run` repeats a step that lost the connection
+RUN_RETRY_WAIT_S = 10.0
+RUN_STOPPED = ("If SONIQ is still open, run the same command again: finished steps and maps are kept. If SONIQ closed or "
+               "was restarted, its position zero may be lost: set 14 bits in its oscilloscope dialog, check the "
+               "position it shows, and run with a new --session name")
+
+
+def _step_process(name: str, rest: list[str]) -> int:
+    """One step as its own program, so it gets a fresh SONIQ DLL. Returns its exit code. Ctrl+C reaches
+    the step too; wait for it to switch the transmitter off instead of killing it."""
+    proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), name, *rest])
+    stopped = False
+    while True:
+        try:
+            code = proc.wait()
+            break
+        except KeyboardInterrupt:
+            stopped = True
+    if stopped:
+        raise KeyboardInterrupt
+    return code
+
+
+def _run_step(name: str, rest: list[str], own_process: bool) -> None:
+    """One step of `run`, repeated if SONIQ's connection was lost."""
+    for left in range(RUN_RETRIES, -1, -1):
+        if own_process:
+            code = _step_process(name, rest)
+            if code == 0:
+                return
+            if code != CONNECTION_LOST_EXIT:
+                raise SystemExit(f"run stopped in `{name}` (see the message above). {RUN_STOPPED}")
+        else:
+            try:
+                main([name, *rest])
+                return
+            except SoniqConnectionLost as e:
+                logger.error("%s", e)
+        if left:
+            logger.warning("run: SONIQ's connection was lost in `%s`; trying the step again in %g s (%d more after "
+                           "that)", name, RUN_RETRY_WAIT_S, left - 1)
+            time.sleep(RUN_RETRY_WAIT_S)
+    raise SystemExit(f"run stopped in `{name}`: SONIQ's connection was lost {RUN_RETRIES + 1} times. {RUN_STOPPED}")
+
+
+def run_all(argv: list[str], args, *, own_process: bool = False) -> None:
+    """The VER-14 test on one unit: every per-unit step in order, stopping on a failed set-up check.
+    From the command line each step is its own program (``own_process``); the GUI and the tests run them
+    in this one."""
     session = Path(args.session)
     if args.mode in ("free", "soniq") and not args.free_train_duty_ok:
         n = 16
@@ -2826,7 +2877,7 @@ def run_all(argv: list[str], args) -> None:
             logger.info("run: %s already done in this session; skipped", name)
         else:
             logger.info("run: ---- %s", name)
-            main([name, *rest])
+            _run_step(name, rest, own_process)
         st = session_state(session)
         if name == "session":
             if args.method_session:
@@ -3010,7 +3061,7 @@ def main(argv=None):
     session = Path(args.session)
     session.mkdir(parents=True, exist_ok=True)
     if args.step == "run":
-        return run_all(list(sys.argv[1:] if argv is None else argv), args)
+        return run_all(list(sys.argv[1:] if argv is None else argv), args, own_process=argv is None)
     if args.step == "analyze":
         from openlifu_verification import ver14_analysis as va
         return va.analyze(session, balance_power_w=args.balance_power_w, spec2_path=args.spec2,
@@ -3060,4 +3111,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SoniqConnectionLost as e:
+        logger.error("STOPPED: %s", e)
+        sys.exit(CONNECTION_LOST_EXIT)
