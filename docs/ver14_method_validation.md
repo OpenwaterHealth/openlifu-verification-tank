@@ -290,7 +290,8 @@ one 50 ms pulse each every 100 ms). From the I_TA maps and the peaks:
 - **z_peak**: depth of the highest I_TA (parabolic fit on the largest I_TA per z
   across the axial planes). It places the z_peak plane, where the beamwidth is
   read; it is reported, not judged.
-- **Axial length** where I_TA ≥ 50 % of the peak (−3 dB) and ≥ 25 % (−6 dB).
+- **Axial length** where I_TA ≥ 50 % of the peak (−3 dB) and ≥ 25 % (−6 dB):
+  reported, not judged.
 - **Beamwidth** at z_peak where I_TA ≥ 25 % of its peak (−6 dB in
   pressure), in x and y through the peak, and the −6 dB area.
 - **Off-axis**: largest I_TA at any mapped point outside a cylinder of 10 mm

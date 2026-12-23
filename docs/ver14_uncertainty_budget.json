@@ -52,11 +52,6 @@
     "width": {
       "value": 0.5,
       "unit": "mm"
-    },
-    "axial_length": {
-      "value": 2.5,
-      "unit": "mm",
-      "note": "the axial grid step"
     }
   },
   "measured_components": {
