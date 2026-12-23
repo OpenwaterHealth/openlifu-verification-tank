@@ -3,6 +3,7 @@ stages, the run as its own program, and Stop leaving the simulated
 transmitter with HV off."""
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 from datetime import date
@@ -73,7 +74,7 @@ def test_argv_for_a_rehearsal_needs_no_method_session(tmp_path):
     form = _form(tmp_path, rehearsal=True, method_session="", preset="", water_temp_c="22,0")
     assert gui.validate(form) == []
     argv = gui.build_argv(form)
-    assert argv[-7:] == ["--fake", "--foci", "1-2", "--grids", "axial_xz", "--timing-arm-delay-s", "1"]
+    assert argv[-5:] == ["--fake", "--foci", "1-2", "--grids", "axial_xz"]
     # A rehearsal needs no swap confirmation either.
     assert gui.validate(_form(tmp_path, rehearsal=True, array_swapped=False)) == []
     assert "--method-session" not in argv and "--preset" not in argv
@@ -359,6 +360,44 @@ def test_setup_message_and_traceback(tmp_path):
 def test_stop_messages_say_what_to_do(message, title, advice):
     got_title, text = gui.explain_stop(message)
     assert got_title == title and advice in text and text.startswith(message)
+
+
+def test_timing_give_up_shows_the_steps_own_recovery_text(tmp_path, monkeypatch):
+    """When SONIQ gives up on a timing record, the message the step leaves reaches the operator
+    whole, without the general advice to change the session folder after a SONIQ restart."""
+    base = ["--session", str(tmp_path / "sess"), "--fake"]
+    v14.main(["session", *base, "--arm-delay-s", "0", "--refire-after-s", "0.01"])
+    real = v14.capture_shot
+
+    def blanked(*a, **k):  # what the real SONIQ answers after giving up (bench, 14 and 23 Dec)
+        wf, cap = real(*a, **k)
+        return dataclasses.replace(wf, volts=wf.volts * float("nan")), cap
+    monkeypatch.setattr(v14, "capture_shot", blanked)
+    with pytest.raises(SystemExit) as e:
+        v14.main(["timing", *base, "--arm-delay-s", "0"])
+    own = str(e.value)
+    kind, message, _ = gui.classify_exit(
+        1, [own, f"run stopped in `timing` (see the message above). {v14.RUN_STOPPED}"])
+    title, text = gui.explain_stop(message)
+    assert (kind, title) == ("setup", "Timing: SONIQ gave up waiting")
+    assert text.startswith(own) and "set 14 bits" in text and "with the same session folder" in text
+    assert v14.RUN_STOPPED not in text
+
+
+def test_a_step_message_not_about_soniq_gets_no_soniq_advice():
+    title, text = gui.explain_stop("timing: no lowv preset at x.\n"
+                                   f"run stopped in `timing` (see the message above). {v14.RUN_STOPPED}")
+    assert title == "Run stopped by a check" and "no lowv preset" in text
+
+
+def test_the_copy_of_the_preset_in_the_code_is_refused_for_a_real_run(tmp_path, settings):
+    copy = str(v14.BUNDLED_PRESET)
+    [problem] = gui.validate(_form(tmp_path, preset=copy))
+    assert "installed release" in problem
+    assert gui.validate(_form(tmp_path, preset=copy, rehearsal=True)) == []
+    assert gui.Ver14Form(settings=settings, read_serials=None).preset_edit.text() == ""  # none offered
+    with pytest.raises(SystemExit, match="installed release"):  # the run refuses it as well
+        v14.main(gui.build_argv(_form(tmp_path, preset=copy)))
 
 
 def test_result_line_and_open_report(tmp_path):

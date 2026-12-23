@@ -29,8 +29,8 @@ lost), the message says what to do. At the end the result line of
 expected while the acceptance limits are drafts.
 
 "Rehearsal (simulated hardware)" runs on the simulated tank
-(``--fake --foci 1-2 --grids axial_xz``, with a 1 s timing arm delay) and needs
-no method session; parking is simulated.
+(``--fake --foci 1-2 --grids axial_xz``) and needs no method
+session; parking is simulated.
 
 Example::
 
@@ -81,6 +81,7 @@ from openlifu_verification.gui_common import (
 )
 from openlifu_verification.device_info import read_lifu_serials
 from openlifu_verification.paths import APP_ICON
+from openlifu_verification.preset_foci import BUNDLED_PRESET
 
 logger = logging.getLogger(__name__)
 
@@ -91,9 +92,7 @@ STOP_FILE_NAME = "STOP_REQUESTED"
 STOPPED_EXIT = 76
 
 #: Extra arguments of a rehearsal on the simulated tank.
-#: The simulated scope gives up 5 s after arming, so the timing stage's 8 s arm
-#: delay (for the real SONIQ's long records) is cut to 1 s.
-REHEARSAL_ARGS = ["--fake", "--foci", "1-2", "--grids", "axial_xz", "--timing-arm-delay-s", "1"]
+REHEARSAL_ARGS = ["--fake", "--foci", "1-2", "--grids", "axial_xz"]
 
 #: Arguments every run gets, as in the 18 Dec session.
 RUN_DEFAULT_ARGS = ["--align-half-mm", "12", "--clean-start-margin-us", "2"]
@@ -209,6 +208,9 @@ def validate(form: RunForm) -> list[str]:
     if form.preset.strip():
         if not Path(form.preset.strip()).is_file():
             problems.append("The clinical preset file does not exist.")
+        elif not form.rehearsal and Path(form.preset.strip()).resolve() == BUNDLED_PRESET.resolve():
+            problems.append("Choose the clinical preset from the installed release: the copy kept with this "
+                            "code is for rehearsals only.")
     elif not form.rehearsal:
         problems.append("Choose the clinical preset file.")
     if form.timing_preset.strip() and not Path(form.timing_preset.strip()).is_file():
@@ -454,6 +456,14 @@ class RunWorker(QThread):
 def explain_stop(message: str) -> tuple[str, str]:
     """A title and plain advice for a run that a check stopped."""
     low = message.lower()
+    # A step's own message comes before `run`'s "run stopped in ... (see the message above)", whose
+    # general SONIQ advice is not the cause.
+    cause = "\n".join(ln for ln in message.splitlines() if "(see the message above)" not in ln) or message
+    if "timing: soniq gave up" in low:
+        return ("Timing: SONIQ gave up waiting",
+                f"{cause}\n\nTo run timing again, click Start with the same session folder: the finished "
+                "peaks and maps are kept. If the position no longer reads right, use a new session folder "
+                "instead (click New next to Session folder).")
     if "depth calibration failed" in low:
         return ("Depth calibration failed",
                 f"{message}\n\nCheck the hydrophone for bubbles and the water level, then click Start "
@@ -464,7 +474,7 @@ def explain_stop(message: str) -> tuple[str, str]:
                 f"face. {NEW_SESSION_ADVICE}")
     if "connection was lost" in low or "no value" in low:
         return "SONIQ's connection was lost", f"{message}\n\n{SONIQ_ADVICE}"
-    if "soniq" in low:
+    if "soniq" in cause.lower():
         return "Run stopped: SONIQ", f"{message}\n\n{SONIQ_ADVICE}"
     return "Run stopped by a check", message
 
