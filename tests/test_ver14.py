@@ -650,3 +650,32 @@ def test_a_real_session_needs_the_released_preset_file(tmp_path):
             mod.main([step, "--session", str(tmp_path / "s"), "--preset", str(tmp_path / "none.json")])
     with pytest.raises(SystemExit, match="run the session step first"):
         mod.main(["peaks", "--session", str(tmp_path / "s")])
+
+
+def test_run_takes_the_method_results_kept_with_the_code(tmp_path, monkeypatch):
+    """A real run needs no method-validation folder: the constants come with the code, and the report
+    names where they were measured. A folder still overrides them."""
+    v14 = _script()
+    preset = tmp_path / "released.json"
+    preset.write_text("{}")
+    steps = []
+
+    def step(name, rest, own_process):  # no hardware: each step just passes
+        steps.append(name)
+        v14.update_session(tmp_path, depth_ok=True, tilt_ok=True)
+    monkeypatch.setattr(v14, "_run_step", step)
+    v14.main(["run", "--session", str(tmp_path), "--preset", str(preset), "--free-train-duty-ok"])
+    assert steps == list(v14.RUN_STEPS)
+    st = v14.session_state(tmp_path)
+    m = json.loads(v14.METHOD_FILE.read_text(encoding="utf-8"))
+    assert {k: st[k] for k in m if k != "source"} == {k: v for k, v in m.items() if k != "source"}
+    assert set(m) - {"source"} <= set(v14.METHOD_KEYS)
+    assert "development_20261211" in st["method_session"]["path"]
+    assert st["method_session"]["train_check_ok"] is True and st["method_session"]["rfcheck_ok"] is False
+    assert va._energy_fraction(st, load_preset(None)) == pytest.approx(1 - 0.847484 / 50000, abs=1e-9)
+
+    newer = tmp_path / "newer"
+    newer.mkdir()
+    v14.update_session(newer, **{**m, "shortfall_us": 1.5})
+    v14.import_method(tmp_path, newer)
+    assert v14.session_state(tmp_path)["shortfall_us"] == 1.5

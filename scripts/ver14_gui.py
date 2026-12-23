@@ -29,8 +29,7 @@ lost), the message says what to do. At the end the result line of
 expected while the acceptance limits are drafts.
 
 "Rehearsal (simulated hardware)" runs on the simulated tank
-(``--fake --foci 1-2 --grids axial_xz``) and needs no method
-session; parking is simulated.
+(``--fake --foci 1-2 --grids axial_xz``); parking is simulated.
 
 Example::
 
@@ -97,9 +96,6 @@ REHEARSAL_ARGS = ["--fake", "--foci", "1-2", "--grids", "axial_xz"]
 #: Arguments every run gets, as in the 18 Dec session.
 RUN_DEFAULT_ARGS = ["--align-half-mm", "12", "--clean-start-margin-us", "2"]
 
-#: The method-validation session these runs use, until one is chosen.
-DEFAULT_METHOD_SESSION = "runs\\ver14\\development_20261211"
-
 #: The stages of ``ver14_acoustic.py run`` with their length on the tank (s),
 #: from 18 Dec. Each starts at its ``run: ---- <stage>`` log line. The maps
 #: stage takes the length the run logs for it when it starts.
@@ -120,7 +116,6 @@ SETTINGS_ORG = "Openwater"
 SETTINGS_APP = "VER14AcousticGUI"
 KEY_PRESET = "preset_path"
 KEY_TIMING = "timing_preset_path"
-KEY_METHOD = "method_session"
 
 DRIVE_NOT_ADJUSTED = "drive not adjusted"
 DRIVE_WARNING = ("Drive not adjusted: this array has no stored sensitivity, so the preset's own "
@@ -148,7 +143,6 @@ class RunForm:
     water_do_mg_l: str = ""
     preset: str = ""
     timing_preset: str = ""
-    method_session: str = ""
     session: str = ""
     rehearsal: bool = False
     array_swapped: bool = False
@@ -215,12 +209,6 @@ def validate(form: RunForm) -> list[str]:
         problems.append("Choose the clinical preset file.")
     if form.timing_preset.strip() and not Path(form.timing_preset.strip()).is_file():
         problems.append("The timing (lowv) preset file does not exist.")
-    if not form.rehearsal:
-        m = form.method_session.strip()
-        if not m:
-            problems.append("Choose the method-validation session folder.")
-        elif not resolve_session(m).is_dir():
-            problems.append("The method-validation session folder does not exist.")
     if not form.session.strip():
         problems.append("Enter the session folder for this array.")
     return problems
@@ -240,8 +228,6 @@ def build_argv(form: RunForm) -> list[str]:
     argv += RUN_DEFAULT_ARGS
     if form.rehearsal:
         argv += REHEARSAL_ARGS
-    elif form.method_session.strip():
-        argv += ["--method-session", str(resolve_session(form.method_session))]
     return argv
 
 
@@ -773,9 +759,6 @@ class Ver14Form(QDialog):
         self.timing_edit = QLineEdit(str(self._settings.value(KEY_TIMING, "") or ""))
         self.timing_edit.setPlaceholderText("blank: found next to the clinical preset")
         ff.addRow("Timing (lowv) preset", self._row(self.timing_edit, self._browse_button(self._browse_timing)))
-        self.method_edit = QLineEdit(str(self._settings.value(KEY_METHOD, "") or DEFAULT_METHOD_SESSION))
-        ff.addRow("Method-validation session",
-                  self._row(self.method_edit, self._browse_button(self._browse_method)))
         self.session_edit = QLineEdit(new_session_folder(""))
         self.session_edit.textEdited.connect(self._on_session_edited)
         new_button = QPushButton("New")
@@ -788,8 +771,7 @@ class Ver14Form(QDialog):
         self.rehearsal_check = QCheckBox("Rehearsal (simulated hardware)")
         self.rehearsal_check.setToolTip(
             "Run on the simulated tank, with no hardware: foci 1-2 and one axial map. "
-            "Needs no method-validation session; parking is simulated.")
-        self.rehearsal_check.toggled.connect(self._on_rehearsal_toggled)
+            "Parking is simulated.")
 
         self.problems_label = QLabel("")
         self.problems_label.setProperty("role", "alert")
@@ -934,9 +916,6 @@ class Ver14Form(QDialog):
     def _on_session_edited(self, _text: str) -> None:
         self._session_auto = False
 
-    def _on_rehearsal_toggled(self, on: bool) -> None:
-        self.method_edit.setEnabled(not on)
-
     def _browse_preset(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "Clinical preset file", self.preset_edit.text(),
@@ -950,12 +929,6 @@ class Ver14Form(QDialog):
             "Preset settings (*.json);;All files (*)")
         if path:
             self.timing_edit.setText(str(Path(path)))
-
-    def _browse_method(self) -> None:
-        path = QFileDialog.getExistingDirectory(
-            self, "Method-validation session folder", str(resolve_session(self.method_edit.text())))
-        if path:
-            self.method_edit.setText(str(Path(path)))
 
     def _browse_session(self) -> None:
         path = QFileDialog.getExistingDirectory(
@@ -973,17 +946,15 @@ class Ver14Form(QDialog):
             water_do_mg_l=self.do_edit.text(),
             preset=self.preset_edit.text(),
             timing_preset=self.timing_edit.text(),
-            method_session=self.method_edit.text(),
             session=self.session_edit.text(),
             rehearsal=self.rehearsal_check.isChecked(),
             array_swapped=self.swap_check.isChecked(),
         )
 
     def remember(self) -> None:
-        """Keep the presets and method folder for the next run."""
+        """Keep the preset files for the next run."""
         form = self.form()
-        for key, value in ((KEY_PRESET, form.preset), (KEY_TIMING, form.timing_preset),
-                           (KEY_METHOD, form.method_session)):
+        for key, value in ((KEY_PRESET, form.preset), (KEY_TIMING, form.timing_preset)):
             self._settings.setValue(key, value.strip())
         self._settings.sync()
 

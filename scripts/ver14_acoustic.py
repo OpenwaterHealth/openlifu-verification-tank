@@ -40,7 +40,8 @@ Two uses (docs/ver14_protocol.md):
   run      THE VER-14 TEST on one unit: session, depth, align, peaks, maps,
            analyze in order into one session folder, then the report. Takes the
            method results (start margin, pickup spread, train check, pulse
-           shortfall) from a method-validation session (--method-session).
+           shortfall) from openlifu_verification/ver14_method.json, or from a
+           newer method-validation session (--method-session).
            Stops with a message if a set-up check fails; run it again to resume.
            Each step is its own program, and is repeated if SONIQ's connection is lost.
 
@@ -2820,8 +2821,23 @@ METHOD_KEYS = ("acq_ok", "seconds_per_record", "seconds_per_record_by_averages",
                "pulse_check_ok", "pulse_fit", "shortfall_us", "train_check_ok", "train_interval_ms")
 
 
-def import_method(session: Path, method_dir: Path) -> None:
-    """Copy the method-validation results the run relies on into this session."""
+#: The method-validation results `run` uses unless --method-session names a newer session.
+METHOD_FILE = Path(__file__).resolve().parents[1] / "openlifu_verification" / "ver14_method.json"
+
+
+def import_method(session: Path, method_dir: Path | None = None) -> None:
+    """Copy the method-validation results the run relies on into this session: those kept with the
+    code, or those of the session folder ``method_dir``."""
+    if method_dir is None:
+        m = json.loads(METHOD_FILE.read_text(encoding="utf-8"))
+        update_session(session, **{k: m[k] for k in METHOD_KEYS if k in m},
+                       method_session={"path": f"{METHOD_FILE.name}, from {m['source']}",
+                                       **{k: m[k] for k in ("rfcheck_ok", "pickup_ok", "pulse_check_ok",
+                                                            "train_check_ok")}})
+        logger.info("method results taken from %s, from %s (start margin %.2f us, emission-window spread %.2f %%, "
+                    "shortfall %.2f us)", METHOD_FILE.name, m["source"], m["clean_start_margin_us"],
+                    m["emission_window_spread_pct"], m["shortfall_us"])
+        return
     if not (method_dir / "session.json").exists():
         raise SystemExit(f"--method-session {method_dir}: no session.json there. Give the folder of the session "
                          "where rfcheck, pickup, pulse and train were run (on this PC, e.g. runs\\ver14\\<name>)")
@@ -2933,8 +2949,7 @@ def run_all(argv: list[str], args, *, own_process: bool = False) -> None:
             if args.method_session:
                 import_method(session, Path(args.method_session))
             elif "method_session" not in st and not args.fake:
-                raise SystemExit("run needs --method-session <folder>: the method-validation session for this tank "
-                                 "set-up and hydrophone")
+                import_method(session)
         if name == "depth" and not st.get("depth_ok"):
             raise SystemExit("run stopped: the depth calibration failed (see depth/log.txt). Check the hydrophone "
                              "and the water, then run the same command again")
@@ -3086,7 +3101,8 @@ def build_parser():
                    help="allow a free-running train above the agreed 7.8 %% duty (a shorter interval or longer pulse)")
     g = p.add_argument_group("run")
     g.add_argument("--method-session", default=None,
-                   help="method-validation session folder whose acq/rfcheck/pickup/pulse/train results this run uses")
+                   help="method-validation session folder whose acq/rfcheck/pickup/pulse/train results this run uses "
+                        "(default: those kept with the code, openlifu_verification/ver14_method.json)")
     g.add_argument("--keep-every", type=int, default=None,
                    help="keep the raw record of every Nth point (default 20 in train mode, 1 in focus mode; 0 none)")
     g.add_argument("--estimate-only", action="store_true")

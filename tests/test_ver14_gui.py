@@ -34,10 +34,8 @@ def settings(tmp_path):
 def _form(tmp_path, **kw) -> gui.RunForm:
     preset = tmp_path / "preset.json"
     preset.write_text("{}")
-    method = tmp_path / "method"
-    method.mkdir(exist_ok=True)
     values = dict(operator="PH", array_serial="VA-0012", water_temp_c="22.5", water_do_mg_l="3.1",
-                  preset=str(preset), method_session=str(method), session=str(tmp_path / "sess"),
+                  preset=str(preset), session=str(tmp_path / "sess"),
                   array_swapped=True)
     values.update(kw)
     return gui.RunForm(**values)
@@ -50,7 +48,7 @@ def test_argv_for_a_unit(tmp_path):
     assert gui.build_argv(form) == [
         "run", "--session", str(tmp_path / "sess"), "--operator", "PH", "--water-temp-c", "22.5",
         "--water-do-mg-l", "3.1", "--preset", form.preset,
-        "--align-half-mm", "12", "--clean-start-margin-us", "2", "--method-session", form.method_session]
+        "--align-half-mm", "12", "--clean-start-margin-us", "2"]
     # The argv parses as the run's own command line.
     args = v14.build_parser().parse_args(gui.build_argv(form))
     assert (args.align_half_mm, args.clean_start_margin_us) == (12.0, 2.0)
@@ -70,17 +68,15 @@ def test_dissolved_oxygen_may_be_left_blank_and_timing_preset_is_passed(tmp_path
         "The timing (lowv) preset file does not exist."]
 
 
-def test_argv_for_a_rehearsal_needs_no_method_session(tmp_path):
-    form = _form(tmp_path, rehearsal=True, method_session="", preset="", water_temp_c="22,0")
+def test_argv_for_a_rehearsal(tmp_path):
+    form = _form(tmp_path, rehearsal=True, preset="", water_temp_c="22,0")
     assert gui.validate(form) == []
     argv = gui.build_argv(form)
     assert argv[-5:] == ["--fake", "--foci", "1-2", "--grids", "axial_xz"]
     # A rehearsal needs no swap confirmation either.
     assert gui.validate(_form(tmp_path, rehearsal=True, array_swapped=False)) == []
-    assert "--method-session" not in argv and "--preset" not in argv
+    assert "--preset" not in argv
     assert argv[argv.index("--water-temp-c") + 1] == "22"
-    # A method folder left in the form is not passed to a rehearsal.
-    assert "--method-session" not in gui.build_argv(_form(tmp_path, rehearsal=True))
 
 
 def test_validate_names_each_missing_field(tmp_path):
@@ -91,12 +87,11 @@ def test_validate_names_each_missing_field(tmp_path):
         "Enter the array serial number.",
         "Enter the water temperature in °C (10 to 40).",
         "Choose the clinical preset file.",
-        "Choose the method-validation session folder.",
         "Enter the session folder for this array.",
     ]
-    bad = _form(tmp_path, water_temp_c="72", method_session=str(tmp_path / "nope"))
+    bad = _form(tmp_path, water_temp_c="72", preset=str(tmp_path / "nope.json"))
     assert gui.validate(bad) == ["Enter the water temperature in °C (10 to 40).",
-                                 "The method-validation session folder does not exist."]
+                                 "The clinical preset file does not exist."]
 
 
 def test_default_session_folder_is_relative_to_the_repo():
@@ -121,12 +116,10 @@ def test_form_widgets_map_to_argv_and_remember_files(tmp_path, settings):
     dlg.operator_edit.setText(f.operator)
     dlg.serial_edit.setText(f.array_serial)
     assert dlg.session_edit.text() == gui.new_session_folder("VA-0012")
-    assert dlg.method_edit.text() == gui.DEFAULT_METHOD_SESSION  # nothing remembered yet
     dlg.swap_check.setChecked(True)
     dlg.temp_edit.setText(f.water_temp_c)
     dlg.do_edit.setText(f.water_do_mg_l)
     dlg.preset_edit.setText(f.preset)
-    dlg.method_edit.setText(f.method_session)
     dlg.session_edit.setText(f.session)
     dlg.session_edit.textEdited.emit(f.session)  # as typed: no longer follows the serial
     dlg.serial_edit.setText("VA-0013")
@@ -135,11 +128,9 @@ def test_form_widgets_map_to_argv_and_remember_files(tmp_path, settings):
                                         "timing_preset": str(tmp_path / "lowv.json")})
     dlg.remember()
     again = gui.Ver14Form(settings=settings, read_serials=None)
-    assert again.preset_edit.text() == f.preset and again.method_edit.text() == f.method_session
+    assert again.preset_edit.text() == f.preset
     assert again.timing_edit.text() == str(tmp_path / "lowv.json")
     assert not again.swap_check.isChecked()  # confirmed again for each array
-    again.rehearsal_check.setChecked(True)
-    assert not again.method_edit.isEnabled()
 
 
 SERIALS = {"console": "WL134Q00007", "modules": ["VA-0012", "VA-0012"], "console_connected": True,

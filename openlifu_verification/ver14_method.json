@@ -1,0 +1,14 @@
+{
+  "source": "development_20261211 (method validation on the AIMS PC, begun 11 Dec 2026)",
+  "shortfall_us": 0.8474841078062433,
+  "clean_start_margin_us": 0.5,
+  "switching_settle_us": 0.0,
+  "emission_window_spread_pct": 2.3939997308217276,
+  "acq_ok": false,
+  "rfcheck_ok": false,
+  "emission_ok": false,
+  "pickup_ok": false,
+  "pulse_check_ok": false,
+  "train_check_ok": true,
+  "train_interval_ms": 1.25
+}
