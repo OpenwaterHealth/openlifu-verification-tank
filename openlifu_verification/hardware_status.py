@@ -14,8 +14,8 @@ import ctypes
 
 import serial.tools.list_ports
 from openlifu_sdk.io.LIFUConfig import OW_CONSOLE_PID, OW_TRANSMITTER_PID, OW_VID
-from picosdk.ps5000a import ps5000a as ps
 
+from ._picosdk import ps
 from .qpx600dp import QPX600DP
 
 
