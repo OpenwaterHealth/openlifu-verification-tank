@@ -9,6 +9,19 @@ import pytest
 from openlifu_verification import paths
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _delete_leftover_widgets():
+    """Delete dialogs the GUI tests leave open while Qt is still running.
+    Otherwise PySide6 destroys them in arbitrary order at interpreter
+    exit, which can crash pytest after every test has passed."""
+    yield
+    import shiboken6
+    from PySide6.QtWidgets import QApplication
+    for widget in QApplication.topLevelWidgets():
+        if shiboken6.isValid(widget):
+            shiboken6.delete(widget)
+
+
 @pytest.fixture(autouse=True)
 def isolated_user_dir(tmp_path, monkeypatch) -> Path:
     """Point the per-user setup data location at a tmp dir so tests

@@ -76,9 +76,9 @@ The application talks to the PicoScope through the **PicoSDK**
 3. Close and reopen any terminal (and VS Code, completely) so the new
    `PATH` is used.
 
-Without this, the application stops at start-up with
-`CannotFindPicoSDKError: PicoSDK (ps5000a) not found, check PATH` —
-even in dry run.
+Without this, the application starts and dry run works, but a real run
+stops with `PicoSDK (ps5000a) not found, check PATH` when it connects
+to the PicoScope.
 
 ### 2.2 Install the application
 

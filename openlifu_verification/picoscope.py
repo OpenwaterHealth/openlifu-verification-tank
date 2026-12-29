@@ -23,11 +23,12 @@ from typing import Dict, Optional, Tuple, Union, Literal
 import numpy as np
 
 from picosdk.functions import adc2mV, assert_pico_ok, mV2adc
-from picosdk.ps5000a import ps5000a as ps
 try:
     from picosdk.constants import PICO_INFO
 except ImportError:  # older picosdk fallback
     PICO_INFO = {}
+
+from ._picosdk import ps
 
 logger = logging.getLogger(__name__)
 
@@ -36,20 +37,23 @@ class PicoscopeError(Exception):
     """Custom exception for Picoscope-related errors."""
     pass
 
+# The enum values below are literals from ps5000aApi.h, because reading
+# them from ``ps`` would load the PicoSDK driver at import time.
+
 # Define available ranges in mV for easy reference
 RANGES_MV = {
-    10: ps.PS5000A_RANGE["PS5000A_10MV"],
-    20: ps.PS5000A_RANGE["PS5000A_20MV"],
-    50: ps.PS5000A_RANGE["PS5000A_50MV"],
-    100: ps.PS5000A_RANGE["PS5000A_100MV"],
-    200: ps.PS5000A_RANGE["PS5000A_200MV"],
-    500: ps.PS5000A_RANGE["PS5000A_500MV"],
-    1000: ps.PS5000A_RANGE["PS5000A_1V"],
-    2000: ps.PS5000A_RANGE["PS5000A_2V"],
-    5000: ps.PS5000A_RANGE["PS5000A_5V"],
-    10000: ps.PS5000A_RANGE["PS5000A_10V"],
-    20000: ps.PS5000A_RANGE["PS5000A_20V"],
-    50000: ps.PS5000A_RANGE["PS5000A_50V"],
+    10: 0,  # PS5000A_10MV
+    20: 1,  # PS5000A_20MV
+    50: 2,  # PS5000A_50MV
+    100: 3,  # PS5000A_100MV
+    200: 4,  # PS5000A_200MV
+    500: 5,  # PS5000A_500MV
+    1000: 6,  # PS5000A_1V
+    2000: 7,  # PS5000A_2V
+    5000: 8,  # PS5000A_5V
+    10000: 9,  # PS5000A_10V
+    20000: 10,  # PS5000A_20V
+    50000: 11,  # PS5000A_50V
 }
 
 # Reverse lookup: PS5000A range enum -> full-scale mV. Used by rapid-block
@@ -66,15 +70,15 @@ def _range_enum_to_mv(range_enum) -> int:
         raise ValueError(f"Unknown PS5000A range enum: {range_enum!r}")
 
 CHANNELS = {
-    'A': ps.PS5000A_CHANNEL["PS5000A_CHANNEL_A"],
-    'B': ps.PS5000A_CHANNEL["PS5000A_CHANNEL_B"],
-    'C': ps.PS5000A_CHANNEL["PS5000A_CHANNEL_C"],
-    'D': ps.PS5000A_CHANNEL["PS5000A_CHANNEL_D"],
+    'A': 0,  # PS5000A_CHANNEL_A
+    'B': 1,  # PS5000A_CHANNEL_B
+    'C': 2,  # PS5000A_CHANNEL_C
+    'D': 3,  # PS5000A_CHANNEL_D
 }
 
 COUPLING = {
-    'AC': ps.PS5000A_COUPLING["PS5000A_AC"],
-    'DC': ps.PS5000A_COUPLING["PS5000A_DC"],
+    'AC': 0,  # PS5000A_AC
+    'DC': 1,  # PS5000A_DC
 }
 
 TRIGGER_DIRECTIONS = {
@@ -86,11 +90,11 @@ TRIGGER_DIRECTIONS = {
 
 # Resolution mapping
 RESOLUTION_MAP = {
-        "8BIT": ps.PS5000A_DEVICE_RESOLUTION["PS5000A_DR_8BIT"],
-        "12BIT": ps.PS5000A_DEVICE_RESOLUTION["PS5000A_DR_12BIT"],
-        "14BIT": ps.PS5000A_DEVICE_RESOLUTION["PS5000A_DR_14BIT"],
-        "15BIT": ps.PS5000A_DEVICE_RESOLUTION["PS5000A_DR_15BIT"],
-        "16BIT": ps.PS5000A_DEVICE_RESOLUTION["PS5000A_DR_16BIT"],
+        "8BIT": 0,  # PS5000A_DR_8BIT
+        "12BIT": 1,  # PS5000A_DR_12BIT
+        "14BIT": 2,  # PS5000A_DR_14BIT
+        "15BIT": 3,  # PS5000A_DR_15BIT
+        "16BIT": 4,  # PS5000A_DR_16BIT
     }
 
 class Picoscope:
@@ -151,9 +155,12 @@ class Picoscope:
             logger.warning("Device already open")
             return
 
+        # Load the driver outside the try: a missing PicoSDK has no
+        # "openunit" status for the handler below to read.
+        ps5000a_open_unit = ps.ps5000aOpenUnit
         try:
             logger.info("Connecting to PicoScope (driver splash may appear)...")
-            self.status["openunit"] = ps.ps5000aOpenUnit(
+            self.status["openunit"] = ps5000a_open_unit(
                 ctypes.byref(self.chandle), None, self.resolution
             )
             assert_pico_ok(self.status["openunit"])

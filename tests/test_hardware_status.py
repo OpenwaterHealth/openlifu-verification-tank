@@ -40,6 +40,6 @@ def test_picoscope_present_reads_enumeration(monkeypatch, status, count,
         count_ref._obj.value = count
         return status
 
-    monkeypatch.setattr(hardware_status.ps, "ps5000aEnumerateUnits",
-                        _enumerate)
+    monkeypatch.setattr(hardware_status, "ps",
+                        SimpleNamespace(ps5000aEnumerateUnits=_enumerate))
     assert hardware_status.picoscope_present() is present
